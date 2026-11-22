@@ -306,3 +306,55 @@ test('harnessTaskExtras keeps only well-formed self-reported fields', () => {
   const extras = harnessTaskExtras({ review: { verdict: 'needs_fixes', tree: 'a'.repeat(40) }, headBefore: 'b'.repeat(40), headAfter: 'not a sha', blocker: 'waiting on api key', nextAction: 'rerun tests', usage: { input_tokens: 10, cost: 'x', bad_key$: 1 } });
   assert.deepEqual(extras, { review_verdict: 'needs_fixes', reviewed_tree: 'a'.repeat(40), head_before: 'b'.repeat(40), blocker: 'waiting on api key', next_action: 'rerun tests', usage: { input_tokens: 10 } });
 });
+
+test('permission_auto_denied: harness park-log auto-deny is reported as rejected, redacted, once', async t => {
+  const { mkdtempSync, writeFileSync, appendFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'park-')); t.after(() => import('node:fs').then(fs => fs.rmSync(dir, { recursive: true, force: true })));
+  const parkLogPath = join(dir, 'permission-park.jsonl');
+  writeFileSync(parkLogPath, '');
+  let clock = 1_000_000;
+  const view = { session_id: S, title: 't', directory: '/work/dd', runtime_status: 'running', aggregate_status: 'blocked_on_permission', last_activity_at: 1,
+    running_children: 0, failed_children: [], pending: [{ permission_id: 'per_9', session_id: C, action: 'shell', resource_preview: ['x'], resources_omitted: 0 }] };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings: {}, now: () => clock, parkLogPath, watch: async () => structuredClone(view),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  notifier.set(S, { url: URL_OK });
+  await notifier.tick();
+  assert.deepEqual(sent.map(e => e.type), ['workrelay.session.permission_asked']);
+  appendFileSync(parkLogPath, JSON.stringify({ event: 'ask_hard_denied', permission_id: 'per_9', session_id: C, rule: 'shell:rm -rf', reason: 'blocked; token=supersecretvalue' }) + '\nnot json\n' +
+    JSON.stringify({ event: 'ask_timeout_denied', permission_id: 'per_other', session_id: 'ses_unrelated', rule: 'r', reason: 'timeout' }) + '\n');
+  view.pending = []; clock += 60000;
+  await notifier.tick();
+  assert.equal(sent.length, 2);
+  const event = sent[1];
+  assert.equal(event.type, 'workrelay.session.permission_auto_denied');
+  assert.equal(event.decision, 'rejected');
+  assert.equal(event.denials.length, 1);
+  assert.equal(event.denials[0].permission_id, 'per_9');
+  assert.equal(event.denials[0].rule, 'shell:rm -rf');
+  assert.equal(event.denials[0].approved, false); assert.equal(event.denials[0].pending, false);
+  assert.ok(!JSON.stringify(event).includes('supersecretvalue'));
+  assert.match(event.summary, /REJECTED/);
+  clock += 60000; await notifier.tick();
+  assert.equal(sent.length, 2, 'not re-sent');
+});
+
+test('permission_auto_denied: native reject reply for a notified ask', async () => {
+  const { parseAutoDenials } = await import('../src/workrelay/session_notify.mjs');
+  assert.deepEqual(parseAutoDenials('{"type":"ask_timeout_denied","permission_id":"per_1","rule":"r"}\n{"type":"ask_parked","permission_id":"per_2"}').map(d => [d.permission_id, d.reason, d.decision]),
+    [['per_1', 'ask_timeout_denied', 'rejected']]);
+  let clock = 0;
+  const view = { session_id: S, title: 't', directory: '/w', runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, running_children: 0, failed_children: [],
+    pending: [{ permission_id: 'per_5', session_id: C, action: 'edit', resource_preview: [], resources_omitted: 0 }] };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings: {}, now: () => clock, watch: async () => structuredClone(view),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  notifier.set(S, { url: URL_OK });
+  await notifier.tick();
+  view.pending = []; view.replied = [{ permission_id: 'per_5', session_id: C, reply: 'reject', reason: 'auto' }, { permission_id: 'per_6', reply: 'once' }];
+  clock += 60000; await notifier.tick();
+  const denied = sent.filter(e => e.type === 'workrelay.session.permission_auto_denied');
+  assert.equal(denied.length, 1); assert.deepEqual(denied[0].denials.map(d => d.permission_id), ['per_5']);
+});

@@ -30,10 +30,11 @@
 // Secrets (URL path, header value, HMAC secret) are never returned by any
 // tool, log line or event payload; tools see only the URL host and flags.
 import { createHmac, randomBytes } from 'node:crypto';
-import { openSync, closeSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
+import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { dirname, basename, join, isAbsolute, resolve as resolvePath } from 'node:path';
 import { isIP } from 'node:net';
 import { createPinnedWebhookTransport } from './events.mjs';
+import { managedText } from './managed_server.mjs';
 
 const SID = /^ses[A-Za-z0-9_-]{1,160}$/;
 const HEADER_NAME = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
@@ -73,9 +74,9 @@ export function validateSessionNotifySettings(value) {
   const ints = { stall_minutes: [1, 1440], min_interval_ms: [30000, 3600000], poll_interval_ms: [5000, 600000], max_targets: [1, 1000], ttl_hours: [1, 720] };
   const defaults = value?.default_targets;
   const ok = value && typeof value === 'object' && !Array.isArray(value) && value.enabled === true &&
-    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', ...Object.keys(ints)].includes(key)) &&
+    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', ...Object.keys(ints)].includes(key)) &&
     (value.state_file === undefined || typeof value.state_file === 'string' && value.state_file.startsWith('/') && !value.state_file.split('/').includes('..')) &&
-    (value.secrets_file === undefined || safePath(value.secrets_file)) && (value.clients_file === undefined || safePath(value.clients_file)) &&
+    (value.secrets_file === undefined || safePath(value.secrets_file)) && (value.permission_park_log === undefined || safePath(value.permission_park_log)) && (value.clients_file === undefined || safePath(value.clients_file)) &&
     (defaults === undefined || Array.isArray(defaults) && defaults.length <= 50 && defaults.every(validateDefaultTarget) &&
       new Set(defaults.map(entry => entry.name)).size === defaults.length &&
       (value.secrets_file !== undefined || defaults.every(entry => entry.secret === undefined))) &&
@@ -378,6 +379,41 @@ export function capEvent(event, maxBytes = EVENT_MAX_BYTES) {
   return { ...rest, task: { status: task.status, verification: task.verification }, truncated: true };
 }
 
+// Harness auto-deny records (permission-park.jsonl lines `ask_timeout_denied`
+// / `ask_hard_denied`) and native "reject" replies for asks this target was
+// told about. Rule/reason are redacted and bounded like other event text; the
+// event always says rejected, never approved or pending.
+export const AUTO_DENY_KINDS = new Set(['ask_timeout_denied', 'ask_hard_denied']);
+export function parseAutoDenials(text, maxLines = 2000) {
+  if (typeof text !== 'string') return [];
+  const out = [];
+  for (const line of text.split('\n').slice(-maxLines)) {
+    let entry; try { entry = JSON.parse(line); } catch { continue; }
+    if (!entry || typeof entry !== 'object') continue;
+    const kind = [entry.event, entry.type, entry.kind].find(value => AUTO_DENY_KINDS.has(value));
+    const permissionID = entry.permission_id ?? entry.permissionID ?? entry.request_id ?? entry.id;
+    if (!kind || typeof permissionID !== 'string') continue;
+    out.push(autoDenial({ permission_id: permissionID, session_id: entry.session_id ?? entry.sessionID, rule: entry.rule, reason: entry.reason ?? kind, source: kind }));
+  }
+  return out;
+}
+export function autoDenial({ permission_id, session_id, rule, reason, source }) {
+  const text = (value, max) => typeof value === 'string' && value ? managedText(value, max).text : null;
+  return { permission_id: text(permission_id, 200), child_session_id: text(session_id, 200), rule: text(rule, 240),
+    reason: text(reason, 400), source: text(source, 40) ?? 'native_reject', decision: 'rejected', approved: false, pending: false };
+}
+function readTail(path, maxBytes = 262144) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const size = fstatSync(fd).size;
+    const buffer = Buffer.alloc(Math.min(size, maxBytes));
+    readSync(fd, buffer, 0, buffer.length, Math.max(0, size - buffer.length));
+    return buffer.toString('utf8');
+  } catch { return ''; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 // Event detection for a blocking wait (workrelay_server_wait). `view` is the
 // session_watch shape (see managed_server.mjs); `state` is the caller's
 // per-wait memory: { initial_pending: Set, initial_failed: Set, saw_work,
@@ -423,6 +459,7 @@ function summarize(type, fields) {
     case 'failed': return `Session ${name} failed. Read the session to see what happened.`;
     case 'child_failed': return `Session ${name}: ${fields.child_session_ids.length} child session${fields.child_session_ids.length === 1 ? '' : 's'} failed while the run continues.`;
     case 'stalled': return `Session ${name} has shown no progress for ${fields.idle_minutes} minutes. Read it; consider steer or interrupt.`;
+    case 'permission_auto_denied': return `Session ${name}: ${fields.denials.length} permission ask${fields.denials.length === 1 ? ' was' : 's were'} automatically REJECTED (${[...new Set(fields.denials.map(d => d.rule ?? d.reason))].join(', ')}). Nothing was approved; read the session.`;
     default: return `Workrelay cannot observe session ${name}.`;
   }
 }
@@ -481,7 +518,7 @@ const BUSY = new Set(['running', 'blocked_on_permission']);
  * defaults: createDefaultTargets(...) (optional operator fallback targets).
  */
 export function createSessionNotifier({ watch, settings = {}, approvalUrl, serverId, defaults = createDefaultTargets(), clients = createClientDefaults(), statePath,
-  transport = createPinnedWebhookTransport({ timeoutMs: 10000 }), now = Date.now, log = () => {} } = {}) {
+  transport = createPinnedWebhookTransport({ timeoutMs: 10000 }), now = Date.now, log = () => {}, parkLogPath } = {}) {
   if (typeof watch !== 'function') throw Error('session notifier requires watch');
   const stallDefault = (settings.stall_minutes ?? 10) * MINUTE;
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
@@ -733,7 +770,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     t.expires_at = Math.max(t.expires_at, now() + ttl); persist();
   }
 
-  const IMPORTANT = new Set(['permission_asked', 'finished', 'failed']);
+  const IMPORTANT = new Set(['permission_asked', 'permission_auto_denied', 'finished', 'failed']);
   const readHint = sessionID => ({ tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } });
   function enqueue(t, sessionID, type, fields, { limited }) {
     const at = now();
@@ -844,6 +881,20 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
         directory: item.directory })), asks_omitted: Math.max(0, fresh.length - 5),
         decision: 'human_operator_only', ...(approvalUrl ? { approval_url: approvalUrl } : {}), ...taskFields(view.task_detail),
         guidance: 'A human operator must approve or deny on the Workrelay operator page; no agent tool can. Tell the human, then wait for the next event or read the session.' }, { limited: false });
+    }
+    // 1b) Asks this target was told about that were auto-denied (harness park
+    // log) or natively rejected (view.replied[].reply === 'reject').
+    const deniedSent = new Set(t.denied_notified ?? []);
+    const denials = [...(parkLogPath ? parseAutoDenials(readTail(parkLogPath)) : []),
+      ...(Array.isArray(view.replied) ? view.replied.filter(item => item?.reply === 'reject' && typeof item.permission_id === 'string')
+        .map(item => autoDenial({ ...item, source: 'native_reject' })) : [])]
+      .filter((item, index, all) => (notified.has(item.permission_id) || item.child_session_id === sessionID) && !deniedSent.has(item.permission_id) &&
+        all.findIndex(other => other.permission_id === item.permission_id) === index);
+    if (denials.length) {
+      for (const item of denials) deniedSent.add(item.permission_id);
+      t.denied_notified = [...deniedSent].slice(-200);
+      enqueue(t, sessionID, 'permission_auto_denied', { ...base, denials: denials.slice(0, 5), denials_omitted: Math.max(0, denials.length - 5),
+        decision: 'rejected', guidance: 'The ask was rejected automatically, not approved and no longer pending. Read the session to see how the run continued.' }, { limited: false });
     }
     // Progress bookkeeping for stall detection.
     const signature = JSON.stringify([view.last_activity_at, view.aggregate_status, view.running_children, (view.pending ?? []).length]);

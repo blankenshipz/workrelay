@@ -272,38 +272,72 @@ def _save_resume_state(path, state):
     os.replace(tmp, path)
 
 
-def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, text=RESUME_TEXT):
+def _root_owned(client, root, owner):
+    """True only when OpenCode metadata names ``owner`` as the bridge owner."""
+    try:
+        envelope = client.request("GET", f"/api/session/{root}")
+    except Exception:
+        return False
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    metadata = data.get("metadata") if isinstance(data, dict) else None
+    return (isinstance(data, dict) and data.get("id") == root and isinstance(metadata, dict) and
+            isinstance(metadata.get("agentComputerBridge"), str) and
+            metadata.get("agentComputerBridgeOwner") == owner)
+
+
+def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=None, text=RESUME_TEXT):
     """After a restart, send ONE resume message to each root with interrupted children.
 
-    Idempotent per (restart_id, root): the send is recorded in the private
-    ``state_path`` JSON file before returning, so a re-run of the same restart
-    never repeats it. Only direct children (parentID filter) are inspected.
-    Returns one result per root: resumed | already_sent | no_interrupted_children.
+    Idempotent per (restart_id, root): a send is recorded in the private
+    ``state_path`` JSON file only AFTER the POST succeeds (a failed POST is
+    retried by a re-run). An exclusive ``state_path + ".lock"`` flock covers the
+    whole read-check-send-save so concurrent runs never double-send. With
+    ``owner``, roots whose session metadata does not name that owner are
+    skipped. Only direct children (parentID filter) are inspected.
+    Returns one result per root: resumed | already_sent | no_interrupted_children
+    | not_owned | send_failed.
     """
+    import fcntl
+    import os
     _require(isinstance(restart_id, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", restart_id),
              "invalid restart identity")
-    state = _resume_state(state_path)
-    results = []
+    _require(owner is None or isinstance(owner, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", owner),
+             "invalid authorized owner")
     for root in root_ids:
         _require(isinstance(root, str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", root), "invalid session identity")
-        key = f"{restart_id}:{root}"
-        if key in state["sent"]:
-            results.append({"session": root, "status": "already_sent"})
-            continue
-        page = client.request("GET", "/api/session?" + urlencode({"parentID": root, "limit": 50, "order": "desc"}))
-        data = page.get("data") if isinstance(page, dict) else None
-        _require(isinstance(data, list) and len(data) <= 50, "child session page unavailable")
-        interrupted = [child["id"] for child in data if isinstance(child, dict) and child.get("parentID") == root and
-                       isinstance(child.get("id"), str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", child["id"]) and
-                       child.get("outcome") == "interrupted"]
-        if not interrupted:
-            results.append({"session": root, "status": "no_interrupted_children"})
-            continue
-        mid = "msg_" + secrets.token_hex(16)
-        # Record before sending: a crash between the two never causes a second send.
-        state["sent"][key] = {"message_id": mid, "children": interrupted[:10]}
-        _save_resume_state(state_path, state)
-        client.request("POST", f"/api/session/{root}/prompt",
-                       {"id": mid, "text": text.format(children=", ".join(interrupted[:10]))})
-        results.append({"session": root, "status": "resumed", "message_id": mid, "interrupted_children": interrupted[:10]})
-    return results
+    lock_fd = os.open(str(state_path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        state = _resume_state(state_path)
+        results = []
+        for root in root_ids:
+            key = f"{restart_id}:{root}"
+            if key in state["sent"]:
+                results.append({"session": root, "status": "already_sent"})
+                continue
+            if owner is not None and not _root_owned(client, root, owner):
+                results.append({"session": root, "status": "not_owned"})
+                continue
+            page = client.request("GET", "/api/session?" + urlencode({"parentID": root, "limit": 50, "order": "desc"}))
+            data = page.get("data") if isinstance(page, dict) else None
+            _require(isinstance(data, list) and len(data) <= 50, "child session page unavailable")
+            interrupted = [child["id"] for child in data if isinstance(child, dict) and child.get("parentID") == root and
+                           isinstance(child.get("id"), str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", child["id"]) and
+                           child.get("outcome") == "interrupted"]
+            if not interrupted:
+                results.append({"session": root, "status": "no_interrupted_children"})
+                continue
+            mid = "msg_" + secrets.token_hex(16)
+            try:
+                client.request("POST", f"/api/session/{root}/prompt",
+                               {"id": mid, "text": text.format(children=", ".join(interrupted[:10]))})
+            except Exception:
+                # Not recorded: a re-run of the same restart retries this root.
+                results.append({"session": root, "status": "send_failed", "interrupted_children": interrupted[:10]})
+                continue
+            state["sent"][key] = {"message_id": mid, "children": interrupted[:10]}
+            _save_resume_state(state_path, state)
+            results.append({"session": root, "status": "resumed", "message_id": mid, "interrupted_children": interrupted[:10]})
+        return results
+    finally:
+        os.close(lock_fd)

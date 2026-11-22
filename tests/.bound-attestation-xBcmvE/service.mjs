@@ -1,0 +1,1 @@
+export const discover=async()=>({url:"http://127.0.0.1:37871",auth:{}});export const headers=()=>({});

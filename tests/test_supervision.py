@@ -216,15 +216,67 @@ if __name__ == "__main__":
 
 class ResumeAfterRestartTest(unittest.TestCase):
     class Client:
-        def __init__(self, children):
-            self.children, self.posts = children, []
+        def __init__(self, children, owners=None, fail_posts=0):
+            self.children, self.posts, self.owners, self.fail_posts = children, [], owners or {}, fail_posts
 
         def request(self, method, path, body=None):
+            if method == "GET" and path.startswith("/api/session/"):
+                sid = path.rsplit("/", 1)[1]
+                return {"data": {"id": sid, "metadata": {"agentComputerBridge": "k-" + sid,
+                                                         "agentComputerBridgeOwner": self.owners.get(sid)}}}
             if method == "GET":
                 root = parse_qs(urlsplit(path).query)["parentID"][0]
                 return {"data": self.children.get(root, [])}
+            if self.fail_posts:
+                self.fail_posts -= 1
+                raise RuntimeError("POST failed")
             self.posts.append((path, body))
             return {"data": {"id": body["id"]}}
+
+    INTERRUPTED = {"ses_root1": [{"id": "ses_c1", "parentID": "ses_root1", "outcome": "interrupted"}],
+                   "ses_root2": [{"id": "ses_c2", "parentID": "ses_root2", "outcome": "interrupted"}]}
+
+    def test_owner_filter_skips_roots_not_owned(self):
+        from workrelay.supervision import resume_interrupted_roots
+        client = self.Client(self.INTERRUPTED, owners={"ses_root1": "alice", "ses_root2": "mallory"})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = resume_interrupted_roots(client, ["ses_root1", "ses_root2"], Path(tmp) / "r.json", restart_id="r1", owner="alice")
+        self.assertEqual([r["status"] for r in out], ["resumed", "not_owned"])
+        self.assertEqual([p[0] for p in client.posts], ["/api/session/ses_root1/prompt"])
+
+    def test_failed_send_is_not_recorded_and_retried(self):
+        from workrelay.supervision import resume_interrupted_roots
+        client = self.Client(self.INTERRUPTED, owners={"ses_root1": "alice"}, fail_posts=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "r.json"
+            first = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r1", owner="alice")
+            self.assertEqual(first[0]["status"], "send_failed")
+            self.assertFalse(state.exists() and "r1:ses_root1" in state.read_text())
+            second = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r1", owner="alice")
+            self.assertEqual(second[0]["status"], "resumed")
+            self.assertEqual(resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r1", owner="alice")[0]["status"], "already_sent")
+            self.assertEqual(len(client.posts), 1)
+
+    def test_concurrent_runs_hold_exclusive_lock(self):
+        import fcntl, os, threading
+        from workrelay.supervision import resume_interrupted_roots
+        client = self.Client(self.INTERRUPTED)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "r.json"
+            fd = os.open(str(state) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            out = []
+            worker = threading.Thread(target=lambda: out.append(resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r1")))
+            worker.start(); worker.join(0.3)
+            self.assertTrue(worker.is_alive())
+            self.assertEqual(client.posts, [])
+            fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+            worker.join(5)
+            self.assertEqual(out[0][0]["status"], "resumed")
+            threads = [threading.Thread(target=resume_interrupted_roots, args=(client, ["ses_root2"], state), kwargs={"restart_id": "r1"}) for _ in range(4)]
+            for t in threads: t.start()
+            for t in threads: t.join(5)
+            self.assertEqual(len(client.posts), 2)
 
     def test_one_resume_per_root_with_interrupted_children_and_idempotent(self):
         from workrelay.supervision import resume_interrupted_roots

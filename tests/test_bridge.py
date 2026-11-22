@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import hashlib
 import io
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import parse_qs, urlsplit
 import urllib.parse
 from unittest.mock import patch
 
@@ -39,6 +41,9 @@ class FakeClient:
             data = {"id": body["id"], "location": body["location"], "metadata": body["metadata"], "agent": body["agent"]}
             self.sessions[body["id"]] = data
             return {"data": data}
+        if path.startswith("/api/session?") and method == "GET":
+            parent = parse_qs(urlsplit(path).query)["parentID"][0]
+            return {"data": [{"id": "ses_child" + parent[-6:], "parentID": parent, "outcome": "interrupted"}]}
         bits = path.split("/")
         sid = bits[3]
         if len(bits) == 4:
@@ -129,6 +134,18 @@ class BridgeTests(unittest.TestCase):
         cancelled = self.run_bridge("cancel", "--key", "task1", "--owner", "dot-work")
         self.assertEqual(cancelled[0], 0, cancelled[2])
         self.assertIn(sid, FakeClient.sessions)
+
+    def test_resume_interrupted_all_from_owned_ledger(self):
+        rc, out, err = self.run_bridge("start", "--key", "task1", "--owner", "dot-work", "--text", "make a tiny file")
+        self.assertEqual((rc, err), (0, ""))
+        sid = json.loads(out)["session"]
+        command = ["resume-interrupted", "--owner", "dot-work", "--restart-id", "boot-1", "--all-interrupted"]
+        rc, out, err = self.run_bridge(*command)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual([(r["session"], r["status"]) for r in json.loads(out)], [(sid, "resumed")])
+        self.assertEqual([r["status"] for r in json.loads(self.run_bridge(*command)[1])], ["already_sent"])
+        with self.assertRaises((SystemExit, argparse.ArgumentError)):
+            self.run_bridge("resume-interrupted", "--owner", "dot-work", "--restart-id", "b", "--all-interrupted", "--root", sid)
 
     def test_admission_and_redaction(self):
         self.data["quota_command"] = str(self.config.parent / "missing")

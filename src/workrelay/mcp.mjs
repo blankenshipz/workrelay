@@ -871,7 +871,7 @@ export function createGateway(rawConfig, options = {}) {
   const sessionNotifier = notifySettings ? createSessionNotifier({ settings: notifySettings, serverId: managedServerID(config.managed_server),
     defaults: createDefaultTargets({ entries: notifySettings.default_targets ?? [], secretsFile: notifySettings.secrets_file, ...(options.notifyEnv ? { env: options.notifyEnv } : {}) }),
     clients: createClientDefaults({ file: sessionNotifyPaths(config).clientsPath }),
-    statePath: sessionNotifyPaths(config).statePath,
+    statePath: sessionNotifyPaths(config).statePath, parkLogPath: notifySettings.permission_park_log,
     approvalUrl: localOperatorPort ? `http://127.0.0.1:${localOperatorPort}/operator/permissions` : undefined,
     watch: sessionID => activityReader('session_watch', { session_id: sessionID, directories: activityDirectories() }, operatorClaims()),
     ...(options.notifyTransport ? { transport: options.notifyTransport } : {}),

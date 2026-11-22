@@ -478,7 +478,10 @@ def main(argv=None):
     resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root with interrupted children (idempotent per restart id)")
     resume.add_argument("--owner", required=True)
     resume.add_argument("--restart-id", required=True)
-    resume.add_argument("--root", action="append", required=True)
+    roots = resume.add_mutually_exclusive_group(required=True)
+    roots.add_argument("--root", action="append", help="exact root session id (repeatable)")
+    roots.add_argument("--all-interrupted", action="store_true",
+                       help="every root session in the private task ledger owned by --owner in the configured workspace")
     args = parser.parse_args(argv)
     try:
         if args.command in ("start", "respond"):
@@ -544,7 +547,17 @@ def main(argv=None):
             return 0
         if args.command == "resume-interrupted":
             from .supervision import resume_interrupted_roots
-            print(json.dumps(resume_interrupted_roots(client, args.root, state / "resume-after-restart.json", restart_id=args.restart_id)))
+            roots = args.root
+            if args.all_interrupted:
+                db = database(state)
+                try:
+                    rows = db.execute("SELECT session_id FROM tasks WHERE owner=? AND workspace=? ORDER BY rowid DESC LIMIT 200",
+                                      (args.owner, str(directory))).fetchall()
+                finally:
+                    db.close()
+                roots = [row[0] for row in rows if re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", row[0] or "")]
+            print(json.dumps(resume_interrupted_roots(client, roots, state / "resume-after-restart.json",
+                                                      restart_id=args.restart_id, owner=args.owner)))
             return 0
         if args.command == "discover":
             print(json.dumps(discover(config, client, directory, state, args.offset, args.limit)))
