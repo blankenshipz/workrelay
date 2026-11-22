@@ -12,3 +12,4 @@ tests/.workrelay-head-*/
 tests/.workrelay-managed-events-*/
 tests/.workrelay-token-error-*/
 tests/.private-tmp/
+tests/.bound-attestation-*/
