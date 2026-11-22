@@ -247,3 +247,63 @@ def enrolled_result(db, client, grant_id, authorized_owner, workspace, **bounds)
     _enrolled(db, client, grant_id, authorized_owner, workspace)
     return {**result, "grant_id": grant_id, "owner": authorized_owner,
             "access": "enrolled_read_only"}
+
+
+RESUME_TEXT = ("Workrelay: the server restarted and interrupted child session(s) of this task: {children}. "
+               "Re-check their state and resume or re-dispatch the interrupted work; do not repeat completed steps.")
+
+
+def _resume_state(path):
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) and isinstance(data.get("sent"), dict) else {"sent": {}}
+    except (OSError, ValueError):
+        return {"sent": {}}
+
+
+def _save_resume_state(path, state):
+    import os
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(state, handle, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, text=RESUME_TEXT):
+    """After a restart, send ONE resume message to each root with interrupted children.
+
+    Idempotent per (restart_id, root): the send is recorded in the private
+    ``state_path`` JSON file before returning, so a re-run of the same restart
+    never repeats it. Only direct children (parentID filter) are inspected.
+    Returns one result per root: resumed | already_sent | no_interrupted_children.
+    """
+    _require(isinstance(restart_id, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,80}", restart_id),
+             "invalid restart identity")
+    state = _resume_state(state_path)
+    results = []
+    for root in root_ids:
+        _require(isinstance(root, str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", root), "invalid session identity")
+        key = f"{restart_id}:{root}"
+        if key in state["sent"]:
+            results.append({"session": root, "status": "already_sent"})
+            continue
+        page = client.request("GET", "/api/session?" + urlencode({"parentID": root, "limit": 50, "order": "desc"}))
+        data = page.get("data") if isinstance(page, dict) else None
+        _require(isinstance(data, list) and len(data) <= 50, "child session page unavailable")
+        interrupted = [child["id"] for child in data if isinstance(child, dict) and child.get("parentID") == root and
+                       isinstance(child.get("id"), str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", child["id"]) and
+                       child.get("outcome") == "interrupted"]
+        if not interrupted:
+            results.append({"session": root, "status": "no_interrupted_children"})
+            continue
+        mid = "msg_" + secrets.token_hex(16)
+        # Record before sending: a crash between the two never causes a second send.
+        state["sent"][key] = {"message_id": mid, "children": interrupted[:10]}
+        _save_resume_state(state_path, state)
+        client.request("POST", f"/api/session/{root}/prompt",
+                       {"id": mid, "text": text.format(children=", ".join(interrupted[:10]))})
+        results.append({"session": root, "status": "resumed", "message_id": mid, "interrupted_children": interrupted[:10]})
+    return results

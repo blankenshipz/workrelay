@@ -212,3 +212,41 @@ class SupervisionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResumeAfterRestartTest(unittest.TestCase):
+    class Client:
+        def __init__(self, children):
+            self.children, self.posts = children, []
+
+        def request(self, method, path, body=None):
+            if method == "GET":
+                root = parse_qs(urlsplit(path).query)["parentID"][0]
+                return {"data": self.children.get(root, [])}
+            self.posts.append((path, body))
+            return {"data": {"id": body["id"]}}
+
+    def test_one_resume_per_root_with_interrupted_children_and_idempotent(self):
+        from workrelay.supervision import resume_interrupted_roots
+        client = self.Client({
+            "ses_root1": [{"id": "ses_c1", "parentID": "ses_root1", "outcome": "interrupted"},
+                          {"id": "ses_c2", "parentID": "ses_root1", "outcome": "succeeded"}],
+            "ses_root2": [{"id": "ses_c3", "parentID": "ses_root2", "outcome": "succeeded"}],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "resume.json"
+            first = resume_interrupted_roots(client, ["ses_root1", "ses_root2"], state, restart_id="r1")
+            self.assertEqual([r["status"] for r in first], ["resumed", "no_interrupted_children"])
+            self.assertEqual(first[0]["interrupted_children"], ["ses_c1"])
+            self.assertEqual(len(client.posts), 1)
+            self.assertEqual(client.posts[0][0], "/api/session/ses_root1/prompt")
+            self.assertIn("ses_c1", client.posts[0][1]["text"])
+            self.assertEqual(state.stat().st_mode & 0o077, 0)
+            again = resume_interrupted_roots(client, ["ses_root1", "ses_root2"], state, restart_id="r1")
+            self.assertEqual(again[0]["status"], "already_sent")
+            self.assertEqual(len(client.posts), 1)
+            # A later restart is a new event.
+            resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r2")
+            self.assertEqual(len(client.posts), 2)
+            with self.assertRaises(SupervisionError):
+                resume_interrupted_roots(client, ["bad"], state, restart_id="r3")

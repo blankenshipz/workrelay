@@ -40,7 +40,9 @@ const HEADER_NAME = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 const TARGET_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 export const NOTIFY_FORMATS = ['json', 'slack', 'text'];
-export const EVENT_SCHEMA_VERSION = 1;
+export const EVENT_SCHEMA_VERSION = 2;
+// Upper bound on one serialized event; optional task detail is dropped first.
+export const EVENT_MAX_BYTES = 8192;
 // Headers a caller may never set: framing, routing, our own event headers.
 const RESERVED_HEADERS = new Set(['host', 'content-length', 'content-type', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade',
   'te', 'trailer', 'proxy-authorization', 'proxy-connection', 'expect', 'cookie', 'user-agent']);
@@ -351,6 +353,62 @@ function loadState(path) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 function saveState(path, state) { writePrivateJSON(path, { version: 1, ...state }); }
+
+// Task detail for finished/failed/permission_asked (schema 2): harness
+// self-reported outcome, checks, review verdict and reviewed tree, HEAD
+// before/after, blocker/next action and usage, bounded to 3 tasks.
+export function taskFields(detail) {
+  if (!detail || typeof detail !== 'object') return {};
+  const tasks = Array.isArray(detail.tasks) ? detail.tasks.slice(0, 3).map(task => ({ task_id: task.task_id, status: task.status,
+    checks: (task.checks ?? []).slice(0, 12), checks_passed: task.checks_passed, checks_total: task.checks_total,
+    last_reported_status: task.last_reported_status ?? null,
+    ...Object.fromEntries(['review_verdict', 'reviewed_tree', 'head_before', 'head_after', 'blocker', 'next_action', 'usage']
+      .filter(key => task[key] !== undefined).map(key => [key, task[key]])) })) : undefined;
+  return { task: { status: typeof detail.status === 'string' ? detail.status : 'unknown', verification: detail.verification ?? 'unverified',
+    ...(tasks ? { tasks } : {}), ...(detail.tasks?.length > 3 ? { tasks_omitted: detail.tasks.length - 3 } : {}) } };
+}
+// Size cap: shrink task detail, then drop it, so the event stays deliverable.
+export function capEvent(event, maxBytes = EVENT_MAX_BYTES) {
+  const size = value => Buffer.byteLength(JSON.stringify(value));
+  if (size(event) <= maxBytes || !event.task) return event;
+  const slim = { ...event, task: { status: event.task.status, verification: event.task.verification,
+    ...(event.task.tasks ? { tasks: event.task.tasks.map(({ checks: _checks, ...task }) => task) } : {}) }, truncated: true };
+  if (size(slim) <= maxBytes) return slim;
+  const { task, ...rest } = slim;
+  return { ...rest, task: { status: task.status, verification: task.verification }, truncated: true };
+}
+
+// Event detection for a blocking wait (workrelay_server_wait). `view` is the
+// session_watch shape (see managed_server.mjs); `state` is the caller's
+// per-wait memory: { initial_pending: Set, initial_failed: Set, saw_work,
+// first_idle_at, last_signature, last_progress_at }. Returns an event or null.
+export const WAIT_EVENTS = ['finished', 'failed', 'permission_asked', 'child_failed', 'stalled'];
+export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EVENTS, stallMs = 10 * MINUTE, idleGraceMs = 5000 } = {}) {
+  const pending = view.pending ?? [];
+  const busy = BUSY.has(view.aggregate_status) || view.root_active === true || view.running_children > 0 || pending.length > 0;
+  const base = { session_id: view.session_id, title: view.title ?? null, status: view.aggregate_status ?? 'unknown' };
+  if (until.includes('permission_asked') && pending.length) return { event: 'permission_asked', ...base,
+    asks: pending.slice(0, 5).map(item => ({ permission_id: item.permission_id, child_session_id: item.session_id, action: item.action,
+      resource_preview: item.resource_preview })), asks_omitted: Math.max(0, pending.length - 5), decision: 'human_operator_only', ...taskFields(view.task_detail) };
+  const failed = (view.failed_children ?? []).filter(id => !state.initial_failed?.has(id));
+  if (until.includes('child_failed') && busy && failed.length) return { event: 'child_failed', ...base, child_session_ids: failed.slice(0, 10) };
+  const signature = JSON.stringify([view.last_activity_at, view.aggregate_status, view.running_children, pending.length]);
+  if (signature !== state.last_signature) { state.last_signature = signature; state.last_progress_at = now; }
+  if (busy) { state.saw_work = true; state.first_idle_at = undefined; }
+  else {
+    state.first_idle_at ??= now;
+    // Idle from the first look: allow a short grace for a just-queued input to start.
+    if (state.saw_work || now - state.first_idle_at >= idleGraceMs) {
+      const type = view.runtime_status === 'failed' ? 'failed' : 'finished';
+      if (until.includes(type)) return { event: type, ...base, outcome: view.runtime_status ?? null, task_outcome: view.task_outcome ?? null,
+        ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}), ...taskFields(view.task_detail) };
+    }
+  }
+  const lastActivity = Number.isSafeInteger(view.last_activity_at) && view.last_activity_at > 0 ? view.last_activity_at : state.last_progress_at;
+  if (until.includes('stalled') && busy && !pending.length && now - lastActivity >= stallMs)
+    return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE) };
+  return null;
+}
 
 // Human/agent readable one-line summary. Titles are untrusted session text.
 function summarize(type, fields) {
@@ -686,11 +744,12 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       t.deferred = { type, fields }; return;
     }
     if (limited) { t.last_limited_at = at; t.deferred = undefined; }
-    const event = { type: `workrelay.session.${type}`, schema_version: EVENT_SCHEMA_VERSION, event_id: 'evt_' + randomBytes(12).toString('hex'),
+    let event = { type: `workrelay.session.${type}`, schema_version: EVENT_SCHEMA_VERSION, event_id: 'evt_' + randomBytes(12).toString('hex'),
       source: 'workrelay', session_id: sessionID, ...(serverId ? { server_id: serverId } : {}), project_id: t.project_id ?? null, directory: t.directory ?? null,
       at: new Date(at).toISOString(), ...fields };
     event.summary = summarize(type, event);
     event.read = readHint(sessionID);
+    event = capEvent(event);
     t.outbox = [...(t.outbox ?? []), { event, attempts: 0, next_at: at }].slice(-20);
   }
   function flushDeferred(t, sessionID) {
@@ -783,7 +842,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       enqueue(t, sessionID, 'permission_asked', { ...base, asks: fresh.slice(0, 5).map(item => ({ permission_id: item.permission_id,
         child_session_id: item.session_id, action: item.action, resource_preview: item.resource_preview, resources_omitted: item.resources_omitted,
         directory: item.directory })), asks_omitted: Math.max(0, fresh.length - 5),
-        decision: 'human_operator_only', ...(approvalUrl ? { approval_url: approvalUrl } : {}),
+        decision: 'human_operator_only', ...(approvalUrl ? { approval_url: approvalUrl } : {}), ...taskFields(view.task_detail),
         guidance: 'A human operator must approve or deny on the Workrelay operator page; no agent tool can. Tell the human, then wait for the next event or read the session.' }, { limited: false });
     }
     // Progress bookkeeping for stall detection.
@@ -805,7 +864,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       t.finished_sent = true; t.saw_work = false; t.armed_at = undefined; t.deferred = undefined;
       enqueue(t, sessionID, view.runtime_status === 'failed' ? 'failed' : 'finished', { ...base, outcome: view.runtime_status, task_outcome: view.task_outcome,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}),
-        ...(view.tree_truncated ? { tree_truncated: true } : {}),
+        ...(view.tree_truncated ? { tree_truncated: true } : {}), ...taskFields(view.task_detail),
         next: readHint(sessionID),
         guidance: 'Runtime completion is not verified task success; read the session for the result.' }, { limited: false });
     }

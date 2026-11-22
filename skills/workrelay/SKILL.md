@@ -14,6 +14,18 @@ Use this skill only if the human enabled local computer tasks and supplied a pri
 
 This skill does not establish that Dot supports invoking these commands; verify connected-computer availability and real mobile round trip separately.
 
+## Managed-server progress: do not poll
+
+After `workrelay_server_start` (always pass `agent`, your stable name), end the
+turn and let the notify webhook wake you: `finished`, `failed` and
+`permission_asked` events carry the task outcome, checks, review verdict, HEAD
+before/after, blocker and next action, so a follow-up read is usually not needed.
+Use `workrelay_server_wait {session_id, until?, timeout_seconds?}` (max 50 s;
+returns the event or `{status:"timeout", retry_after_seconds}`) only when you
+must stay in the turn. When you do read, pass `since` (the last `revision`):
+an unchanged session returns one `unchanged` line with `retry_after_seconds`.
+`workrelay_server_read` already includes pending permission asks.
+
 ## Managed-server native questions
 
 When the authenticated managed-server tools are available, inspect the exact

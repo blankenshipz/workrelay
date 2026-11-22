@@ -191,3 +191,31 @@ test('SDK SSE streams incrementally, aborts on client disconnect, and bounds out
     });
   } finally { await close(gateway); await close(issuerServer); }
 });
+
+// 0.5.0: read `since` cursor and the blocking wait loop.
+import { readRevision, unchangedRead, waitForSessionEvent, waitViewFromRead, WAIT_MAX_SECONDS, AGENT_WARNING } from '../src/workrelay/mcp.mjs';
+
+test('read revision ignores message context and yields a compact unchanged result', () => {
+  const base = { session_id: 'ses_a', aggregate_status: 'running', pending_permissions: { count: 0, items: [] } };
+  assert.equal(readRevision({ ...base, context: { page: 1 } }), readRevision({ ...base, context: { page: 2 } }));
+  assert.notEqual(readRevision(base), readRevision({ ...base, aggregate_status: 'idle' }));
+  assert.match(readRevision(base), /^rev_[a-f0-9]{24}$/);
+  const unchanged = unchangedRead('ses_a', readRevision(base));
+  assert.equal(unchanged.status, 'unchanged'); assert.ok(unchanged.retry_after_seconds > 0);
+  assert.match(AGENT_WARNING, /agent/);
+});
+
+test('waitForSessionEvent returns the event, or times out within the 50 s cap', async () => {
+  let clock = 0;
+  const now = () => clock, sleep = async ms => { clock += ms; };
+  const running = { session_id: 'ses_a', aggregate_status: 'running', runtime_status: 'running', children: { running_count: 1, items: [] }, pending_permissions: { items: [] } };
+  const done = { ...running, aggregate_status: 'idle', runtime_status: 'succeeded', children: { running_count: 0, items: [] }, task_outcome: { status: 'completed', verification: 'harness_self_reported' } };
+  const reads = [running, running, done];
+  const finished = await waitForSessionEvent(async () => reads.shift() ?? done, { sessionID: 'ses_a', now, sleep });
+  assert.equal(finished.status, 'event'); assert.equal(finished.event, 'finished'); assert.equal(finished.task.status, 'completed');
+  clock = 0;
+  const timeout = await waitForSessionEvent(async () => running, { sessionID: 'ses_a', timeoutSeconds: 999, now, sleep });
+  assert.equal(timeout.status, 'timeout'); assert.ok(timeout.waited_seconds <= WAIT_MAX_SECONDS); assert.ok(timeout.retry_after_seconds > 0);
+  const view = waitViewFromRead({ ...running, children: { running_count: 0, items: [{ session_id: 'ses_c', status: 'failed' }] } });
+  assert.deepEqual(view.failed_children, ['ses_c']);
+});

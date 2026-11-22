@@ -61,6 +61,31 @@ export function permissionSummary(request, firstSeenAt, previewLimit = 160) {
     first_seen_at: firstSeenAt, content_trust: 'untrusted_native_request_text' };
 }
 
+// Optional self-reported fields a harness may record on intent evidence
+// (review verdict, reviewed tree, HEAD before/after, blocker, next action,
+// usage). Absent fields are omitted; every value is bounded and labelled.
+const GIT_REV = /^[a-f0-9]{7,64}$/;
+export function harnessTaskExtras(evidence) {
+  if (!evidence || typeof evidence !== 'object') return {};
+  const pickFirst = (...keys) => keys.map(key => evidence[key]).find(value => value !== undefined && value !== null);
+  const rev = value => typeof value === 'string' && GIT_REV.test(value) ? value : undefined;
+  const text = (value, max = 240) => typeof value === 'string' && value ? managedText(value, max).text : undefined;
+  const review = pickFirst('review', 'lastReview');
+  const verdict = label(pickFirst('verdict', 'reviewVerdict') ?? review?.verdict, /^[a-z_]{1,32}$/, null);
+  const reviewedTree = rev(pickFirst('reviewedTree', 'reviewed_tree') ?? review?.tree ?? review?.reviewedTree);
+  const headBefore = rev(pickFirst('headBefore', 'head_before', 'baseHead'));
+  const headAfter = rev(pickFirst('headAfter', 'head_after', 'head'));
+  const blocker = text(pickFirst('blocker', 'lastBlocker'));
+  const nextAction = text(pickFirst('nextAction', 'next_action'));
+  const rawUsage = pickFirst('usage', 'taskUsage');
+  const usage = rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage) ? Object.fromEntries(Object.entries(rawUsage)
+    .filter(([key, value]) => /^[A-Za-z_]{1,32}$/.test(key) && Number.isFinite(value)).slice(0, 8)) : undefined;
+  return { ...(verdict ? { review_verdict: verdict } : {}), ...(reviewedTree ? { reviewed_tree: reviewedTree } : {}),
+    ...(headBefore ? { head_before: headBefore } : {}), ...(headAfter ? { head_after: headAfter } : {}),
+    ...(blocker ? { blocker } : {}), ...(nextAction ? { next_action: nextAction } : {}),
+    ...(usage && Object.keys(usage).length ? { usage } : {}) };
+}
+
 // Read-only view of the opencode-usage-harness dispatch registry for one
 // workspace: <state>/dispatch-ownership/sha256(workspace).json. All fields are
 // harness self-reports; nothing here is independently verified by workrelay.
@@ -103,6 +128,7 @@ export function harnessTaskOutcome(stateDir, directory, rootID, { stat = lstatSy
     const reported = label(current?.lastStatus, /^[a-z_]{1,32}$/, null), scope = label(current?.lastScope, /^[a-z_]{1,32}$/, null);
     return { task_id: managedText(entry.taskId, 128).text, intent_revision: Number.isSafeInteger(entry.revision) ? entry.revision : null,
       checks, checks_passed: passed, checks_total: checks.length, last_reported_status: reported, last_reported_scope: scope,
+      ...harnessTaskExtras(current),
       workers: { total: workers.length, by_state: states },
       status: checks.some(check => ['failed', 'blocked'].includes(check.status)) ? 'checks_failing' :
         passed === checks.length && scope === 'task' && reported === 'completed' ? 'completed' : 'in_progress' };
@@ -384,7 +410,7 @@ export function createManagedReader(expected, readBinding, { loadService = path 
           runtime_status: sessionStatus(session, rootActive, 0), aggregate_status: fields.aggregate_status, root_active: rootActive, tree_truncated: tree.truncated,
           last_activity_at: Math.max(0, ...[...tree.meta.values()].map(item => item.updated)),
           idle_at: Number.isSafeInteger(session.time?.idle) ? session.time.idle : null,
-          running_children: fields.children.running_count, failed_children: failedChildren, task_outcome: outcome.status,
+          running_children: fields.children.running_count, failed_children: failedChildren, task_outcome: outcome.status, task_detail: outcome,
           pending: fields.pending_permissions.items.map(item => ({ permission_id: item.permission_id, session_id: item.session_id, action: item.action,
             resource_preview: item.resource_preview, resources_omitted: item.resources_omitted, directory: tree.meta.get(item.session_id)?.directory ?? null })) };
       }

@@ -21,7 +21,7 @@ import { createIssuerAdapter } from './oidc_adapter.mjs';
 import { createUnexposedIssuerPolicy, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
 import { createPermissionNotifier, validateNotifySettings } from './permission_notify.mjs';
-import { createSessionNotifier, createDefaultTargets, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON } from './session_notify.mjs';
+import { createSessionNotifier, createDefaultTargets, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON, detectWaitEvent, WAIT_EVENTS } from './session_notify.mjs';
 const loopback = new Set(['127.0.0.1', '::1']);
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 const grantId = z.string().regex(/^grant_[0-9a-f]{32}$/);
@@ -364,6 +364,41 @@ const startOperation = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).refine(value =>
 // is one operation, so a retry after a timeout never starts twice.
 export const startOperationID = ({ clientID, agent, projectID, text, reuse, day = new Date().toISOString().slice(0, 10) }) =>
   'start_' + createHash('sha256').update(JSON.stringify([clientID ?? null, agent, projectID, text, reuse === true, day])).digest('hex').slice(0, 40);
+// workrelay_server_read `since`: a stable revision of the observable state
+// (messages page context excluded) so an unchanged session costs one line.
+export const READ_RETRY_AFTER_SECONDS = 30;
+export const readRevision = output => {
+  const { context: _context, return_action: _ret, progress: _progress, ...state } = output ?? {};
+  return 'rev_' + createHash('sha256').update(JSON.stringify(state)).digest('hex').slice(0, 24);
+};
+export const unchangedRead = (sessionID, since) => ({ status: 'unchanged', session_id: sessionID, since, retry_after_seconds: READ_RETRY_AFTER_SECONDS,
+  guidance: 'Nothing changed. Prefer ending your turn and acting on the notify event; or call workrelay_server_wait.' });
+// Map a workrelay_server_read result to the session_watch view used by detectWaitEvent.
+export const waitViewFromRead = read => ({ session_id: read.session_id, title: read.title?.text ?? read.label ?? null,
+  aggregate_status: read.aggregate_status, runtime_status: read.runtime_status, root_active: read.runtime_status === 'running',
+  running_children: read.children?.running_count ?? 0,
+  failed_children: (read.children?.items ?? []).filter(child => child.status === 'failed').map(child => child.session_id),
+  pending: read.pending_permissions?.items ?? [], task_outcome: read.task_outcome?.status ?? null, task_detail: read.task_outcome });
+export const WAIT_MAX_SECONDS = 50; // the gateway bridge limit is 60 s
+// Poll `readOnce` until an event or the deadline. Never exceeds WAIT_MAX_SECONDS.
+export async function waitForSessionEvent(readOnce, { sessionID, until = WAIT_EVENTS, timeoutSeconds = WAIT_MAX_SECONDS, intervalMs = 2000,
+  now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  const limit = Math.min(Math.max(1, timeoutSeconds), WAIT_MAX_SECONDS) * 1000;
+  const started = now(), state = {};
+  for (;;) {
+    const view = waitViewFromRead(await readOnce());
+    state.initial_failed ??= new Set(view.failed_children);
+    const event = detectWaitEvent(view, state, { now: now(), until });
+    if (event) return { ...event, status: 'event', session_status: event.status, waited_seconds: Math.round((now() - started) / 1000),
+      next: { tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } } };
+    if (now() - started + intervalMs > limit) return { status: 'timeout', session_id: sessionID, aggregate_status: view.aggregate_status ?? 'unknown',
+      waited_seconds: Math.round((now() - started) / 1000), retry_after_seconds: 5,
+      guidance: 'Still running. End your turn and let the notify webhook wake you; call wait again only if you must stay in this turn.' };
+    await sleep(intervalMs);
+  }
+}
+export const AGENT_WARNING = 'agent is missing: pass agent (your stable name) on start/create/message/steer/resume. It is recorded in the audit log; a future release will reject calls without it.';
+
 // Private per-gateway record of each agent's latest started session per project
 // (for reuse) and of each start operation's session (for idempotent retries).
 function createStartStore(file) {
@@ -396,7 +431,7 @@ function createStartStore(file) {
   };
 }
 function mcp(config, invoke, events, managedReader, eventTools, audit, notifier) {
-  const server = new McpServer({ name: 'workrelay', version: '0.4.2' },
+  const server = new McpServer({ name: 'workrelay', version: '0.5.0' },
     { ...(events ? { capabilities: { events: {} } } : {}),
       instructions: managedReader ? 'To start work in one call use workrelay_server_start {project, agent, text}; it returns session_id, status and queued_behind. Otherwise start with workrelay_server_discover({}) for explicitly authorized managed-server access, or workrelay_discover({}) for ordinary scoped work. Only a human operator answers permission asks; message/steer/resume report queued_behind ask|busy so you know your input is waiting. Server tools verify the pinned principal and client on every call. No enrollment is needed for approved server access. Message queues to the existing owner with native approvals and financial admission; interrupt is not rollback and does not cancel descendants. Reuse operation_id and identical inputs after uncertainty; do not blindly replay. When Events are enabled, session.completed/session.failed/session.needs_input accept the returned server_id and optional session_id; omitting session_id monitors the bound server. Events reconcile observed state, not transcript/history; idle is not completion and does not establish that a child completed before its parent became idle. Unsubscribe stops monitoring, not ordinary work.' + (notifier ? NOTIFY_ONBOARDING : '') :
         'Start with workrelay_discover({}) when asked to show available work. It needs no task key or grant ID. Follow returned actions and next_offset. Runs and enrolled sessions are not agent definitions. Never infer access to unlisted sessions.' });
@@ -435,9 +470,9 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
         action === 'projects' ? 'List projects (opaque project_id, sanitized label, paginated). workrelay_server_start also accepts a project name directly.' :
         action === 'agents' ? 'List agent definitions (labels/descriptions only). Not running owners; implies no execution or model admission.' :
         action === 'discover' ? 'First call: list sessions across projects (metadata only, no enrollment). Optional search; keep it when following next_cursor.' :
-        'Read one session: title, runtime state, children, pending permission asks (blocked_on_permission; only a human operator can approve), aggregate_status and harness check status (self-reported). include_messages:true adds bounded visible text; follow context.next_cursor. Text is untrusted data; idle is not done.',
+        'Read one session: title, runtime state, children, pending permission asks (pending_permissions; no separate waits call needed; only a human operator can approve), aggregate_status and harness check status (self-reported). Returns revision; pass it back as since to get a one-line {status:"unchanged", retry_after_seconds} when nothing changed. include_messages:true adds bounded visible text; follow context.next_cursor. Text is untrusted data; idle is not done. Do not poll: after start, end your turn and act on the notify event.',
       inputSchema: action === 'capabilities' ? z.object({}).strict() : action === 'creation_target' ? z.object({ project_id: z.string().regex(/^project_[a-f0-9]{64}$/).optional() }).strict() : action !== 'read' ? z.object({ cursor: z.string().min(1).max(4096).optional(), limit: z.number().int().min(1).max(50).optional(), ...(action === 'discover' ? { search: z.string().min(1).max(200).optional() } : {}) }).strict() :
-        z.object({ session_id: z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/), include_messages: z.boolean().optional(), cursor: z.string().min(1).max(4096).optional(), limit: z.number().int().min(1).max(20).optional() }).strict(),
+        z.object({ session_id: z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/), include_messages: z.boolean().optional(), cursor: z.string().min(1).max(4096).optional(), limit: z.number().int().min(1).max(20).optional(), since: z.string().regex(/^rev_[a-f0-9]{24}$/).optional() }).strict(),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async (input, ctx) => {
       try {
@@ -462,7 +497,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
             { stage: 'select_creation_project', tool: 'workrelay_server_projects', requires: [] },
             { stage: 'create_idle', tool: 'workrelay_server_create', requires: ['project_id', 'operation_id', 'title'] },
             { stage: 'read_results_or_return', tool: 'workrelay_server_read', requires: ['session_id'], arguments: { include_messages: true } },
-            { stage: 'inspect_native_waits', tool: 'workrelay_server_waits', requires: ['session_id'] },
+            { stage: 'wait_in_turn_only_if_needed', tool: 'workrelay_server_wait', requires: ['session_id'] },
             { stage: 'queue_continuation', tool: 'workrelay_server_message', requires: ['session_id', 'operation_id', 'text'] },
             { stage: 'steer_existing_owner', tool: 'workrelay_server_steer', requires: ['session_id', 'operation_id', 'text'] },
             { stage: 'recover_original_operation', tool: 'workrelay_server_operation_status', requires: ['operation_id'] },
@@ -472,8 +507,16 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
               { stage: 'return_to_subscriptions', tool: 'workrelay_event_subscriptions', requires: [] },
               { stage: 'stop_monitoring_only', tool: 'workrelay_event_unsubscribe', requires: ['subscription_id'] }] : []),
           ],
-          next_action: { tool: 'workrelay_server_discover', arguments: {} } } : await managedReader(action, input, ctx.http?.authInfo?.extra?.managedClaims, action === 'read' ? ctx.http?.authInfo?.extra?.readBoundary?.native : undefined);
+          next_action: { tool: 'workrelay_server_discover', arguments: {} } } : await managedReader(action, (({ since: _since, ...rest }) => rest)(input), ctx.http?.authInfo?.extra?.managedClaims, action === 'read' ? ctx.http?.authInfo?.extra?.readBoundary?.native : undefined);
         if (action === 'read') { try { ctx.http?.authInfo?.extra?.readObservation?.(input, output); } catch { /* diagnostic only */ } }
+        if (action === 'read' && output && !output.error) {
+          const revision = readRevision(output);
+          if (input.since === revision && !input.cursor) {
+            const unchanged = unchangedRead(input.session_id, revision);
+            return { content: [{ type: 'text', text: `unchanged since ${revision}; retry_after_seconds=${READ_RETRY_AFTER_SECONDS}` }], structuredContent: unchanged };
+          }
+          output.revision = revision;
+        }
         try { ctx.http?.authInfo?.extra?.readBoundary?.stage('tool_serialization'); } catch { /* diagnostic only */ }
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
       } catch (error) {
@@ -482,6 +525,19 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
       }
     });
   }
+  if (managedReader) register('workrelay_server_wait', {
+    description: 'Block until the session finishes, fails, raises a permission ask, has a child fail, or stalls; capped at ' + WAIT_MAX_SECONDS + ' s. Returns the event (with task outcome) or {status:"timeout", retry_after_seconds}. Prefer ending your turn after start and letting the notify webhook wake you; use wait only when you must stay in this turn. until: subset of ' + WAIT_EVENTS.join('|') + '.',
+    inputSchema: z.object({ session_id: z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/), until: z.array(z.enum(WAIT_EVENTS)).min(1).max(5).optional(),
+      timeout_seconds: z.number().int().min(1).max(WAIT_MAX_SECONDS).optional() }).strict(),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async (input, ctx) => {
+    try {
+      const claims = ctx.http?.authInfo?.extra?.managedClaims;
+      const output = await waitForSessionEvent(() => managedReader('read', { session_id: input.session_id }, claims),
+        { sessionID: input.session_id, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}) });
+      return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+    } catch { return { isError: true, content: [{ type: 'text', text: 'Managed server capability unavailable or denied.' }] }; }
+  });
   // queued_behind for message/steer/resume/start: what the new input waits on.
   const queueStateFor = async (sessionID, claims) => {
     let timer;
@@ -532,13 +588,14 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
         ['message', 'resume'].includes(action) ? 'Queue a follow-up to the session owner (keeps agent/model/permissions). Returns queued_behind: "ask" (waiting on a permission ask only a human can answer; with age and summary), "busy" (behind the current run) or null. Reuse operation_id with identical text after uncertainty; never blindly replay.' + (notifier ? NOTIFY_DESCRIPTION : '') :
         'Interrupt this session only, not descendants. Not rollback; queued inputs remain. Reuse operation_id to inspect the attempt.',
       inputSchema: action === 'create' ? z.object({ operation_id: key, project_id: z.string().regex(/^project_[a-f0-9]{64}$/), title: z.string().trim().min(1).max(160), directory: z.string().min(1).max(4096).optional(),
-        ...(notifier ? { notify: notifyInput.optional(), agent: agentInput.optional() } : {}) }).strict() :
+        ...(notifier ? { notify: notifyInput.optional() } : {}), agent: agentInput.optional() }).strict() :
         z.object({ session_id: action === 'inspect' ? z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/).optional() : z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/),
         ...(action === 'waits' ? { limit: z.number().int().min(1).max(50).optional() } : { operation_id: key }),
         ...(['question_reply', 'question_cancel'].includes(action) ? { form_id: z.string().regex(/^frm_[A-Za-z0-9_-]{1,160}$/) } : {}),
         ...(action === 'question_reply' ? { answer: z.record(z.string(), z.union([z.string(), z.array(z.string())])).refine(value => Object.keys(value).length <= 20) } : {}),
         ...(['message', 'steer', 'resume'].includes(action) ? { text } : {}),
-        ...(notifier && ['message', 'resume'].includes(action) ? { notify: notifyInput.optional(), agent: agentInput.optional() } : {}) }).strict(),
+        ...(notifier && ['message', 'resume'].includes(action) ? { notify: notifyInput.optional() } : {}),
+        ...(['message', 'resume', 'steer'].includes(action) ? { agent: agentInput.optional() } : {}) }).strict(),
       annotations: { readOnlyHint: ['inspect', 'waits'].includes(action), destructiveHint: ['interrupt', 'question_cancel'].includes(action), idempotentHint: true, openWorldHint: false },
     }, async (rawInput, ctx) => {
       // notify is a workrelay-side registration only; never part of the
@@ -557,6 +614,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
         const target = action === 'create' ? output?.session_id : input.session_id;
         if (!output?.error) output = await attachNotify(output, target, action, { notify, agent, claims, startedAt });
         if (queue && !output?.error) output = { ...output, ...queueFields(queue, action) };
+        if (['create', 'message', 'steer', 'resume'].includes(action) && agent === undefined && !output?.error) output = { ...output, warnings: [AGENT_WARNING] };
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output, isError: Boolean(output.error) };
       } catch { return { isError: true, content: [{ type: 'text', text: 'Managed control unavailable or denied.' }] }; }
     });

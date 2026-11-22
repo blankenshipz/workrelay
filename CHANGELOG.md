@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-11-22
+
+- New MCP tool `workrelay_server_wait {session_id, until?, timeout_seconds?}`: blocks until the session is finished, failed, raises a permission ask, has a child fail, or stalls, capped at 50 s (inside the gateway's 60 s bridge limit). Returns the event (same detection as session notify, now shared as `detectWaitEvent`) or `{status:"timeout", retry_after_seconds}`. Read-only; authorized through the same managed read path as `workrelay_server_read`.
+- `workrelay_server_read` returns a `revision` and accepts `since`: when nothing observable changed it returns a one-line `{status:"unchanged", since, retry_after_seconds}`. Read already includes pending permission asks; descriptions, the skill and `docs/mcp-local.md` now say: after start, end the turn and let the webhook wake you; use wait only when you must stay in the turn.
+- Session notify events are `schema_version` 2: `finished`, `failed` and `permission_asked` carry `task` (harness self-reported status, checks, and where the harness records them: review verdict, reviewed tree, HEAD before/after, blocker, next action, usage), bounded to 3 tasks. Events are capped at 8 KiB; task detail is slimmed, then dropped (`truncated: true`). Redaction is unchanged.
+- Tool audit lines record the self-declared `agent` argument (null if absent). `create`, `message`, `steer` and `resume` without `agent` return a `warnings` entry (warn this release; a later release will reject). `steer` now accepts `agent`.
+- Supervision: `resume_interrupted_roots` (CLI `resume-interrupted --owner --restart-id --root ...`) sends one resume message to each root session with interrupted direct children after a restart; idempotent per restart id via a private state file written before the send.
+
 ## 0.4.2 - 2026-11-20
 
 - Fix: the first managed create (and so the first `workrelay_server_start`) for a project directory OpenCode had not touched since it started could fail with `UNEXPECTED_PREPOST`. On such a cold location OpenCode boots the location and answers the target agent lookup (`GET /api/agent/<agent>`) with 404 before its config and plugins have populated the agent registry. A native 404 on that lookup is now retried with bounded backoff (0.5, 1, 2, 4 s) before any POST, re-checking authority on each read. A 2xx with a foreign or malformed definition is still denied at once, and a persistent 404 still denies after the bound.

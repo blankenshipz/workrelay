@@ -1,6 +1,7 @@
 // Structured audit log of gateway MCP tool calls: one JSON line per call.
 //
 // Records ONLY: timestamp, tool name, session ID, operation key, OAuth client ID,
+// the self-declared agent name (null if absent),
 // duration and a closed status/error category. Never message text, prompts,
 // answers, other tool arguments, tool output, tokens, secrets or exception text.
 // Every identifier is re-validated against a fixed pattern before it is written.
@@ -16,6 +17,7 @@ const SESSION = /^ses[A-Za-z0-9_-]{1,160}$/;
 const OPERATION = /^[A-Za-z0-9_-]{1,80}$/;
 const CLIENT = /^[\x21-\x7e]{1,2048}$/;
 const TOOL = /^workrelay_[a-z_]{1,64}$/;
+const AGENT = /^[A-Za-z0-9._-]{1,64}$/;
 const CONTROL_CATEGORIES = {
   CONTROL_AUTHORIZATION_OR_VALIDATION_DENIED: 'denied', CONTROL_NOT_SENT: 'denied',
   CONTROL_UNCERTAIN: 'uncertain', CONTROL_RECONCILE_EXISTING: 'conflict',
@@ -66,6 +68,7 @@ export function auditEntry({ tool, input, ctx, result, thrown, durationMs, now =
     session_id: pick(SESSION, input?.session_id, out?.session_id),
     operation_key: pick(OPERATION, input?.operation_id, input?.key),
     client_id: pick(CLIENT, ctx?.http?.authInfo?.extra?.managedClaims?.client_id),
+    agent: pick(AGENT, input?.agent),
     duration_ms: Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : null,
     ...auditOutcome(result, thrown, codes),
   };

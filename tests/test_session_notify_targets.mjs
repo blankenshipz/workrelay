@@ -89,7 +89,7 @@ test('event schema: stable type, ids, session/server/project/directory, summary 
   await h.run();
   assert.equal(h.sent.length, 1);
   const event = JSON.parse(h.sent[0].body);
-  assert.equal(event.type, 'workrelay.session.finished'); assert.equal(event.schema_version, 1); assert.equal(event.source, 'workrelay');
+  assert.equal(event.type, 'workrelay.session.finished'); assert.equal(event.schema_version, 2); assert.equal(event.source, 'workrelay');
   assert.match(event.event_id, /^evt_[a-f0-9]{24}$/);
   assert.equal(event.session_id, S); assert.equal(event.server_id, 'srv_' + 'b'.repeat(64)); assert.equal(event.project_id, 'project_' + 'a'.repeat(64));
   assert.equal(event.directory, '/home/u/work/demodirector'); assert.match(event.summary, /finished/);

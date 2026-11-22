@@ -15,7 +15,7 @@ const fixtureDirs = [];
 after(() => Promise.all(fixtureDirs.map(dir => rm(dir, { recursive: true, force: true }))));
 const privateDir = async () => { const dir = await mkdtemp(join(tmpdir(), 'tool-audit-')); await chmod(dir, 0o700); fixtureDirs.push(dir); return dir; };
 const lines = async path => (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-const FIELDS = ['client_id', 'duration_ms', 'operation_key', 'session_id', 'status', 'tool', 'ts'];
+const FIELDS = ['agent', 'client_id', 'duration_ms', 'operation_key', 'session_id', 'status', 'tool', 'ts'];
 
 test('audit_log config: private default, explicit opt-out, bounded explicit settings', () => {
   assert.equal(auditSettings({}), null, 'no private state directory: disabled by default');
@@ -41,7 +41,9 @@ test('audit entries carry only ids, duration and closed outcome; never content o
   const ok = auditEntry({ tool: 'workrelay_server_message', input, ctx, durationMs: 12.6, now: () => 0, codes,
     result: { content: [{ type: 'text', text: secret }], structuredContent: { phase: 'queued', session_id: 'ses_abc', message: secret } } });
   assert.deepEqual(ok, { ts: '1970-01-01T00:00:00.000Z', tool: 'workrelay_server_message', session_id: 'ses_abc', operation_key: 'op-1',
-    client_id: 'https://chatgpt.com/oauth/client.json', duration_ms: 13, status: 'ok' });
+    client_id: 'https://chatgpt.com/oauth/client.json', agent: null, duration_ms: 13, status: 'ok' });
+  assert.equal(auditEntry({ tool: 'workrelay_server_start', input: { agent: 'grok-1' }, now: () => 0 }).agent, 'grok-1');
+  assert.equal(auditEntry({ tool: 'workrelay_server_start', input: { agent: 'bad name!' }, now: () => 0 }).agent, null);
   assert.doesNotMatch(JSON.stringify(ok), /SECRET|sk-live|eyJ|home\/secret/);
 
   // Create learns its session ID from the result; legacy tools use their task key.

@@ -265,3 +265,44 @@ test('review: unobservable is flushed on the failure path; child failures merge;
   for (let i = 0; i < 14; i++) { g.advance(30000); await g.notifier.tick(); }
   assert.deepEqual(g.sent.map(event => event.type), ['workrelay.session.unobservable']);
 });
+
+// 0.5.0: wait detection, schema 2 task detail and size cap.
+import { detectWaitEvent, taskFields, capEvent, EVENT_SCHEMA_VERSION } from '../src/workrelay/session_notify.mjs';
+import { harnessTaskExtras } from '../src/workrelay/managed_server.mjs';
+
+test('detectWaitEvent: ask, child failure, finished after work, idle grace, stall, until filter', () => {
+  const view = over => ({ session_id: S, title: 't', aggregate_status: 'running', runtime_status: 'running', root_active: true, running_children: 0, failed_children: [], pending: [], ...over });
+  const ask = detectWaitEvent(view({ aggregate_status: 'blocked_on_permission', pending: [{ permission_id: 'per_1', session_id: C, action: 'bash', resource_preview: ['ls'] }] }), {}, { now: 0 });
+  assert.equal(ask.event, 'permission_asked'); assert.equal(ask.asks[0].permission_id, 'per_1');
+  assert.equal(detectWaitEvent(view({ failed_children: [C] }), { initial_failed: new Set() }, { now: 0 }).event, 'child_failed');
+  assert.equal(detectWaitEvent(view({ failed_children: [C] }), { initial_failed: new Set([C]) }, { now: 0 }), null);
+  const state = {};
+  assert.equal(detectWaitEvent(view(), state, { now: 0 }), null);
+  const done = detectWaitEvent(view({ aggregate_status: 'idle', runtime_status: 'succeeded', root_active: false, task_detail: { status: 'completed', verification: 'harness_self_reported', tasks: [{ task_id: 'T1', status: 'completed', checks: [], checks_passed: 1, checks_total: 1, review_verdict: 'approved', head_after: 'abcdef1' }] } }), state, { now: 1000 });
+  assert.equal(done.event, 'finished'); assert.equal(done.task.tasks[0].review_verdict, 'approved'); assert.equal(done.task.tasks[0].head_after, 'abcdef1');
+  // Already idle at first look: only after the grace period.
+  const idle = view({ aggregate_status: 'idle', runtime_status: 'failed', root_active: false }), fresh = {};
+  assert.equal(detectWaitEvent(idle, fresh, { now: 0 }), null);
+  assert.equal(detectWaitEvent(idle, fresh, { now: 6000 }).event, 'failed');
+  assert.equal(detectWaitEvent(idle, {}, { now: 0, idleGraceMs: 0, until: ['permission_asked'] }), null);
+  const stall = detectWaitEvent(view({ last_activity_at: 1 }), {}, { now: 11 * 60000 });
+  assert.equal(stall.event, 'stalled'); assert.equal(stall.idle_minutes, 10);
+});
+
+test('schema 2 task fields are bounded and the event size cap drops detail first', () => {
+  assert.equal(EVENT_SCHEMA_VERSION, 2);
+  assert.deepEqual(taskFields(undefined), {});
+  const tasks = Array.from({ length: 5 }, (_, i) => ({ task_id: 'T' + i, status: 'in_progress', checks: Array.from({ length: 12 }, (_, j) => ({ check_id: 'c'.repeat(120) + j, status: 'passed' })), checks_passed: 12, checks_total: 12, blocker: 'x'.repeat(240) }));
+  const fields = taskFields({ status: 'in_progress', verification: 'harness_self_reported', tasks });
+  assert.equal(fields.task.tasks.length, 3); assert.equal(fields.task.tasks_omitted, 2);
+  const capped = capEvent({ type: 'workrelay.session.finished', ...fields }, 2048);
+  assert.ok(Buffer.byteLength(JSON.stringify(capped)) <= 2048); assert.equal(capped.truncated, true); assert.equal(capped.task.status, 'in_progress');
+  const small = { type: 'x', ...taskFields({ status: 'completed' }) };
+  assert.equal(capEvent(small), small);
+});
+
+test('harnessTaskExtras keeps only well-formed self-reported fields', () => {
+  assert.deepEqual(harnessTaskExtras(undefined), {});
+  const extras = harnessTaskExtras({ review: { verdict: 'needs_fixes', tree: 'a'.repeat(40) }, headBefore: 'b'.repeat(40), headAfter: 'not a sha', blocker: 'waiting on api key', nextAction: 'rerun tests', usage: { input_tokens: 10, cost: 'x', bad_key$: 1 } });
+  assert.deepEqual(extras, { review_verdict: 'needs_fixes', reviewed_tree: 'a'.repeat(40), head_before: 'b'.repeat(40), blocker: 'waiting on api key', next_action: 'rerun tests', usage: { input_tokens: 10 } });
+});

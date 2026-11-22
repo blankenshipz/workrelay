@@ -26,7 +26,7 @@ An owner-only `managed-control.sqlite` ledger reserves the operation, determinis
 
 A session can remain native-active while its question tool waits. Queued chat
 text is not a form answer: it may remain unread until the question is settled.
-Read `workrelay_server_waits` before interpreting a quiet session as stalled.
+`workrelay_server_read` lists pending permission asks itself (`pending_permissions`), so no separate waits call is needed. After `workrelay_server_start`, end your turn and act on the notify event; use `workrelay_server_wait` (blocks up to 50 s) only when you must stay in the turn, and pass `since` (the `revision` from the last read) so an unchanged session returns one line.
 
 Use `workrelay_server_question_reply` only for the user's explicit answer to the
 exact returned form; use `workrelay_server_question_cancel` only for an explicitly

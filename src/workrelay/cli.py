@@ -475,6 +475,10 @@ def main(argv=None):
     cancel = commands.add_parser("cancel")
     cancel.add_argument("--key", required=True)
     cancel.add_argument("--owner", required=True)
+    resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root with interrupted children (idempotent per restart id)")
+    resume.add_argument("--owner", required=True)
+    resume.add_argument("--restart-id", required=True)
+    resume.add_argument("--root", action="append", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command in ("start", "respond"):
@@ -537,6 +541,10 @@ def main(argv=None):
                     None if envelope['action'] == 'create' else envelope.get('session_id'), exc) from None
             finally:
                 db.close()
+            return 0
+        if args.command == "resume-interrupted":
+            from .supervision import resume_interrupted_roots
+            print(json.dumps(resume_interrupted_roots(client, args.root, state / "resume-after-restart.json", restart_id=args.restart_id)))
             return 0
         if args.command == "discover":
             print(json.dumps(discover(config, client, directory, state, args.offset, args.limit)))
