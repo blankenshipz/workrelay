@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-11-23
+
+Docs only (plus the reported server version string); no behavior changes.
+
+- README: new "Using from Grok Bot" workflow: starting, reading, waiting on and following sessions with `agent` on every call; how permission asks work with the harness 0.4+ profile (auto-approve, immediate hard denies with a resumable blocker, 15-minute auto-deny, no agent can approve); and the progress-callback setup (the agent creates a webhook routine, the user copies its URL and Authorization header into the chat as secrets, the agent registers them with `notify-register.mjs` or `workrelay_server_notify` under its agent name, workrelay POSTs permission asks, auto-denies, finished, failed and stalled events).
+- README and `docs/mcp-local.md`: events are `schema_version` 2 (they said 1), `finished`/`failed`/`permission_asked` carry `task`, the 8 KiB cap, the `permission_auto_denied` event and the `session_notify.permission_park_log` setting it needs, `workrelay_server_wait` and `read` `since`, `resume-interrupted` after a restart. Fixed a broken `#progress-notifications` link.
+
 ## 0.5.0 - 2026-11-22
 
 - New MCP tool `workrelay_server_wait {session_id, until?, timeout_seconds?}`: blocks until the session is finished, failed, raises a permission ask, has a child fail, or stalls, capped at 50 s (inside the gateway's 60 s bridge limit). Returns the event (same detection as session notify, now shared as `detectWaitEvent`) or `{status:"timeout", retry_after_seconds}`. Read-only; authorized through the same managed read path as `workrelay_server_read`.
