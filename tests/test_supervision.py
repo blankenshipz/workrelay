@@ -210,9 +210,6 @@ class SupervisionTests(unittest.TestCase):
             with self.assertRaises(SupervisionError): self.observe(**kw)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ResumeAfterRestartTest(unittest.TestCase):
     class Client:
@@ -302,3 +299,78 @@ class ResumeAfterRestartTest(unittest.TestCase):
             self.assertEqual(len(client.posts), 2)
             with self.assertRaises(SupervisionError):
                 resume_interrupted_roots(client, ["bad"], state, restart_id="r3")
+
+
+class ResumeScopeAndManagedTest(unittest.TestCase):
+    """0.6.0: per-root failure isolation, managed roots, admission, deterministic IDs."""
+
+    class Client:
+        def __init__(self, sessions, children, fail=None):
+            self.sessions, self.children, self.fail, self.posts = sessions, children, fail or {}, []
+
+        def request(self, method, path, body=None):
+            error = self.fail.get((method, path.split("?")[0] if "?" not in path else path))
+            if error is not None:
+                raise error
+            if method == "GET" and path.startswith("/api/session/"):
+                return {"data": self.sessions.get(path.rsplit("/", 1)[1])}
+            if method == "GET":
+                return {"data": self.children.get(parse_qs(urlsplit(path).query)["parentID"][0], [])}
+            self.posts.append((path, body))
+            return {"data": {"id": body["id"]}}
+
+    def failure(self, reason):
+        from workrelay.cli import TransportFailure
+        return TransportFailure("x", reason)
+
+    def setUp(self):
+        self.binding = "c" * 64
+        self.sessions = {"ses_m1": {"id": "ses_m1", "metadata": {"workrelayBinding": self.binding, "workrelayOperation": "op1"}},
+                         "ses_m2": {"id": "ses_m2", "metadata": {"workrelayBinding": self.binding, "workrelayOperation": "forged"}},
+                         "ses_mchild": {"id": "ses_mchild", "parentID": "ses_m1",
+                                        "metadata": {"workrelayBinding": self.binding, "workrelayOperation": "op3"}}}
+        self.children = {root: [{"id": root + "_c", "parentID": root, "outcome": "interrupted"}] for root in ("ses_m1", "ses_m2", "ses_mchild", "ses_a", "ses_b")}
+        self.managed = {"ses_m1": (self.binding, "op1"), "ses_m2": (self.binding, "op2"), "ses_mchild": (self.binding, "op3")}
+
+    def run_resume(self, client, roots, **kwargs):
+        from workrelay.supervision import resume_interrupted_roots
+        with tempfile.TemporaryDirectory() as tmp:
+            return resume_interrupted_roots(client, roots, Path(tmp) / "r.json", restart_id="boot", **kwargs)
+
+    def test_managed_roots_verified_by_exact_ledger_metadata(self):
+        from workrelay.supervision import resume_message_id
+        client = self.Client(self.sessions, self.children)
+        out = self.run_resume(client, ["ses_m1", "ses_m2", "ses_mchild"], managed_roots=self.managed)
+        self.assertEqual([(r["status"], r["kind"]) for r in out],
+                         [("resumed", "managed"), ("not_owned", "managed"), ("not_owned", "managed")])
+        self.assertEqual(client.posts, [("/api/session/ses_m1/prompt",
+                                         {"id": resume_message_id("boot", "ses_m1"), "text": client.posts[0][1]["text"]})])
+        self.assertEqual(resume_message_id("boot", "ses_m1"), resume_message_id("boot", "ses_m1"))
+        self.assertNotEqual(resume_message_id("boot", "ses_m1"), resume_message_id("boot2", "ses_m1"))
+
+    def test_one_root_failure_never_aborts_the_batch(self):
+        client = self.Client(self.sessions, self.children, fail={
+            ("GET", "/api/session?parentID=ses_a&limit=50&order=desc"): self.failure("scope_denied"),
+            ("POST", "/api/session/ses_b/prompt"): self.failure("service_unavailable")})
+        out = self.run_resume(client, ["ses_a", "ses_b", "ses_m1"], managed_roots={"ses_m1": self.managed["ses_m1"]})
+        self.assertEqual([r["status"] for r in out], ["scope_denied", "service_unavailable", "resumed"])
+        client = self.Client(self.sessions, self.children, fail={("GET", "/api/session?parentID=ses_a&limit=50&order=desc"): RuntimeError("x")})
+        self.assertEqual(self.run_resume(client, ["ses_a"])[0]["status"], "list_failed")
+        client = self.Client(self.sessions, self.children, fail={("GET", "/api/session/ses_m1"): self.failure("transport_exit")})
+        self.assertEqual(self.run_resume(client, ["ses_m1"], managed_roots=self.managed)[0]["status"], "probe_failed")
+
+    def test_admission_runs_before_post_and_refusal_sends_nothing(self):
+        from workrelay.cli import GuardFailure
+        seen = []
+        def admit(session, managed):
+            seen.append((session["id"], managed))
+            raise GuardFailure("ATTESTATION_FAILED", attestation_check_id="GUARD_PLUGIN_STATE")
+        client = self.Client(self.sessions, self.children)
+        out = self.run_resume(client, ["ses_m1"], managed_roots=self.managed, admit=admit)
+        self.assertEqual((out[0]["status"], out[0]["denial_code"]), ("admission_denied", "ATTESTATION_FAILED"))
+        self.assertEqual(seen, [("ses_m1", self.managed["ses_m1"])])
+        self.assertEqual(client.posts, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-07
+
+Fixes from the Dec 6 Fable review (workrelay H1, H2, H3, M2, M3 docs, M4, M5, L4, L5, L6; harness M1/M3 workrelay side). Auto-approve and the three hard-deny rules are unchanged; nothing here can approve an ask.
+
+- **Resume after restart works through the guarded transport (H1).** New scoped `resume` transport authority (`{"resume": {"restart_id"}}`) sent by `resume-interrupted`. It allows only the fixed attestation reads, the root ownership probe, the exact direct-child list `GET /api/session?parentID=<root>&limit=50&order=desc`, and one `POST /api/session/<root>/prompt {id, text}` whose `id` is derived from `sha256(restart_id + "\0" + root)` and whose text is the fixed resume template naming only children the service reports as interrupted. Admission/attestation now runs before the resume POST. The child list is per-root (`list_failed` for that root instead of aborting the batch). The random resume message ID is gone (a retried POST is the same message).
+- **Scope denial is distinguishable (H1).** The transport exits 3 `request scope denied` and 4 `service unavailable` (2 stays the generic failure). The CLI maps these to `{"error", "code": "SCOPE_DENIED"|"SERVICE_UNAVAILABLE", "reason"}` with exit 3 / 4 for every command; other transport failures add `reason`. Managed-control errors keep their own codes and exit 2.
+- **`resume-interrupted` exit codes and rows.** 0 done, 2 error, 3 scope denied, 4 service unavailable, 5 some roots not resumed. Rows gain `kind` (`legacy`/`managed`) and new statuses `probe_failed`, `list_failed`, `admission_denied`, `scope_denied`, `service_unavailable`.
+- **Managed sessions are resumed too (H2).** `--all-interrupted` (and `--root`) also cover root sessions created through managed control (`managed-control.sqlite`, kind `create`, phase `created`/`created_observed`), verified by exact `workrelayBinding`/`workrelayOperation` metadata. `session_watch` returns `interrupted_children`; `finished`/`failed` events carry `interrupted_child_session_ids` and `resume_guidance` (resume with `workrelay_server_resume`).
+- **L4:** `--all-interrupted` reads the whole legacy ledger, not the newest 200 rows.
+- **Hook and shell-guard hard denies produce `permission_auto_denied` (H3, harness M3).** Park-log records with a null `permissionID` are identified by `callID` (key `call:<callID>`) or `denyID` (`deny:<denyID>`); dedupe is on that key. Denies in any session of the watched tree (child sessions included; `session_watch` now returns `tree_session_ids`), or whose `parentSessionID` is in the tree, are reported. Replay guard: only records with `ts` at or after the target's registration. Denial items gain optional `call_id`, `deny_id`, `parent_session_id`, `action`, `denied_at`; `permission_id` may be `null`. Additive, `schema_version` stays 2. The record shape the harness writes is documented in `docs/mcp-local.md` ("Harness deny record shape"). The denial dedupe memory is 500 keys per target (was 200, L3).
+- **`workrelay_server_wait`:** `stalled` is now reachable (read returns `last_activity_at`, M2); each read is raced against the remaining budget so a slow read returns `{status:"timeout"}` instead of a bridge error, and up to two consecutive failed reads are retried (M4); new optional `after` (epoch ms or ISO-8601): an idle root counts as finished only if it went idle after that time (M5). `read` also returns `idle_at`, and its `revision` now changes on a new turn with the same status (M1).
+- **Docs (M3, L6).** Removed the claims that native rejects are reported (`session_watch` never returned them; without the park log no auto-deny event is sent). Placeholders for the operator-page port, tunnel host and sample webhook URL. README resume paragraph rewritten; new `docs/mcp-local.md` section "Resume after a restart" with the CLI contract.
+- **L5:** the CLI closes its sqlite connection, so `test_bridge.py` no longer fails on Python 3.13 ResourceWarnings.
+
 ## 0.5.1 - 2026-11-23
 
 Docs only (plus the reported server version string); no behavior changes.

@@ -219,3 +219,54 @@ test('waitForSessionEvent returns the event, or times out within the 50 s cap', 
   const view = waitViewFromRead({ ...running, children: { running_count: 0, items: [{ session_id: 'ses_c', status: 'failed' }] } });
   assert.deepEqual(view.failed_children, ['ses_c']);
 });
+
+// 0.6.0 (Fable M1/M2/M4/M5)
+test('read revision changes on a new turn with the same status (activity marker)', () => {
+  const base = { session_id: 'ses_a', aggregate_status: 'idle', runtime_status: 'idle', last_activity_at: 1000 };
+  assert.notEqual(readRevision(base), readRevision({ ...base, last_activity_at: 2000 }));
+  assert.equal(waitViewFromRead({ ...base, idle_at: 5 }).idle_at, 5);
+  assert.equal(waitViewFromRead(base).last_activity_at, 1000);
+});
+
+test('wait: stalled is reachable from the read activity marker', async () => {
+  let clock = 20 * 60_000;
+  const now = () => clock, sleep = async ms => { clock += ms; };
+  const busy = { session_id: 'ses_a', aggregate_status: 'running', runtime_status: 'running', last_activity_at: 1,
+    children: { running_count: 1, items: [] }, pending_permissions: { items: [] } };
+  const out = await waitForSessionEvent(async () => busy, { sessionID: 'ses_a', now, sleep });
+  assert.equal(out.event, 'stalled');
+  assert.ok(out.idle_minutes >= 10);
+});
+
+test('wait: a slow read returns the timeout result inside the budget; read errors are tolerated twice', async () => {
+  const started = Date.now();
+  const slow = await waitForSessionEvent(() => new Promise(() => {}), { sessionID: 'ses_a', timeoutSeconds: 1 });
+  assert.equal(slow.status, 'timeout');
+  assert.ok(Date.now() - started < 3000);
+  let clock = 0, calls = 0;
+  const now = () => clock, sleep = async ms => { clock += ms; };
+  const done = { session_id: 'ses_a', aggregate_status: 'idle', runtime_status: 'succeeded', children: { running_count: 0, items: [] }, pending_permissions: { items: [] } };
+  const flaky = await waitForSessionEvent(async () => { calls++; if (calls <= 2) throw Error('read failed'); return done; },
+    { sessionID: 'ses_a', now, sleep, intervalMs: 10 });
+  assert.equal(flaky.event, 'finished');
+  calls = 0;
+  await assert.rejects(waitForSessionEvent(async () => { calls++; throw Error('down'); }, { sessionID: 'ses_a', now, sleep, intervalMs: 10 }));
+  assert.equal(calls, 3);
+});
+
+test('wait: with `after`, an idle root from the previous run is not reported finished', async () => {
+  let clock = 1_000_000;
+  const now = () => clock, sleep = async ms => { clock += ms; };
+  const stale = { session_id: 'ses_a', aggregate_status: 'idle', runtime_status: 'idle', idle_at: 900_000,
+    children: { running_count: 0, items: [] }, pending_permissions: { items: [] } };
+  const out = await waitForSessionEvent(async () => stale, { sessionID: 'ses_a', now, sleep, timeoutSeconds: 20, after: 950_000 });
+  assert.equal(out.status, 'timeout');
+  clock = 1_000_000;
+  const reads = [stale, stale, { ...stale, idle_at: 1_000_500 }];
+  const finished = await waitForSessionEvent(async () => reads.shift() ?? reads.at(-1) ?? { ...stale, idle_at: 1_000_500 },
+    { sessionID: 'ses_a', now, sleep, timeoutSeconds: 20, after: 950_000 });
+  assert.equal(finished.event, 'finished');
+  clock = 1_000_000;
+  const legacy = await waitForSessionEvent(async () => stale, { sessionID: 'ses_a', now, sleep, timeoutSeconds: 20 });
+  assert.equal(legacy.event, 'finished', 'without after, the 5 s grace still applies');
+});

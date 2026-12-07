@@ -403,6 +403,7 @@ export function createManagedReader(expected, readBinding, { loadService = path 
         const tree = await sessionTree(session, active, { maxDepth: 3, maxSessions: 25 });
         const fields = treeFields(session, rootActive, tree, 10);
         const failedChildren = tree.children.filter(child => child.status === 'failed').map(child => child.session_id).slice(0, 10);
+        const interruptedChildren = tree.children.filter(child => child.status === 'interrupted').map(child => child.session_id).slice(0, 10);
         const outcome = await taskOutcomeFor(session);
         stillBound();
         return { session_id: session.id, title: managedText(session.title, 120).text, directory: session.location.directory,
@@ -410,7 +411,11 @@ export function createManagedReader(expected, readBinding, { loadService = path 
           runtime_status: sessionStatus(session, rootActive, 0), aggregate_status: fields.aggregate_status, root_active: rootActive, tree_truncated: tree.truncated,
           last_activity_at: Math.max(0, ...[...tree.meta.values()].map(item => item.updated)),
           idle_at: Number.isSafeInteger(session.time?.idle) ? session.time.idle : null,
-          running_children: fields.children.running_count, failed_children: failedChildren, task_outcome: outcome.status, task_detail: outcome,
+          running_children: fields.children.running_count, failed_children: failedChildren, interrupted_children: interruptedChildren,
+          // Every session ID in the watched tree (root first, bounded by the
+          // walk: depth 3, 25 children) for notifier membership checks.
+          tree_session_ids: [session.id, ...tree.children.map(child => child.session_id)],
+          task_outcome: outcome.status, task_detail: outcome,
           pending: fields.pending_permissions.items.map(item => ({ permission_id: item.permission_id, session_id: item.session_id, action: item.action,
             resource_preview: item.resource_preview, resources_omitted: item.resources_omitted, directory: tree.meta.get(item.session_id)?.directory ?? null })) };
       }
@@ -882,6 +887,10 @@ export function createManagedReader(expected, readBinding, { loadService = path 
       const context = input.include_messages === true ? await read('messages', input, claims, value.data.id, observe) : { omission: 'Request include_messages:true for visible context.' };
       if (JSON.stringify(readBinding()) !== JSON.stringify(binding)) deny();
       return { ...projection(value.data, rootActive, taskOutcome), ...treeFields(value.data, rootActive, tree), server_id: managedServerID(binding), context,
+        // Activity marker (newest native update in the walked tree) and root idle time:
+        // a new turn changes the read revision, and wait can detect stalls/early idle.
+        last_activity_at: Math.max(0, ...[...tree.meta.values()].map(item => item.updated)),
+        idle_at: Number.isSafeInteger(value.data.time?.idle) ? value.data.time.idle : null,
         return_action: { tool: 'workrelay_server_read', arguments: { session_id: input.session_id, include_messages: true, limit: input.limit ?? 10 } },
         progress: { verification: 'unverified', source: 'native_session_metadata_and_requested_visible_text',
           limitation: 'Runtime success/idle and assistant text are not authoritative task checks. Permission/question decisions require the native request and an explicit supported decision action; continuation text never grants approval.' } };

@@ -376,6 +376,10 @@ test('operator session_watch: tree status, live asks with preview and directory,
   assert.equal(view.pending[0].directory, '/work/dd/apps/api'); assert.equal(view.pending[0].action, 'shell');
   assert.ok(view.pending[0].resource_preview[0].length <= 160);
   assert.doesNotMatch(JSON.stringify(view), /hunter2/, 'previews are redacted');
+  // 0.6.0: tree membership for hook-deny reporting, and interrupted children.
+  assert.equal(view.tree_session_ids[0], router);
+  assert.ok(view.tree_session_ids.includes(helper) && view.tree_session_ids.includes(builder));
+  assert.ok(Array.isArray(view.interrupted_children));
   // Outside the approved directories, or through a non-operator reader: denied.
   await assert.rejects(operator('session_watch', { session_id: router, directories: ['/work/other'] }, claims));
   await assert.rejects(readerFor(fetcher)('session_watch', { session_id: router, directories: ['/work/dd'] }, claims));

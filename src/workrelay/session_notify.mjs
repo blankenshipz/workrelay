@@ -379,28 +379,61 @@ export function capEvent(event, maxBytes = EVENT_MAX_BYTES) {
   return { ...rest, task: { status: task.status, verification: task.verification }, truncated: true };
 }
 
-// Harness auto-deny records (permission-park.jsonl lines `ask_timeout_denied`
-// / `ask_hard_denied`) and native "reject" replies for asks this target was
-// told about. Rule/reason are redacted and bounded like other event text; the
-// event always says rejected, never approved or pending.
+// Harness auto-deny records (permission-park.jsonl / deny-log lines with
+// `event`/`type`/`kind` = `ask_timeout_denied` or `ask_hard_denied`) and native
+// "reject" replies for asks this target was told about. Rule/reason are
+// redacted and bounded like other event text; the event always says rejected,
+// never approved or pending.
+//
+// Identity: a native ask carries a string permissionID. A hook or shell-guard
+// hard deny never became an ask, so its permissionID is null; it is identified
+// by `denyID` (harness >= the M3 change) and/or `callID`. The dedupe key is
+// `permissionID`, else `call:<callID>`, else `deny:<denyID>`, so one tool call
+// denied by an older harness (callID only) and a newer one (denyID = callID)
+// is reported once. Record shape written by the harness (one JSON line):
+//   {event:"ask_hard_denied", denyID, callID, permissionID:null, sessionID,
+//    parentSessionID?, rule, action, source?, reason?, ts}
+// `ts` is epoch milliseconds or an ISO-8601 string.
 export const AUTO_DENY_KINDS = new Set(['ask_timeout_denied', 'ask_hard_denied']);
+const str = value => typeof value === 'string' && value.length > 0 && value.length <= 512 ? value : undefined;
+export function recordTime(entry) {
+  const raw = entry.ts ?? entry.at ?? entry.time ?? entry.timestamp;
+  if (Number.isSafeInteger(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && raw.length <= 64) { const parsed = Date.parse(raw); if (Number.isFinite(parsed)) return parsed; }
+  return undefined;
+}
 export function parseAutoDenials(text, maxLines = 2000) {
   if (typeof text !== 'string') return [];
   const out = [];
   for (const line of text.split('\n').slice(-maxLines)) {
     let entry; try { entry = JSON.parse(line); } catch { continue; }
-    if (!entry || typeof entry !== 'object') continue;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const kind = [entry.event, entry.type, entry.kind].find(value => AUTO_DENY_KINDS.has(value));
-    const permissionID = entry.permission_id ?? entry.permissionID ?? entry.request_id ?? entry.id;
-    if (!kind || typeof permissionID !== 'string') continue;
-    out.push(autoDenial({ permission_id: permissionID, session_id: entry.session_id ?? entry.sessionID, rule: entry.rule, reason: entry.reason ?? kind, source: kind }));
+    if (!kind) continue;
+    const permissionID = str(entry.permission_id ?? entry.permissionID ?? entry.request_id ?? entry.id);
+    const callID = str(entry.call_id ?? entry.callID);
+    const denyID = str(entry.deny_id ?? entry.denyID);
+    const key = permissionID ?? (callID ? `call:${callID}` : denyID ? `deny:${denyID}` : undefined);
+    if (!key) continue;
+    out.push(autoDenial({ permission_id: permissionID, call_id: callID, deny_id: denyID, key,
+      session_id: entry.session_id ?? entry.sessionID, parent_session_id: entry.parent_session_id ?? entry.parentSessionID,
+      rule: entry.rule, action: entry.action, reason: entry.reason ?? kind, source: kind, at: recordTime(entry) }));
   }
   return out;
 }
-export function autoDenial({ permission_id, session_id, rule, reason, source }) {
+export function autoDenial({ permission_id, call_id, deny_id, key, session_id, parent_session_id, rule, action, reason, source, at }) {
   const text = (value, max) => typeof value === 'string' && value ? managedText(value, max).text : null;
-  return { permission_id: text(permission_id, 200), child_session_id: text(session_id, 200), rule: text(rule, 240),
+  const denial = { permission_id: text(permission_id, 200), child_session_id: text(session_id, 200), rule: text(rule, 240),
     reason: text(reason, 400), source: text(source, 40) ?? 'native_reject', decision: 'rejected', approved: false, pending: false };
+  // Additive (schema 2): present only for id-less hook/shell-guard denies.
+  if (typeof call_id === 'string' && call_id) denial.call_id = text(call_id, 200);
+  if (typeof deny_id === 'string' && deny_id) denial.deny_id = text(deny_id, 200);
+  if (typeof parent_session_id === 'string' && parent_session_id) denial.parent_session_id = text(parent_session_id, 200);
+  if (typeof action === 'string' && action) denial.action = text(action, 80);
+  if (Number.isSafeInteger(at)) denial.denied_at = new Date(at).toISOString();
+  Object.defineProperty(denial, 'key', { value: key ?? permission_id, enumerable: false });
+  Object.defineProperty(denial, 'at', { value: at, enumerable: false });
+  return denial;
 }
 function readTail(path, maxBytes = 262144) {
   let fd;
@@ -433,8 +466,11 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
   if (busy) { state.saw_work = true; state.first_idle_at = undefined; }
   else {
     state.first_idle_at ??= now;
-    // Idle from the first look: allow a short grace for a just-queued input to start.
-    if (state.saw_work || now - state.first_idle_at >= idleGraceMs) {
+    // Idle from the first look: allow a short grace for a just-queued input to
+    // start. With `after` (a message was sent then), an idle root counts only
+    // when it went idle after that time, however long the grace.
+    const idleAfterSend = state.after === undefined || (Number.isSafeInteger(view.idle_at) && view.idle_at > state.after);
+    if (state.saw_work || (idleAfterSend && now - state.first_idle_at >= idleGraceMs)) {
       const type = view.runtime_status === 'failed' ? 'failed' : 'finished';
       if (until.includes(type)) return { event: type, ...base, outcome: view.runtime_status ?? null, task_outcome: view.task_outcome ?? null,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}), ...taskFields(view.task_detail) };
@@ -444,6 +480,14 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
   if (until.includes('stalled') && busy && !pending.length && now - lastActivity >= stallMs)
     return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE) };
   return null;
+}
+
+// Children interrupted (typically by a service restart). Managed sessions are
+// resumed by the delegating agent with its own authority.
+export const RESUME_GUIDANCE = 'Child sessions were interrupted (for example by a server restart). To continue, call workrelay_server_resume on this session with a fresh operation_id such as resume-<restart or event id>; retrying with the same operation_id never sends twice.';
+export function interruptedFields(view) {
+  const ids = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string').slice(0, 10) : [];
+  return ids.length ? { interrupted_child_session_ids: ids, resume_guidance: RESUME_GUIDANCE } : {};
 }
 
 // Human/agent readable one-line summary. Titles are untrusted session text.
@@ -590,7 +634,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const order = [...targets].sort((a, b) => Number(settled(b[1])) - Number(settled(a[1])) || a[1].registered_at - b[1].registered_at);
       targets.delete(order[0][0]);
     }
-    if (!t) { t = { notified: [], saw_work: false, outbox: [], armed_at: at }; targets.set(sessionID, t); }
+    if (!t) { t = { notified: [], saw_work: false, outbox: [], armed_at: at, denials_since: at }; targets.set(sessionID, t); }
     if (!t.armed_at && !t.saw_work) t.armed_at = at; // a run ending after registration is reported
     t.registered_at = at; t.expires_at = Math.max(t.expires_at ?? 0, at + ttl);
     return t;
@@ -885,14 +929,24 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     // 1b) Asks this target was told about that were auto-denied (harness park
     // log) or natively rejected (view.replied[].reply === 'reject').
     const deniedSent = new Set(t.denied_notified ?? []);
+    // Membership: the watched root, any session in its watched tree (children
+    // included: harness work runs in child sessions), a deny whose parent is
+    // in the tree, or an ask this target was already told about.
+    const tree = new Set([sessionID, ...(Array.isArray(view.tree_session_ids) ? view.tree_session_ids : [])]);
+    t.denials_since ??= at; // replay guard: never report denies recorded before this target existed
     const denials = [...(parkLogPath ? parseAutoDenials(readTail(parkLogPath)) : []),
       ...(Array.isArray(view.replied) ? view.replied.filter(item => item?.reply === 'reject' && typeof item.permission_id === 'string')
         .map(item => autoDenial({ ...item, source: 'native_reject' })) : [])]
-      .filter((item, index, all) => (notified.has(item.permission_id) || item.child_session_id === sessionID) && !deniedSent.has(item.permission_id) &&
-        all.findIndex(other => other.permission_id === item.permission_id) === index);
+      .filter((item, index, all) => {
+        const known = item.permission_id !== null && notified.has(item.permission_id);
+        const member = known || tree.has(item.child_session_id) || (item.parent_session_id !== undefined && tree.has(item.parent_session_id));
+        // Undated records are accepted only for an ask we announced (pre-ts harness timeout denies).
+        const fresh = Number.isSafeInteger(item.at) ? item.at >= t.denials_since : known;
+        return member && fresh && !deniedSent.has(item.key) && all.findIndex(other => other.key === item.key) === index;
+      });
     if (denials.length) {
-      for (const item of denials) deniedSent.add(item.permission_id);
-      t.denied_notified = [...deniedSent].slice(-200);
+      for (const item of denials) deniedSent.add(item.key);
+      t.denied_notified = [...deniedSent].slice(-500);
       enqueue(t, sessionID, 'permission_auto_denied', { ...base, denials: denials.slice(0, 5), denials_omitted: Math.max(0, denials.length - 5),
         decision: 'rejected', guidance: 'The ask was rejected automatically, not approved and no longer pending. Read the session to see how the run continued.' }, { limited: false });
     }
@@ -915,6 +969,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       t.finished_sent = true; t.saw_work = false; t.armed_at = undefined; t.deferred = undefined;
       enqueue(t, sessionID, view.runtime_status === 'failed' ? 'failed' : 'finished', { ...base, outcome: view.runtime_status, task_outcome: view.task_outcome,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}),
+        ...interruptedFields(view),
         ...(view.tree_truncated ? { tree_truncated: true } : {}), ...taskFields(view.task_detail),
         next: readHint(sessionID),
         guidance: 'Runtime completion is not verified task success; read the session for the result.' }, { limited: false });

@@ -378,22 +378,50 @@ export const waitViewFromRead = read => ({ session_id: read.session_id, title: r
   aggregate_status: read.aggregate_status, runtime_status: read.runtime_status, root_active: read.runtime_status === 'running',
   running_children: read.children?.running_count ?? 0,
   failed_children: (read.children?.items ?? []).filter(child => child.status === 'failed').map(child => child.session_id),
-  pending: read.pending_permissions?.items ?? [], task_outcome: read.task_outcome?.status ?? null, task_detail: read.task_outcome });
+  pending: read.pending_permissions?.items ?? [], task_outcome: read.task_outcome?.status ?? null, task_detail: read.task_outcome,
+  last_activity_at: Number.isSafeInteger(read.last_activity_at) ? read.last_activity_at : null,
+  idle_at: Number.isSafeInteger(read.idle_at) ? read.idle_at : null });
 export const WAIT_MAX_SECONDS = 50; // the gateway bridge limit is 60 s
-// Poll `readOnce` until an event or the deadline. Never exceeds WAIT_MAX_SECONDS.
+// Poll `readOnce` until an event or the deadline. Never exceeds WAIT_MAX_SECONDS:
+// each read is raced against the remaining budget (a slow tree read returns the
+// timeout result, not a bridge error), and up to WAIT_READ_FAILURES_TOLERATED
+// consecutive failed reads are retried before the wait gives up. `after`
+// (epoch ms) means "a message was sent at this time": until the tree is seen
+// busy, the root must have gone idle after it to count as finished.
+export const WAIT_READ_FAILURES_TOLERATED = 2;
 export async function waitForSessionEvent(readOnce, { sessionID, until = WAIT_EVENTS, timeoutSeconds = WAIT_MAX_SECONDS, intervalMs = 2000,
-  now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  after, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const limit = Math.min(Math.max(1, timeoutSeconds), WAIT_MAX_SECONDS) * 1000;
-  const started = now(), state = {};
+  const started = now(), state = { ...(Number.isSafeInteger(after) ? { after } : {}) };
+  let failures = 0, lastStatus = 'unknown';
+  const timeout = () => ({ status: 'timeout', session_id: sessionID, aggregate_status: lastStatus,
+    waited_seconds: Math.round((now() - started) / 1000), retry_after_seconds: 5,
+    guidance: 'Still running. End your turn and let the notify webhook wake you; call wait again only if you must stay in this turn.' });
   for (;;) {
-    const view = waitViewFromRead(await readOnce());
+    const remaining = limit - (now() - started);
+    if (remaining <= 0) return timeout();
+    let timer, read;
+    const expired = Symbol('expired');
+    try {
+      read = await Promise.race([Promise.resolve().then(readOnce),
+        new Promise(resolve => { timer = setTimeout(() => resolve(expired), remaining); timer.unref?.(); })]);
+    } catch (error) {
+      clearTimeout(timer);
+      if (++failures > WAIT_READ_FAILURES_TOLERATED) throw error;
+      if (now() - started + intervalMs > limit) return timeout();
+      await sleep(intervalMs);
+      continue;
+    }
+    clearTimeout(timer);
+    if (read === expired) return timeout();
+    failures = 0;
+    const view = waitViewFromRead(read);
+    lastStatus = view.aggregate_status ?? 'unknown';
     state.initial_failed ??= new Set(view.failed_children);
     const event = detectWaitEvent(view, state, { now: now(), until });
     if (event) return { ...event, status: 'event', session_status: event.status, waited_seconds: Math.round((now() - started) / 1000),
       next: { tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } } };
-    if (now() - started + intervalMs > limit) return { status: 'timeout', session_id: sessionID, aggregate_status: view.aggregate_status ?? 'unknown',
-      waited_seconds: Math.round((now() - started) / 1000), retry_after_seconds: 5,
-      guidance: 'Still running. End your turn and let the notify webhook wake you; call wait again only if you must stay in this turn.' };
+    if (now() - started + intervalMs > limit) return timeout();
     await sleep(intervalMs);
   }
 }
@@ -431,7 +459,7 @@ function createStartStore(file) {
   };
 }
 function mcp(config, invoke, events, managedReader, eventTools, audit, notifier) {
-  const server = new McpServer({ name: 'workrelay', version: '0.5.1' },
+  const server = new McpServer({ name: 'workrelay', version: '0.6.0' },
     { ...(events ? { capabilities: { events: {} } } : {}),
       instructions: managedReader ? 'To start work in one call use workrelay_server_start {project, agent, text}; it returns session_id, status and queued_behind. Otherwise start with workrelay_server_discover({}) for explicitly authorized managed-server access, or workrelay_discover({}) for ordinary scoped work. Only a human operator answers permission asks; message/steer/resume report queued_behind ask|busy so you know your input is waiting. Server tools verify the pinned principal and client on every call. No enrollment is needed for approved server access. Message queues to the existing owner with native approvals and financial admission; interrupt is not rollback and does not cancel descendants. Reuse operation_id and identical inputs after uncertainty; do not blindly replay. When Events are enabled, session.completed/session.failed/session.needs_input accept the returned server_id and optional session_id; omitting session_id monitors the bound server. Events reconcile observed state, not transcript/history; idle is not completion and does not establish that a child completed before its parent became idle. Unsubscribe stops monitoring, not ordinary work.' + (notifier ? NOTIFY_ONBOARDING : '') :
         'Start with workrelay_discover({}) when asked to show available work. It needs no task key or grant ID. Follow returned actions and next_offset. Runs and enrolled sessions are not agent definitions. Never infer access to unlisted sessions.' });
@@ -526,15 +554,17 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
     });
   }
   if (managedReader) register('workrelay_server_wait', {
-    description: 'Block until the session finishes, fails, raises a permission ask, has a child fail, or stalls; capped at ' + WAIT_MAX_SECONDS + ' s. Returns the event (with task outcome) or {status:"timeout", retry_after_seconds}. Prefer ending your turn after start and letting the notify webhook wake you; use wait only when you must stay in this turn. until: subset of ' + WAIT_EVENTS.join('|') + '.',
+    description: 'Block until the session finishes, fails, raises a permission ask, has a child fail, or stalls; capped at ' + WAIT_MAX_SECONDS + ' s. Returns the event (with task outcome) or {status:"timeout", retry_after_seconds}. Prefer ending your turn after start and letting the notify webhook wake you; use wait only when you must stay in this turn. until: subset of ' + WAIT_EVENTS.join('|') + '. after: when you just sent a message, its send time (epoch ms or ISO-8601); a session still idle from an earlier run is then not reported finished.',
     inputSchema: z.object({ session_id: z.string().regex(/^ses[A-Za-z0-9_-]{1,160}$/), until: z.array(z.enum(WAIT_EVENTS)).min(1).max(5).optional(),
-      timeout_seconds: z.number().int().min(1).max(WAIT_MAX_SECONDS).optional() }).strict(),
+      timeout_seconds: z.number().int().min(1).max(WAIT_MAX_SECONDS).optional(),
+      after: z.union([z.number().int().min(0), z.string().datetime({ offset: true })]).optional() }).strict(),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async (input, ctx) => {
     try {
       const claims = ctx.http?.authInfo?.extra?.managedClaims;
       const output = await waitForSessionEvent(() => managedReader('read', { session_id: input.session_id }, claims),
-        { sessionID: input.session_id, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}) });
+        { sessionID: input.session_id, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}),
+          ...(input.after !== undefined ? { after: typeof input.after === 'number' ? input.after : Date.parse(input.after) } : {}) });
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
     } catch { return { isError: true, content: [{ type: 'text', text: 'Managed server capability unavailable or denied.' }] }; }
   });

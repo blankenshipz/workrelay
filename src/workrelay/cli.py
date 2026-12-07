@@ -55,6 +55,16 @@ class GuardFailure(BridgeError):
                               self.denial_code, 'control admission guard rejected the operation'))
 
 
+# Machine-readable CLI failures. Exit 2 stays the generic failure; these two
+# are distinct so callers (e.g. the harness deploy hook) can tell a guard
+# refusal from an outage. Error JSON on stderr: {"error", "code", "reason"}.
+SCOPE_DENIED_MESSAGE = "guarded local service request scope denied"
+SERVICE_UNAVAILABLE_MESSAGE = "guarded local service unavailable"
+EXIT_ERROR, EXIT_SCOPE_DENIED, EXIT_SERVICE_UNAVAILABLE, EXIT_RESUME_INCOMPLETE = 2, 3, 4, 5
+TRANSPORT_ERROR_CODES = {'scope_denied': ('SCOPE_DENIED', EXIT_SCOPE_DENIED),
+                         'service_unavailable': ('SERVICE_UNAVAILABLE', EXIT_SERVICE_UNAVAILABLE)}
+
+
 def require(condition, message):
     if not condition:
         raise BridgeError(message)
@@ -128,7 +138,7 @@ class Client:
             # Never emit provider response bodies, which may include prompts or credentials.
             raise BridgeError(f"OpenCode request failed (HTTP {exc.code})") from None
         except (urllib.error.URLError, TimeoutError) as exc:
-            raise BridgeError("OpenCode unavailable or request outcome uncertain") from None
+            raise TransportFailure("OpenCode unavailable or request outcome uncertain", 'service_unavailable') from None
 
 
 class InstalledClient:
@@ -169,6 +179,10 @@ class InstalledClient:
                     self._provider_http_status = status if type(status) is int and 100 <= status <= 599 else None
                 except Exception:
                     pass
+            if result.returncode == 3:
+                raise TransportFailure(SCOPE_DENIED_MESSAGE, 'scope_denied')
+            if result.returncode == 4:
+                raise TransportFailure(SERVICE_UNAVAILABLE_MESSAGE, 'service_unavailable')
             if result.returncode != 0:
                 raise TransportFailure(unavailable, 'transport_exit')
             if len(result.stdout) > 2_000_000:
@@ -434,6 +448,44 @@ def enrollment_admin_token(config):
         raise BridgeError("private enrollment admin credential unavailable") from None
 
 
+def managed_resume_roots(state):
+    """Root sessions this installation created through managed control:
+    {session_id: (binding, operation)} from managed-control.sqlite (read-only).
+    Missing ledger means none. Unsafe (symlinked/foreign/broad) ledger refuses."""
+    path = state / "managed-control.sqlite"
+    if not path.exists() and not path.is_symlink():
+        return {}
+    require(not path.is_symlink(), "unsafe control ledger")
+    info = path.stat()
+    require(info.st_uid == os.getuid() and info.st_mode & 0o077 == 0, "unsafe control ledger")
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=20)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_operations'").fetchone():
+            return {}
+        rows = db.execute("SELECT session,binding,operation FROM managed_operations WHERE kind='create' AND "
+                          "phase IN ('created','created_observed') ORDER BY rowid DESC").fetchall()
+    finally:
+        db.close()
+    roots = {}
+    for sid, binding, operation in rows:
+        if (isinstance(sid, str) and re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", sid) and
+                isinstance(binding, str) and re.fullmatch(r"[0-9a-f]{64}", binding) and isinstance(operation, str)):
+            roots.setdefault(sid, (binding, operation))
+    return roots
+
+
+def resume_exit_code(results):
+    """0 when every root needs no follow-up; else the most specific failure:
+    3 scope denied > 4 service unavailable > 5 incomplete (other per-root failure)."""
+    from .supervision import RESUME_OK
+    statuses = {row.get("status") for row in results}
+    if "scope_denied" in statuses:
+        return EXIT_SCOPE_DENIED
+    if "service_unavailable" in statuses:
+        return EXIT_SERVICE_UNAVAILABLE
+    return 0 if statuses <= RESUME_OK else EXIT_RESUME_INCOMPLETE
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Scoped local OpenCode task adapter")
     parser.add_argument("--config", default=os.environ.get("AGENT_COMPUTER_BRIDGE_CONFIG", ""))
@@ -475,14 +527,17 @@ def main(argv=None):
     cancel = commands.add_parser("cancel")
     cancel.add_argument("--key", required=True)
     cancel.add_argument("--owner", required=True)
-    resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root with interrupted children (idempotent per restart id)")
+    resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root with interrupted children (idempotent per restart id). "
+                                 "Exit 0 ok, 2 error, 3 scope denied, 4 service unavailable, 5 some roots not resumed")
     resume.add_argument("--owner", required=True)
     resume.add_argument("--restart-id", required=True)
     roots = resume.add_mutually_exclusive_group(required=True)
     roots.add_argument("--root", action="append", help="exact root session id (repeatable)")
     roots.add_argument("--all-interrupted", action="store_true",
-                       help="every root session in the private task ledger owned by --owner in the configured workspace")
+                       help="every root in the private task ledger owned by --owner in the configured workspace, "
+                            "plus every root session created through managed control (managed-control.sqlite)")
     args = parser.parse_args(argv)
+    db = None
     try:
         if args.command in ("start", "respond"):
             require(bool(args.stdin_text) != (args.text is not None), "supply exactly one text source")
@@ -547,18 +602,38 @@ def main(argv=None):
             return 0
         if args.command == "resume-interrupted":
             from .supervision import resume_interrupted_roots
-            roots = args.root
+            # Scoped transport authority: only the probe, the direct-child list
+            # and one deterministic-ID resume prompt per ledger-proven root.
+            config["_supervision_authority"] = {"resume": {"restart_id": args.restart_id}}
+            managed = managed_resume_roots(state)
             if args.all_interrupted:
                 db = database(state)
                 try:
-                    rows = db.execute("SELECT session_id FROM tasks WHERE owner=? AND workspace=? ORDER BY rowid DESC LIMIT 200",
+                    rows = db.execute("SELECT session_id FROM tasks WHERE owner=? AND workspace=? ORDER BY rowid DESC",
                                       (args.owner, str(directory))).fetchall()
                 finally:
                     db.close()
                 roots = [row[0] for row in rows if re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", row[0] or "")]
-            print(json.dumps(resume_interrupted_roots(client, roots, state / "resume-after-restart.json",
-                                                      restart_id=args.restart_id, owner=args.owner)))
-            return 0
+                roots += [sid for sid in managed if sid not in roots]
+            else:
+                roots = list(dict.fromkeys(args.root))
+
+            def admit(session, managed_row):
+                model = config["model"]
+                if managed_row is not None:
+                    # Existing managed session: attest its own native model, as control() does.
+                    model = session.get("model") if isinstance(session, dict) else None
+                    if not (isinstance(model, dict) and model.get("providerID") in ("openai", "anthropic") and
+                            set(model) <= {"providerID", "id", "variant"} and isinstance(model.get("id"), str) and model["id"]):
+                        raise GuardFailure("MODEL_MISMATCH")
+                admission_with_plugin_warmup({**config, "model": model}, client)
+
+            results = resume_interrupted_roots(client, roots, state / "resume-after-restart.json",
+                                               restart_id=args.restart_id, owner=args.owner,
+                                               managed_roots={sid: managed[sid] for sid in roots if sid in managed},
+                                               admit=admit)
+            print(json.dumps(results))
+            return resume_exit_code(results)
         if args.command == "discover":
             print(json.dumps(discover(config, client, directory, state, args.offset, args.limit)))
             return 0
@@ -739,8 +814,23 @@ def main(argv=None):
     except (BridgeError, SupervisionError, KeyError, ValueError, sqlite3.Error) as exc:
         # Never print raw provider errors, URLs, tokens, workspace paths or task text.
         message = str(exc) if isinstance(exc, (BridgeError, SupervisionError)) else "invalid configuration or local state"
-        print(json.dumps({"error": message, **getattr(exc, 'control_details', {})}), file=sys.stderr)
-        return 2
+        details = getattr(exc, 'control_details', {})
+        reason = getattr(exc, 'transport_reason', None)
+        if not details and reason in TRANSPORT_ERROR_CODES:
+            code, status = TRANSPORT_ERROR_CODES[reason]
+            print(json.dumps({"error": message, "code": code, "reason": reason}), file=sys.stderr)
+            return status
+        if not details and isinstance(reason, str):
+            details = {"reason": reason}
+        print(json.dumps({"error": message, **details}), file=sys.stderr)
+        return EXIT_ERROR
+    finally:
+        # L5: never leave the ledger connection to the garbage collector.
+        if db is not None:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 // Private in-process credential handoff from the installed @opencode/client.
 // JSON body arrives via stdin; credentials and request text never enter argv.
-import { readFileSync, statSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -54,6 +54,8 @@ async function boundedJSON(response) {
 }
 
 function ledger(config, sid) {
+  // No ledger yet means no owned task: a scope denial, not a service failure.
+  if (!existsSync(`${config.state_dir}/bridge.sqlite`)) return { task: null, feedback: [] };
   const code = `import json,sqlite3,sys
 db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=3)
 r=db.execute('SELECT task_key,session_id,prompt_id,workspace,phase,owner,request_hash FROM tasks WHERE session_id=?',(sys.argv[2],)).fetchone()
@@ -113,10 +115,88 @@ async function allowEnrollment(input, config, endpoint, headers) {
   return true;
 }
 
+// Scoped resume-after-restart authority (`workrelay resume-interrupted`). It
+// grants exactly three request shapes for a ledger-proven root and nothing else:
+//   GET  /api/session/<root>                          (ownership probe)
+//   GET  /api/session?parentID=<root>&limit=50&order=desc (direct children)
+//   POST /api/session/<root>/prompt {id,text}         (one resume message)
+// plus the fixed attestation reads (rootRoutes). The prompt ID is derived from
+// (restart_id, root), so a re-sent POST after a timeout is the same message, and
+// the text must be the fixed resume template naming only children that the
+// service itself reports as interrupted direct children of that root.
+const RESUME_TEXT_PATTERN = /^Workrelay: the server restarted and interrupted child session\(s\) of this task: (ses[A-Za-z0-9_-]{1,160}(?:, ses[A-Za-z0-9_-]{1,160}){0,9})\. Re-check their state and resume or re-dispatch the interrupted work; do not repeat completed steps\.$/;
+const resumeMessageID = (restartID, sid) => 'msg_' + createHash('sha256').update(`${restartID}\0${sid}`).digest('hex').slice(0, 32);
+
+function managedRoot(config, sid) {
+  const code = `import json,sqlite3,sys,os
+p=sys.argv[1]
+if not os.path.exists(p): print('null'); raise SystemExit
+db=sqlite3.connect('file:'+p+'?mode=ro',uri=True,timeout=3)
+r=db.execute("SELECT binding,operation FROM managed_operations WHERE session=? AND kind='create' AND phase IN ('created','created_observed') LIMIT 2",(sys.argv[2],)).fetchall()
+print(json.dumps(r[0] if len(r)==1 else None))`;
+  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', code, `${config.state_dir}/managed-control.sqlite`, sid],
+    { encoding: 'utf8', timeout: 5000, maxBuffer: 200_000, stdio: ['ignore', 'pipe', 'ignore'] }));
+}
+
+// A resumable root is either a legacy ledger task owned by the configured owner
+// in the configured workspace, or a session this installation created through
+// managed control (managed-control.sqlite kind=create). The native session's
+// metadata must match the ledger exactly in both cases.
+async function resumableRoot(config, sid, endpoint, headers) {
+  if (!/^ses[A-Za-z0-9_-]{1,160}$/.test(sid ?? '')) return false;
+  const legacy = /^ses_bridge_[0-9a-f]{32}$/.test(sid) ? ledger(config, sid).task : null;
+  const legacyOK = legacy && legacy[1] === sid && legacy[3] === config.directory && legacy[5] === config.authorized_owner;
+  const managed = legacyOK ? null : managedRoot(config, sid);
+  if (!legacyOK && !(Array.isArray(managed) && /^[0-9a-f]{64}$/.test(managed[0] ?? ''))) return false;
+  const found = await fetch(new URL(`/api/session/${sid}`, endpoint.url), { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  if (!found.ok) { await found.body?.cancel(); return false; }
+  const session = (await boundedJSON(found))?.data;
+  if (session?.id !== sid || session.parentID) return false;
+  if (legacyOK) return session.location?.directory === config.directory &&
+    session.metadata?.agentComputerBridge === legacy[0] && session.metadata?.agentComputerBridgeOwner === legacy[5];
+  return session.metadata?.workrelayBinding === managed[0] && session.metadata?.workrelayOperation === managed[1];
+}
+
+async function interruptedChildren(sid, endpoint, headers) {
+  const response = await fetch(new URL('/api/session?' + new URLSearchParams({ parentID: sid, limit: '50', order: 'desc' }), endpoint.url),
+    { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  if (!response.ok) { await response.body?.cancel(); return null; }
+  const data = (await boundedJSON(response))?.data;
+  if (!Array.isArray(data) || data.length > 50) return null;
+  return new Set(data.filter(child => child?.parentID === sid && child?.outcome === 'interrupted' && typeof child.id === 'string').map(child => child.id));
+}
+
+async function allowResume(input, config, endpoint, headers) {
+  const authority = input.resume;
+  if (!fields(authority, ['restart_id']) || !/^[A-Za-z0-9._:-]{1,80}$/.test(authority.restart_id ?? '') ||
+      input.grant_id !== undefined || input.local_admin_selection !== undefined || input.local_admin_token !== undefined ||
+      input.managed !== undefined) return false;
+  const path = input.path;
+  if (rootRoutes.has(path)) return input.method === 'GET' && input.body === null;
+  if (input.method === 'GET' && input.body === null) {
+    const probe = /^\/api\/session\/(ses[A-Za-z0-9_-]{1,160})$/.exec(path);
+    if (probe) return resumableRoot(config, probe[1], endpoint, headers);
+    if (!path.startsWith('/api/session?') || /%(?![0-9a-f]{2})/i.test(path)) return false;
+    const query = new URLSearchParams(path.slice('/api/session?'.length));
+    if ([...query.keys()].sort().join(',') !== 'limit,order,parentID' || query.get('limit') !== '50' || query.get('order') !== 'desc') return false;
+    return resumableRoot(config, query.get('parentID'), endpoint, headers);
+  }
+  const prompt = /^\/api\/session\/(ses[A-Za-z0-9_-]{1,160})\/prompt$/.exec(path);
+  if (!prompt || input.method !== 'POST' || !fields(input.body, ['id', 'text']) || typeof input.body.text !== 'string') return false;
+  const sid = prompt[1];
+  const named = RESUME_TEXT_PATTERN.exec(input.body.text);
+  if (!named || input.body.id !== resumeMessageID(authority.restart_id, sid)) return false;
+  if (!await resumableRoot(config, sid, endpoint, headers)) return false;
+  const interrupted = await interruptedChildren(sid, endpoint, headers);
+  const listed = named[1].split(', ');
+  return interrupted !== null && new Set(listed).size === listed.length && listed.every(child => interrupted.has(child));
+}
+
 async function allow(input, config, endpoint, headers) {
   const path = input.path;
   if (typeof path !== 'string' || path.length > 50_000 || /[\x00-\x1f\x7f\\#]/.test(path) ||
       !['GET', 'POST', 'DELETE'].includes(input.method)) return false;
+  if (input.resume !== undefined) return allowResume(input, config, endpoint, headers);
   if (input.grant_id !== undefined || input.local_admin_selection !== undefined || input.local_admin_token !== undefined)
     return allowEnrollment(input, config, endpoint, headers);
   if (rootRoutes.has(path)) return input.method === 'GET' && input.body === null;
@@ -348,6 +428,13 @@ print(json.dumps(r))`;
   return reader(['/__managed/authorize', '/__managed/authorize-create-project'].includes(input.path) && input.method === 'GET' && input.body === null ? 'authorize' : 'internal', input, authority.claims, observe);
 }
 
+// Exit codes (stderr carries only the fixed line, never request/response text):
+//   2  guarded local service request unavailable (generic failure)
+//   3  request scope denied: the guard refused this request shape/identity
+//   4  service unavailable: no registered loopback service endpoint
+class ScopeDenied extends Error {}
+class ServiceUnavailable extends Error {}
+
 const writeFully = (text, stream = process.stdout) => new Promise((resolve, reject) =>
   stream.write(text, error => error ? reject(error) : resolve()));
 
@@ -355,9 +442,10 @@ let providerDiagnostic;
 try {
   const config = JSON.parse(readFileSync(process.argv[2], 'utf8'));
   const module = await import(pathToFileURL(config.client_service_module).href);
-  const endpoint = await module.discover({ file: config.service_registration });
+  let endpoint;
+  try { endpoint = await module.discover({ file: config.service_registration }); } catch { throw new ServiceUnavailable(); }
   if (!endpoint || endpoint.url !== config.server || !endpoint.auth ||
-      new URL(endpoint.url).hostname !== '127.0.0.1') throw new Error('service unavailable');
+      new URL(endpoint.url).hostname !== '127.0.0.1') throw new ServiceUnavailable();
   const input = JSON.parse(await new Promise((resolve, reject) => {
     let text = '';
     process.stdin.setEncoding('utf8');
@@ -378,7 +466,7 @@ try {
     process.exit(0);
   }
   const headers = { ...module.headers(endpoint), 'content-type': 'application/json' };
-  if (!await allow(input, config, endpoint, headers)) throw new Error('request scope denied');
+  if (!await allow(input, config, endpoint, headers)) throw new ScopeDenied();
   const target = new URL(input.path, endpoint.url);
   if (target.origin !== new URL(config.server).origin) throw new Error('off-host request denied');
   const response = await fetch(target, { method: input.method, headers,
@@ -395,9 +483,10 @@ try {
   } else {
     process.stdout.write(JSON.stringify({ status: response.status, data: await boundedJSON(response), ...(providerDiagnostic ? { provider_diagnostic: providerDiagnostic } : {}) }));
   }
-} catch {
+} catch (error) {
   if (providerDiagnostic) process.stdout.write(JSON.stringify({ provider_diagnostic: providerDiagnostic }));
   // Never emit request/response bodies, transport exceptions or auth material.
-  process.stderr.write('guarded local service request unavailable\n');
-  process.exitCode = 2;
+  if (error instanceof ScopeDenied) { process.stderr.write('request scope denied\n'); process.exitCode = 3; }
+  else if (error instanceof ServiceUnavailable || (error instanceof TypeError && error.message === 'fetch failed')) { process.stderr.write('service unavailable\n'); process.exitCode = 4; }
+  else { process.stderr.write('guarded local service request unavailable\n'); process.exitCode = 2; }
 }

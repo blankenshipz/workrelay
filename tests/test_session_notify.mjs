@@ -358,3 +358,72 @@ test('permission_auto_denied: native reject reply for a notified ask', async () 
   const denied = sent.filter(e => e.type === 'workrelay.session.permission_auto_denied');
   assert.equal(denied.length, 1); assert.deepEqual(denied[0].denials.map(d => d.permission_id), ['per_5']);
 });
+
+// 0.6.0 (Fable H3, harness M3): hook / shell-guard hard denies.
+test('parseAutoDenials: denyID / callID identify id-less hard denies; one call is one key', async () => {
+  const { parseAutoDenials } = await import('../src/workrelay/session_notify.mjs');
+  const lines = [
+    { event: 'ask_hard_denied', permissionID: null, callID: 'call_1', sessionID: C, rule: 'git-history', action: 'shell', ts: 2000 },
+    { event: 'ask_hard_denied', permissionID: null, denyID: 'call_1', callID: 'call_1', sessionID: C, parentSessionID: S, rule: 'git-history', action: 'shell', ts: '1970-01-01T00:00:02.000Z' },
+    { event: 'ask_hard_denied', permissionID: null, denyID: 'deny_7', sessionID: C, rule: 'secrets', action: 'read', ts: 3000 },
+    { event: 'ask_hard_denied', permissionID: null, sessionID: C, rule: 'no id at all' },
+  ].map(line => JSON.stringify(line)).join('\n');
+  const out = parseAutoDenials(lines);
+  assert.deepEqual(out.map(d => [d.key, d.permission_id, d.call_id ?? null, d.deny_id ?? null, d.at]),
+    [['call:call_1', null, 'call_1', null, 2000], ['call:call_1', null, 'call_1', 'call_1', 2000], ['deny:deny_7', null, null, 'deny_7', 3000]]);
+  assert.equal(out[1].parent_session_id, S);
+  assert.equal(out[2].action, 'read');
+  assert.equal(out[0].denied_at, new Date(2000).toISOString());
+  assert.ok(!('key' in JSON.parse(JSON.stringify(out[0]))), 'internal key is not serialized');
+});
+
+test('permission_auto_denied: hook hard deny in a child session fires once; old records are not replayed', async t => {
+  const { mkdtempSync, writeFileSync, appendFileSync, rmSync } = await import('node:fs');
+  const { tmpdir: osTmp } = await import('node:os');
+  const dir = mkdtempSync(join(osTmp(), 'park-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parkLogPath = join(dir, 'permission-park.jsonl');
+  let clock = 1_000_000;
+  const GRAND = 'ses_grand0000000000000001';
+  // A deny recorded before the target existed (replay guard).
+  writeFileSync(parkLogPath, JSON.stringify({ event: 'ask_hard_denied', permissionID: null, callID: 'call_old', sessionID: C, rule: 'r', action: 'shell', ts: clock - 60_000 }) + '\n');
+  const view = { session_id: S, title: 't', directory: '/w', runtime_status: 'running', aggregate_status: 'running', root_active: true, last_activity_at: 1,
+    running_children: 1, failed_children: [], pending: [], tree_session_ids: [S, C] };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings: {}, now: () => clock, parkLogPath, watch: async () => structuredClone(view),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  notifier.set(S, { url: URL_OK });
+  await notifier.tick();
+  assert.equal(sent.length, 0, 'old deny not replayed');
+  clock += 1000;
+  appendFileSync(parkLogPath, [
+    { event: 'ask_hard_denied', permissionID: null, callID: 'call_9', sessionID: C, rule: 'force-push', action: 'shell', ts: clock },
+    { event: 'ask_hard_denied', permissionID: null, denyID: 'call_9', callID: 'call_9', sessionID: C, rule: 'force-push', action: 'shell', ts: clock },
+    { event: 'ask_hard_denied', permissionID: null, denyID: 'deny_g', sessionID: GRAND, parentSessionID: C, rule: 'secrets', action: 'read', ts: clock },
+    { event: 'ask_hard_denied', permissionID: null, callID: 'call_x', sessionID: 'ses_unrelated00000000001', rule: 'r', action: 'shell', ts: clock },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  clock += 30_000; await notifier.tick();
+  const denied = sent.filter(e => e.type === 'workrelay.session.permission_auto_denied');
+  assert.equal(denied.length, 1);
+  assert.deepEqual(denied[0].denials.map(d => [d.permission_id, d.call_id ?? null, d.deny_id ?? null, d.child_session_id]),
+    [[null, 'call_9', null, C], [null, null, 'deny_g', GRAND]]);
+  assert.equal(denied[0].denials[1].parent_session_id, C);
+  assert.equal(denied[0].decision, 'rejected');
+  clock += 30_000; await notifier.tick();
+  assert.equal(sent.filter(e => e.type === 'workrelay.session.permission_auto_denied').length, 1, 'deduped on the id');
+});
+
+test('finished event names interrupted children with resume guidance', async () => {
+  let clock = 0;
+  const view = { session_id: S, title: 't', directory: '/w', runtime_status: 'running', aggregate_status: 'running', root_active: true, last_activity_at: 1,
+    running_children: 1, failed_children: [], pending: [] };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings: {}, now: () => clock, watch: async () => structuredClone(view),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  notifier.set(S, { url: URL_OK });
+  await notifier.tick();
+  Object.assign(view, { runtime_status: 'interrupted', aggregate_status: 'interrupted', root_active: false, running_children: 0, interrupted_children: [C] });
+  clock += 60_000; await notifier.tick();
+  const finished = sent.find(e => e.type === 'workrelay.session.finished');
+  assert.deepEqual(finished.interrupted_child_session_ids, [C]);
+  assert.match(finished.resume_guidance, /workrelay_server_resume/);
+});
