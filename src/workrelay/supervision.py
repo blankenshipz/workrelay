@@ -257,9 +257,46 @@ def _resume_state(path):
     path = Path(path)
     try:
         data = json.loads(path.read_text())
-        return data if isinstance(data, dict) and isinstance(data.get("sent"), dict) else {"sent": {}}
     except (OSError, ValueError):
-        return {"sent": {}}
+        return {"sent": {}, "resumed": {}}
+    if not (isinstance(data, dict) and isinstance(data.get("sent"), dict)):
+        return {"sent": {}, "resumed": {}}
+    if not isinstance(data.get("resumed"), dict):
+        data["resumed"] = {}
+    return data
+
+
+def _child_updated(child):
+    updated = (child.get("time") or {}).get("updated") if isinstance(child.get("time"), dict) else None
+    return updated if type(updated) is int and updated >= 0 else None
+
+
+def resumed_marker(state, root, child):
+    """(found, updated_at_resume) for one child of ``root``. Per-session resumed
+    markers live in ``state["resumed"][root][child]`` (the child's native
+    ``time.updated`` when its resume was sent, or None). 0.6.0 state files only
+    have ``sent`` records; a child named there counts as resumed (marker None).
+    The guarded transport applies the same rule to the same file."""
+    markers = state.get("resumed", {}).get(root)
+    if isinstance(markers, dict) and child in markers:
+        value = markers[child]
+        return True, value if type(value) is int else None
+    for key, record in state.get("sent", {}).items():
+        if (isinstance(key, str) and key.endswith(":" + root) and isinstance(record, dict) and
+                isinstance(record.get("children"), list) and child in record["children"]):
+            return True, None
+    return False, None
+
+
+def already_resumed(state, root, child):
+    """True when this interruption of ``child`` (a native child session dict)
+    was already resumed: a marker exists and the child has not run since (a
+    later re-interruption has a newer ``time.updated`` and is resumed again)."""
+    found, marker = resumed_marker(state, root, child["id"])
+    if not found:
+        return False
+    current = _child_updated(child)
+    return marker is None or current is None or current <= marker
 
 
 def _save_resume_state(path, state):
@@ -282,7 +319,12 @@ def resume_message_id(restart_id, root):
 
 # Per-root statuses. OK statuses need no follow-up; the others make the CLI
 # exit non-zero (see cli.resume_exit_code).
-RESUME_OK = frozenset({"resumed", "already_sent", "no_interrupted_children", "not_owned"})
+# already_resumed: every currently interrupted child was resumed by an earlier
+# run (any restart id). not_found: a ledger root the service no longer has.
+# out_of_scope: a managed root from a rotated binding or a directory no longer
+# allowed (control() would refuse it too); nothing is sent.
+RESUME_OK = frozenset({"resumed", "already_sent", "already_resumed", "no_interrupted_children", "not_owned",
+                       "not_found", "out_of_scope"})
 
 
 def _failure_status(exc, default):
@@ -309,9 +351,13 @@ def _root_owned(data, root, owner, managed=None):
 
 
 def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=None, text=RESUME_TEXT,
-                             managed_roots=None, admit=None):
+                             managed_roots=None, admit=None, in_scope=None):
     """After a restart, send ONE resume message to each root with interrupted children.
 
+    Only children that are interrupted now AND were not already resumed (by
+    any earlier run, whatever its restart id) are named; a root whose
+    interrupted children were all resumed before reports ``already_resumed``
+    and gets nothing. Per-child markers persist in ``state_path["resumed"]``.
     Idempotent per (restart_id, root): a send is recorded in the private
     ``state_path`` JSON file only AFTER the POST succeeds (a failed POST is
     retried by a re-run, with the same deterministic message ID). An exclusive
@@ -321,10 +367,13 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
     maps managed session IDs to their ledger (binding, operation); those roots
     are always verified against that exact metadata. ``admit(session_or_None,
     managed)`` runs the pre-POST admission/attestation and raises to refuse.
+    ``in_scope(session_or_None, managed)`` (managed roots; called before the
+    probe with None, then with the probed session) returns False for a root the
+    current managed authority no longer covers -> ``out_of_scope``.
     Only direct children (parentID filter, newest 50) are inspected. One
     root's failure never aborts the batch.
-    Returns one result per root: resumed | already_sent | no_interrupted_children
-    | not_owned | probe_failed | list_failed | admission_denied | send_failed
+    Returns one result per root: resumed | already_sent | already_resumed
+    | no_interrupted_children | not_owned | not_found | out_of_scope | probe_failed | list_failed | admission_denied | send_failed
     | scope_denied | service_unavailable.
     """
     import fcntl
@@ -349,6 +398,17 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                 results.append({"session": root, "status": "already_sent", **kind})
                 continue
             session = None
+            if managed is not None and in_scope is not None:
+                # Before any probe: a rotated binding's root is out of scope
+                # (the guard would refuse the probe itself).
+                try:
+                    scoped = in_scope(None, managed)
+                except Exception as exc:
+                    results.append({"session": root, "status": _failure_status(exc, "probe_failed"), **kind})
+                    continue
+                if not scoped:
+                    results.append({"session": root, "status": "out_of_scope", **kind})
+                    continue
             if owner is not None or managed is not None:
                 try:
                     envelope = client.request("GET", f"/api/session/{root}")
@@ -356,9 +416,16 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                     status = _failure_status(exc, "probe_failed")
                     results.append({"session": root, "status": status, **kind})
                     continue
+                if envelope is None:
+                    # The service answered 404: a ledger row outliving its session.
+                    results.append({"session": root, "status": "not_found", **kind})
+                    continue
                 session = envelope.get("data") if isinstance(envelope, dict) else None
                 if not _root_owned(session, root, owner, managed):
                     results.append({"session": root, "status": "not_owned", **kind})
+                    continue
+                if managed is not None and in_scope is not None and not in_scope(session, managed):
+                    results.append({"session": root, "status": "out_of_scope", **kind})
                     continue
             try:
                 page = client.request("GET", "/api/session?" + urlencode({"parentID": root, "limit": 50, "order": "desc"}))
@@ -367,15 +434,23 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
             except Exception as exc:
                 results.append({"session": root, "status": _failure_status(exc, "list_failed"), **kind})
                 continue
-            interrupted = []
+            interrupted, updated, previously = [], {}, []
             for child in data:
                 if (isinstance(child, dict) and child.get("parentID") == root and isinstance(child.get("id"), str) and
                         re.fullmatch(r"ses[A-Za-z0-9_-]{1,160}", child["id"]) and child.get("outcome") == "interrupted" and
-                        child["id"] not in interrupted):
-                    interrupted.append(child["id"])
+                        child["id"] not in interrupted and child["id"] not in previously):
+                    if already_resumed(state, root, child):
+                        previously.append(child["id"])
+                    else:
+                        interrupted.append(child["id"])
+                        updated[child["id"]] = _child_updated(child)
             interrupted = interrupted[:10]
             if not interrupted:
-                results.append({"session": root, "status": "no_interrupted_children", **kind})
+                if previously:
+                    results.append({"session": root, "status": "already_resumed",
+                                    "already_resumed_children": previously[:10], **kind})
+                else:
+                    results.append({"session": root, "status": "no_interrupted_children", **kind})
                 continue
             if admit is not None:
                 try:
@@ -397,8 +472,12 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                                 "interrupted_children": interrupted, **kind})
                 continue
             state["sent"][key] = {"message_id": mid, "children": interrupted}
+            markers = state["resumed"].setdefault(root, {})
+            for child in interrupted:
+                markers[child] = updated[child]
             _save_resume_state(state_path, state)
-            results.append({"session": root, "status": "resumed", "message_id": mid, "interrupted_children": interrupted, **kind})
+            results.append({"session": root, "status": "resumed", "message_id": mid, "interrupted_children": interrupted,
+                            **({"already_resumed_children": previously[:10]} if previously else {}), **kind})
         return results
     finally:
         os.close(lock_fd)

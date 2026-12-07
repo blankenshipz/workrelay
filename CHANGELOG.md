@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.6.1 - 2026-12-07
+
+Fixes from the Dec 7 Fable review of 0.6.0 (H1, M1, M2, M3, L1). Nothing here can approve an ask.
+
+- **Resume is once per interruption, not once per restart id (H1).** `resume-interrupted` names only children that are interrupted now and were not resumed before; per-session markers `resumed[<root>][<child>]` (the child's `time.updated` at resume) persist in `resume-after-restart.json`. A root whose interrupted children were all resumed reports `already_resumed` (rows may carry `already_resumed_children`); a child that ran again and was re-interrupted is resumed once more. Children in 0.6.0 `sent` records count as resumed. The guarded transport reads the same file and refuses a resume POST naming an already-resumed child, whatever the restart id.
+- **Managed resume has control()'s scope and attests the session's own directory (M1).** A managed root must belong to the current managed binding (sha256 of the `managed_supervisor_file` capability) and sit in a directory managed create admits (`managed_allowed_directories`, or the create-time native project root); otherwise `out_of_scope` (exit 0, not probed). Admission for a managed root sends `{"resume": {"restart_id", "session_id"}}`; the guard makes the attestation reads at `?location[directory]=<session directory>` and requires the answer to be attributed to it. The transport applies the symlink/uid/mode check to `managed-control.sqlite` (and the resume state file).
+- **Exit 3 only for real scope denials (M2).** A ledger-proven root the service answers 404 for is forwarded and reported `not_found` (exit 0). A 5xx, timeout or refused connection, or a malformed body, in the guard's own probe is exit 4 `service unavailable`, not 3. New OK statuses: `already_resumed`, `not_found`, `out_of_scope`.
+- **Interrupted-children notices once (M3).** `finished`/`failed` list each interrupted child once per notify target (a child seen running again is forgotten, so a re-interruption is reported), add `resume_operation_id` (`resume-` + hash of the sorted child ids, so retries and a second agent collapse into one message) and `resume_cli`, and the guidance says to read the session first because the deploy hook may already have resumed it. New optional `session_notify.resume_state_file`: children the CLI already resumed are left out.
+- **L1:** the denial dedupe memory is 2000 keys per target, matching the 2000-line park-log read window.
+
 ## 0.6.0 - 2026-12-07
 
 Fixes from the Dec 6 Fable review (workrelay H1, H2, H3, M2, M3 docs, M4, M5, L4, L5, L6; harness M1/M3 workrelay side). Auto-approve and the three hard-deny rules are unchanged; nothing here can approve an ask.

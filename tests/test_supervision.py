@@ -1,4 +1,5 @@
 import copy
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -294,11 +295,37 @@ class ResumeAfterRestartTest(unittest.TestCase):
             again = resume_interrupted_roots(client, ["ses_root1", "ses_root2"], state, restart_id="r1")
             self.assertEqual(again[0]["status"], "already_sent")
             self.assertEqual(len(client.posts), 1)
-            # A later restart is a new event.
-            resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r2")
-            self.assertEqual(len(client.posts), 2)
+            # A later restart does not re-prompt the same interruption (H1).
+            later = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r2")
+            self.assertEqual((later[0]["status"], later[0]["already_resumed_children"]), ("already_resumed", ["ses_c1"]))
+            self.assertEqual(len(client.posts), 1)
+            # A new interrupted child is named alone; the old one is not repeated.
+            client.children["ses_root1"].append({"id": "ses_c4", "parentID": "ses_root1", "outcome": "interrupted"})
+            newer = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r3")
+            self.assertEqual((newer[0]["status"], newer[0]["interrupted_children"]), ("resumed", ["ses_c4"]))
+            self.assertNotIn("ses_c1", client.posts[-1][1]["text"])
+            # The old child ran again and was re-interrupted: resumed again.
+            client.children["ses_root1"][0]["time"] = {"updated": 10}
+            state_data = json.loads(state.read_text())
+            self.assertEqual(state_data["resumed"]["ses_root1"], {"ses_c1": None, "ses_c4": None})
+            state_data["resumed"]["ses_root1"]["ses_c1"] = 5
+            state.write_text(json.dumps(state_data))
+            again = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r4")
+            self.assertEqual(again[0]["interrupted_children"], ["ses_c1"])
+            self.assertEqual(resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r5")[0]["status"], "already_resumed")
+            self.assertEqual(len(client.posts), 3)
             with self.assertRaises(SupervisionError):
-                resume_interrupted_roots(client, ["bad"], state, restart_id="r3")
+                resume_interrupted_roots(client, ["bad"], state, restart_id="r9")
+
+    def test_legacy_060_state_counts_sent_children_as_resumed(self):
+        from workrelay.supervision import resume_interrupted_roots
+        client = self.Client(self.INTERRUPTED)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "resume.json"
+            state.write_text(json.dumps({"sent": {"old:ses_root1": {"message_id": "msg_x", "children": ["ses_c1"]}}}))
+            out = resume_interrupted_roots(client, ["ses_root1", "ses_root2"], state, restart_id="new")
+            self.assertEqual([r["status"] for r in out], ["already_resumed", "resumed"])
+            self.assertEqual([p[0] for p in client.posts], ["/api/session/ses_root2/prompt"])
 
 
 class ResumeScopeAndManagedTest(unittest.TestCase):

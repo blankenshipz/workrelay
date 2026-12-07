@@ -1,6 +1,6 @@
 // Private in-process credential handoff from the installed @opencode/client.
 // JSON body arrives via stdin; credentials and request text never enter argv.
-import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, lstatSync, realpathSync, openSync, fstatSync, closeSync, constants } from 'node:fs';
 import { isAbsolute, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -127,69 +127,168 @@ async function allowEnrollment(input, config, endpoint, headers) {
 const RESUME_TEXT_PATTERN = /^Workrelay: the server restarted and interrupted child session\(s\) of this task: (ses[A-Za-z0-9_-]{1,160}(?:, ses[A-Za-z0-9_-]{1,160}){0,9})\. Re-check their state and resume or re-dispatch the interrupted work; do not repeat completed steps\.$/;
 const resumeMessageID = (restartID, sid) => 'msg_' + createHash('sha256').update(`${restartID}\0${sid}`).digest('hex').slice(0, 32);
 
+// Owner-only private file (no symlink, this uid, no group/other bits), read
+// through one O_NOFOLLOW descriptor. Missing -> null; unsafe -> throws (exit 2).
+function privateJSON(path, maxBytes) {
+  let fd;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) { if (error?.code === 'ENOENT') return null; throw Error('unsafe private state'); }
+  try {
+    const entry = fstatSync(fd);
+    if (!entry.isFile() || entry.uid !== process.getuid() || entry.mode & 0o077 || entry.size > maxBytes) throw Error('unsafe private state');
+    return JSON.parse(readFileSync(fd, 'utf8'));
+  } finally { closeSync(fd); }
+}
+
 function managedRoot(config, sid) {
-  const code = `import json,sqlite3,sys,os
-p=sys.argv[1]
-if not os.path.exists(p): print('null'); raise SystemExit
-db=sqlite3.connect('file:'+p+'?mode=ro',uri=True,timeout=3)
+  // Same ledger safety as cli.managed_resume_roots: no symlink, owner-only.
+  const path = `${config.state_dir}/managed-control.sqlite`;
+  let entry;
+  try { entry = lstatSync(path); } catch (error) { if (error?.code === 'ENOENT') return null; throw Error('unsafe control ledger'); }
+  if (entry.isSymbolicLink() || !entry.isFile() || entry.uid !== process.getuid() || entry.mode & 0o077) throw Error('unsafe control ledger');
+  const code = `import json,sqlite3,sys
+db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=3)
 r=db.execute("SELECT binding,operation FROM managed_operations WHERE session=? AND kind='create' AND phase IN ('created','created_observed') LIMIT 2",(sys.argv[2],)).fetchall()
 print(json.dumps(r[0] if len(r)==1 else None))`;
-  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', code, `${config.state_dir}/managed-control.sqlite`, sid],
+  return JSON.parse(execFileSync('/usr/bin/python3', ['-c', code, path, sid],
     { encoding: 'utf8', timeout: 5000, maxBuffer: 200_000, stdio: ['ignore', 'pipe', 'ignore'] }));
+}
+
+// The binding ID managed control would use now (managed_server.mjs: sha256 of
+// the capability JSON). A rotated, revoked or absent capability -> null.
+function currentBindingID(config) {
+  if (typeof config.managed_supervisor_file !== 'string' || !config.managed_supervisor_file.startsWith('/')) return null;
+  const binding = privateJSON(config.managed_supervisor_file, 200_000);
+  if (!binding || binding.enabled !== true || binding.revoked !== false) return null;
+  return createHash('sha256').update(JSON.stringify(binding)).digest('hex');
+}
+
+// A managed session's directory is in scope when the profile still allows it,
+// or it is the native project root the session was created at (create-time
+// workrelayProjectRootHash), exactly the two ways create admits a directory.
+function managedDirectoryAllowed(config, session) {
+  const directory = session?.location?.directory;
+  if (typeof directory !== 'string' || !isAbsolute(directory)) return false;
+  const allowed = config.managed_allowed_directories ?? [config.directory];
+  if (Array.isArray(allowed) && allowed.includes(directory)) return true;
+  const rootHash = session.metadata?.workrelayProjectRootHash;
+  return typeof rootHash === 'string' && directory !== '/' && rootHash === createHash('sha256').update(directory).digest('hex');
+}
+
+// Per-child resumed markers written by `workrelay resume-interrupted`
+// (supervision.resumed_marker): a child already resumed is never named again
+// unless it ran since (newer time.updated). Same rule as the CLI.
+function alreadyResumed(state, root, child) {
+  let found = false, marker = null;
+  const markers = state?.resumed?.[root];
+  if (markers && typeof markers === 'object' && !Array.isArray(markers) && Object.hasOwn(markers, child.id)) {
+    found = true; marker = Number.isSafeInteger(markers[child.id]) ? markers[child.id] : null;
+  } else if (state?.sent && typeof state.sent === 'object') {
+    found = Object.entries(state.sent).some(([key, record]) => key.endsWith(':' + root) && Array.isArray(record?.children) && record.children.includes(child.id));
+  }
+  if (!found) return false;
+  const current = child.time?.updated;
+  return marker === null || !Number.isSafeInteger(current) || current < 0 || current <= marker;
+}
+
+class GuardServiceError extends Error {}
+async function guardFetch(url, endpoint, headers) {
+  let response;
+  try { response = await fetch(new URL(url, endpoint.url), { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) }); }
+  catch { throw new GuardServiceError(); } // refused/timeout: the service, not the scope
+  if (response.status >= 500) { await response.body?.cancel(); throw new GuardServiceError(); }
+  return response;
 }
 
 // A resumable root is either a legacy ledger task owned by the configured owner
 // in the configured workspace, or a session this installation created through
-// managed control (managed-control.sqlite kind=create). The native session's
-// metadata must match the ledger exactly in both cases.
-async function resumableRoot(config, sid, endpoint, headers) {
+// managed control (managed-control.sqlite kind=create) under the CURRENT
+// managed binding. The native session's metadata must match the ledger exactly
+// in both cases. Returns the native session, 'missing' (ledger-proven root the
+// service answers 404 for), or false (scope denial). With `scoped`, a managed
+// root must also be in a directory managed control still allows.
+async function resumableRoot(config, sid, endpoint, headers, { scoped = false } = {}) {
   if (!/^ses[A-Za-z0-9_-]{1,160}$/.test(sid ?? '')) return false;
   const legacy = /^ses_bridge_[0-9a-f]{32}$/.test(sid) ? ledger(config, sid).task : null;
   const legacyOK = legacy && legacy[1] === sid && legacy[3] === config.directory && legacy[5] === config.authorized_owner;
   const managed = legacyOK ? null : managedRoot(config, sid);
-  if (!legacyOK && !(Array.isArray(managed) && /^[0-9a-f]{64}$/.test(managed[0] ?? ''))) return false;
-  const found = await fetch(new URL(`/api/session/${sid}`, endpoint.url), { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  if (!legacyOK && !(Array.isArray(managed) && /^[0-9a-f]{64}$/.test(managed[0] ?? '') && managed[0] === currentBindingID(config))) return false;
+  const found = await guardFetch(`/api/session/${sid}`, endpoint, headers);
+  if (found.status === 404) { await found.body?.cancel(); return 'missing'; }
   if (!found.ok) { await found.body?.cancel(); return false; }
-  const session = (await boundedJSON(found))?.data;
+  let session;
+  try { session = (await boundedJSON(found))?.data; } catch { throw new GuardServiceError(); }
   if (session?.id !== sid || session.parentID) return false;
   if (legacyOK) return session.location?.directory === config.directory &&
-    session.metadata?.agentComputerBridge === legacy[0] && session.metadata?.agentComputerBridgeOwner === legacy[5];
-  return session.metadata?.workrelayBinding === managed[0] && session.metadata?.workrelayOperation === managed[1];
+    session.metadata?.agentComputerBridge === legacy[0] && session.metadata?.agentComputerBridgeOwner === legacy[5] ? session : false;
+  return session.metadata?.workrelayBinding === managed[0] && session.metadata?.workrelayOperation === managed[1] &&
+    (!scoped || managedDirectoryAllowed(config, session)) ? session : false;
 }
 
 async function interruptedChildren(sid, endpoint, headers) {
-  const response = await fetch(new URL('/api/session?' + new URLSearchParams({ parentID: sid, limit: '50', order: 'desc' }), endpoint.url),
-    { headers, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const response = await guardFetch('/api/session?' + new URLSearchParams({ parentID: sid, limit: '50', order: 'desc' }), endpoint, headers);
   if (!response.ok) { await response.body?.cancel(); return null; }
-  const data = (await boundedJSON(response))?.data;
+  let data;
+  try { data = (await boundedJSON(response))?.data; } catch { throw new GuardServiceError(); }
   if (!Array.isArray(data) || data.length > 50) return null;
-  return new Set(data.filter(child => child?.parentID === sid && child?.outcome === 'interrupted' && typeof child.id === 'string').map(child => child.id));
+  return new Map(data.filter(child => child?.parentID === sid && child?.outcome === 'interrupted' && typeof child.id === 'string').map(child => [child.id, child]));
 }
 
+const attestationProvider = /^\/api\/(provider|integration)\/(openai|anthropic)$/;
 async function allowResume(input, config, endpoint, headers) {
   const authority = input.resume;
-  if (!fields(authority, ['restart_id']) || !/^[A-Za-z0-9._:-]{1,80}$/.test(authority.restart_id ?? '') ||
+  if (!(fields(authority, ['restart_id']) || fields(authority, ['restart_id', 'session_id'])) ||
+      !/^[A-Za-z0-9._:-]{1,80}$/.test(authority.restart_id ?? '') ||
+      (authority.session_id !== undefined && !/^ses[A-Za-z0-9_-]{1,160}$/.test(authority.session_id ?? '')) ||
       input.grant_id !== undefined || input.local_admin_selection !== undefined || input.local_admin_token !== undefined ||
       input.managed !== undefined) return false;
   const path = input.path;
-  if (rootRoutes.has(path)) return input.method === 'GET' && input.body === null;
+  if (rootRoutes.has(path)) {
+    if (input.method !== 'GET' || input.body !== null) return false;
+    if (authority.session_id === undefined) return true;
+    // Session-scoped attestation (managed roots, as control() attests): the
+    // plugin/provider/model reads are made at that session's own native
+    // location, and the answer must be attributed to that location.
+    const session = await resumableRoot(config, authority.session_id, endpoint, headers, { scoped: true });
+    if (!session || session === 'missing') return false;
+    const directory = session.location.directory;
+    let identity;
+    try { identity = lstatSync(directory); } catch { return false; }
+    if (!identity.isDirectory() || identity.isSymbolicLink() || realpathSync(directory) !== directory ||
+        directory.split('/').some(part => part === '.' || part === '..')) return false;
+    const provider = attestationProvider.exec(path);
+    if (provider && provider[2] !== session.model?.providerID) return false;
+    input.path = path + '?' + new URLSearchParams({ 'location[directory]': directory });
+    input.attested_directory = directory;
+    return true;
+  }
+  if (authority.session_id !== undefined) return false; // session scope is for attestation reads only
   if (input.method === 'GET' && input.body === null) {
     const probe = /^\/api\/session\/(ses[A-Za-z0-9_-]{1,160})$/.exec(path);
-    if (probe) return resumableRoot(config, probe[1], endpoint, headers);
+    // A ledger-proven root the service no longer has is forwarded: its 404
+    // is the answer (not_found), not a scope denial.
+    if (probe) return Boolean(await resumableRoot(config, probe[1], endpoint, headers));
     if (!path.startsWith('/api/session?') || /%(?![0-9a-f]{2})/i.test(path)) return false;
     const query = new URLSearchParams(path.slice('/api/session?'.length));
     if ([...query.keys()].sort().join(',') !== 'limit,order,parentID' || query.get('limit') !== '50' || query.get('order') !== 'desc') return false;
-    return resumableRoot(config, query.get('parentID'), endpoint, headers);
+    const root = await resumableRoot(config, query.get('parentID'), endpoint, headers);
+    return Boolean(root) && root !== 'missing';
   }
   const prompt = /^\/api\/session\/(ses[A-Za-z0-9_-]{1,160})\/prompt$/.exec(path);
   if (!prompt || input.method !== 'POST' || !fields(input.body, ['id', 'text']) || typeof input.body.text !== 'string') return false;
   const sid = prompt[1];
   const named = RESUME_TEXT_PATTERN.exec(input.body.text);
   if (!named || input.body.id !== resumeMessageID(authority.restart_id, sid)) return false;
-  if (!await resumableRoot(config, sid, endpoint, headers)) return false;
+  const root = await resumableRoot(config, sid, endpoint, headers, { scoped: true });
+  if (root === 'missing') throw new Error('resume root missing'); // generic (exit 2): nothing to resume
+  if (!root) return false;
   const interrupted = await interruptedChildren(sid, endpoint, headers);
   const listed = named[1].split(', ');
-  return interrupted !== null && new Set(listed).size === listed.length && listed.every(child => interrupted.has(child));
+  if (interrupted === null || new Set(listed).size !== listed.length || !listed.every(child => interrupted.has(child))) return false;
+  // One resume per interruption, whatever the restart id: refuse a child the
+  // resume state already records as resumed (H1).
+  const state = privateJSON(`${config.state_dir}/resume-after-restart.json`, 8_000_000);
+  return !listed.some(child => alreadyResumed(state, sid, interrupted.get(child)));
 }
 
 async function allow(input, config, endpoint, headers) {
@@ -431,7 +530,9 @@ print(json.dumps(r))`;
 // Exit codes (stderr carries only the fixed line, never request/response text):
 //   2  guarded local service request unavailable (generic failure)
 //   3  request scope denied: the guard refused this request shape/identity
-//   4  service unavailable: no registered loopback service endpoint
+//      (never a 404/5xx/timeout of the guard's own probes)
+//   4  service unavailable: no registered loopback service endpoint, or the
+//      guard's own probe got a 5xx/timeout/refusal
 class ScopeDenied extends Error {}
 class ServiceUnavailable extends Error {}
 
@@ -466,7 +567,18 @@ try {
     process.exit(0);
   }
   const headers = { ...module.headers(endpoint), 'content-type': 'application/json' };
-  if (!await allow(input, config, endpoint, headers)) throw new ScopeDenied();
+  if (input.resume !== undefined && input.path === '/__resume/binding') {
+    // Local answer for the resume CLI: which managed binding is current, so it
+    // never probes roots from a rotated binding (they are out of scope, not denied).
+    if (input.method !== 'GET' || input.body !== null || !fields(input.resume, ['restart_id']) ||
+        !/^[A-Za-z0-9._:-]{1,80}$/.test(input.resume.restart_id ?? '')) throw new ScopeDenied();
+    await writeFully(JSON.stringify({ status: 200, data: { binding_id: currentBindingID(config) } }));
+    process.exit(0);
+  }
+  let allowed;
+  try { allowed = await allow(input, config, endpoint, headers); }
+  catch (error) { if (error instanceof GuardServiceError) throw new ServiceUnavailable(); throw error; }
+  if (!allowed) throw new ScopeDenied();
   const target = new URL(input.path, endpoint.url);
   if (target.origin !== new URL(config.server).origin) throw new Error('off-host request denied');
   const response = await fetch(target, { method: input.method, headers,
@@ -481,7 +593,11 @@ try {
     await response.body?.cancel();
     process.stdout.write(JSON.stringify({ status: response.status, data: null, ...(providerDiagnostic ? { provider_diagnostic: providerDiagnostic } : {}) }));
   } else {
-    process.stdout.write(JSON.stringify({ status: response.status, data: await boundedJSON(response), ...(providerDiagnostic ? { provider_diagnostic: providerDiagnostic } : {}) }));
+    const value = await boundedJSON(response);
+    // Session-scoped resume attestation: usable data must come from that location.
+    if (input.attested_directory !== undefined && value?.data !== null && typeof value?.data === 'object' &&
+        value.location?.directory !== input.attested_directory) throw new Error('attestation location mismatch');
+    process.stdout.write(JSON.stringify({ status: response.status, data: value, ...(providerDiagnostic ? { provider_diagnostic: providerDiagnostic } : {}) }));
   }
 } catch (error) {
   if (providerDiagnostic) process.stdout.write(JSON.stringify({ provider_diagnostic: providerDiagnostic }));

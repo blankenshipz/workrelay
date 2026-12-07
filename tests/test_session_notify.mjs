@@ -426,4 +426,48 @@ test('finished event names interrupted children with resume guidance', async () 
   const finished = sent.find(e => e.type === 'workrelay.session.finished');
   assert.deepEqual(finished.interrupted_child_session_ids, [C]);
   assert.match(finished.resume_guidance, /workrelay_server_resume/);
+  assert.match(finished.resume_operation_id, /^resume-[0-9a-f]{24}$/);
+  assert.match(finished.resume_cli, /workrelay resume-interrupted .*--root ses_root/);
+  // M3: the agent resumes; the next run finishes with the same stale child in
+  // the tree. It is not reported (or re-suggested) a second time.
+  Object.assign(view, { runtime_status: 'running', aggregate_status: 'running', root_active: true, last_activity_at: 2, tree_session_ids: [S, C] });
+  clock += 180_000; await notifier.tick();
+  Object.assign(view, { runtime_status: 'idle', aggregate_status: 'idle', root_active: false, last_activity_at: 3 });
+  clock += 180_000; await notifier.tick();
+  const finishes = sent.filter(e => e.type === 'workrelay.session.finished');
+  assert.equal(finishes.length, 2);
+  assert.equal(finishes[1].interrupted_child_session_ids, undefined);
+  assert.equal(finishes[1].resume_guidance, undefined);
+  // A new interrupted child is reported alone, with an id for that set.
+  const C2 = 'ses_child00000000000000002';
+  Object.assign(view, { runtime_status: 'running', aggregate_status: 'running', root_active: true, last_activity_at: 4 });
+  clock += 180_000; await notifier.tick();
+  Object.assign(view, { runtime_status: 'interrupted', aggregate_status: 'interrupted', root_active: false, last_activity_at: 5,
+    interrupted_children: [C, C2], tree_session_ids: [S, C, C2] });
+  clock += 180_000; await notifier.tick();
+  const third = sent.filter(e => e.type === 'workrelay.session.finished')[2];
+  assert.deepEqual(third.interrupted_child_session_ids, [C2]);
+  assert.notEqual(third.resume_operation_id, finished.resume_operation_id);
 });
+
+test('interrupted children already resumed by the resume CLI are not suggested again', async () => {
+  const dir = await tmpdir();
+  const stateFile = join(dir, 'resume-after-restart.json');
+  await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C]: 1 } } }), { mode: 0o600 });
+  let clock = 0;
+  const C2 = 'ses_child00000000000000002';
+  const view = { session_id: S, title: 't', directory: '/w', runtime_status: 'running', aggregate_status: 'running', root_active: true, last_activity_at: 1,
+    running_children: 1, failed_children: [], pending: [] };
+  const sent = [];
+  assert.doesNotThrow(() => validateSessionNotifySettings({ enabled: true, resume_state_file: stateFile }));
+  assert.throws(() => validateSessionNotifySettings({ enabled: true, resume_state_file: 'relative.json' }));
+  const notifier = createSessionNotifier({ settings: { resume_state_file: stateFile }, now: () => clock, watch: async () => structuredClone(view),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  notifier.set(S, { url: URL_OK });
+  await notifier.tick();
+  Object.assign(view, { runtime_status: 'interrupted', aggregate_status: 'interrupted', root_active: false, running_children: 0, interrupted_children: [C, C2] });
+  clock += 60_000; await notifier.tick();
+  const finished = sent.find(e => e.type === 'workrelay.session.finished');
+  assert.deepEqual(finished.interrupted_child_session_ids, [C2]);
+});
+

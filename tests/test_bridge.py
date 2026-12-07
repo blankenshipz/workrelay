@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlencode
 import urllib.parse
 from unittest.mock import patch
 
@@ -913,12 +913,22 @@ class BridgeTests(unittest.TestCase):
         self.data["directory"] = workspace
         owner = self.data["authorized_owner"]
         legacy, legacy_mid = "ses_bridge_" + "1" * 32, "msg_" + "2" * 32
-        binding, operation = "b" * 64, "create-op-1"
+        # Current managed binding: sha256 of the private capability JSON, as
+        # managed_server.mjs derives it (compact JSON round-trips identically).
+        capability = root / "state" / "managed-capability.json"
+        capability.write_text(json.dumps({"enabled": True, "revoked": False, "issuer": "https://issuer.test",
+                                          "subject": "agent"}, separators=(",", ":")))
+        capability.chmod(0o600)
+        binding = hashlib.sha256(capability.read_bytes()).hexdigest()
+        operation = "create-op-1"
+        project = root / "managed-project"
+        project.mkdir()
+        project = str(project.resolve())
         managed = "ses_workrelay_" + "3" * 32
         sessions = {
             legacy: {"id": legacy, "location": {"directory": workspace},
                      "metadata": {"agentComputerBridge": "legacy-task", "agentComputerBridgeOwner": owner}},
-            managed: {"id": managed, "location": {"directory": "/elsewhere/project"},
+            managed: {"id": managed, "location": {"directory": project},
                       "model": {"providerID": "openai", "id": "gpt-6-sol"},
                       "metadata": {"workrelayBinding": binding, "workrelayOperation": operation}},
             "ses_stranger": {"id": "ses_stranger", "location": {"directory": workspace}, "metadata": {}},
@@ -928,7 +938,7 @@ class BridgeTests(unittest.TestCase):
                     managed: [{"id": "ses_mchild", "parentID": managed, "outcome": "interrupted"}],
                     "ses_stranger": [{"id": "ses_schild", "parentID": "ses_stranger", "outcome": "interrupted"}]}
         metadata = FakeClient.metadata
-        hits, posts = [], []
+        hits, posts, errors = [], [], {}
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_): pass
@@ -937,11 +947,16 @@ class BridgeTests(unittest.TestCase):
                 self.send_response(status); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
             def do_GET(self):
                 hits.append(self.path)
+                if self.path in errors:
+                    self.send_response(errors[self.path]); self.end_headers(); return
                 split = urlsplit(self.path)
                 if split.path == "/api/session" and split.query:
                     return self.reply({"data": children.get(parse_qs(split.query)["parentID"][0], [])})
                 if self.path in metadata:
                     return self.reply({"data": metadata[self.path]})
+                located = parse_qs(split.query).get("location[directory]")
+                if split.path in metadata and located:
+                    return self.reply({"data": metadata[split.path], "location": {"directory": located[0]}})
                 sid = self.path.split("/")[3] if self.path.startswith("/api/session/") else None
                 if sid in sessions and self.path == f"/api/session/{sid}":
                     return self.reply({"data": sessions[sid]})
@@ -963,7 +978,8 @@ class BridgeTests(unittest.TestCase):
         registration = root / "service.json"
         registration.write_text("{}"); registration.chmod(0o600)
         self.data.update(transport="installed-client", client_service_module=str(module),
-                         service_registration=str(registration), node_executable=node)
+                         service_registration=str(registration), node_executable=node,
+                         managed_supervisor_file=str(capability), managed_allowed_directories=[workspace, project])
         self.write_config()
         db = cli.database(root / "state")
         db.execute("INSERT INTO tasks(task_key,session_id,prompt_id,workspace,request_hash,phase,owner) VALUES(?,?,?,?,?,?,?)",
@@ -986,7 +1002,8 @@ class BridgeTests(unittest.TestCase):
                                   input=json.dumps({"method": method, "path": path, "body": body, "resume": {"restart_id": restart_id}}),
                                   capture_output=True, text=True, timeout=15)
         return dict(legacy=legacy, managed=managed, sessions=sessions, children=children, hits=hits, posts=posts,
-                    invoke=invoke, owner=owner)
+                    invoke=invoke, owner=owner, errors=errors, binding=binding, operation=operation, project=project,
+                    capability=capability, ledger=ledger_path, script=script, node=node)
 
     def test_resume_interrupted_through_real_transport_legacy_and_managed(self):
         f = self._installed_resume_fixture()
@@ -1009,10 +1026,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual({row["status"] for row in json.loads(out)}, {"already_sent"})
         self.assertEqual(len(f["posts"]), 2)
-        # An explicit managed --root works too (new restart id).
+        # Managed admission attested the session's OWN directory (M1); the
+        # legacy root used the configured default location.
+        scoped = "/api/plugin?" + urlencode({"location[directory]": f["project"]})
+        self.assertIn(scoped, f["hits"])
+        self.assertLess(f["hits"].index(scoped), f["hits"].index(f"POST /api/session/{f['managed']}/prompt"))
+        # A new restart id does not re-prompt the same interruption (H1).
         rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "boot-8", "--root", f["managed"])
         self.assertEqual(rc, 0, err)
-        self.assertEqual(json.loads(out)[0]["status"], "resumed")
+        self.assertEqual((json.loads(out)[0]["status"], json.loads(out)[0]["already_resumed_children"]), ("already_resumed", ["ses_mchild"]))
+        self.assertEqual(len(f["posts"]), 2)
 
     def test_resume_scope_guard_and_exit_codes(self):
         f = self._installed_resume_fixture()
@@ -1085,7 +1108,99 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         rows = json.loads(out)
         self.assertEqual(len(rows), 205)
-        self.assertEqual({row["status"] for row in rows}, {"not_owned"})
+        # Ledger rows whose sessions the service no longer has: benign (M2).
+        self.assertEqual({row["status"] for row in rows}, {"not_found"})
+
+    def test_resume_two_restarts_send_once_per_interruption(self):
+        """H1: three deploys (restart ids) -> one resume per root; the transport
+        itself refuses a fresh restart id naming an already-resumed child; a
+        child that ran again and was re-interrupted is resumed again."""
+        f = self._installed_resume_fixture()
+        from workrelay.supervision import RESUME_TEXT, resume_message_id
+        f["children"][f["legacy"]][0]["time"] = {"updated": 1_000_000_000_000}
+        for boot in ("deploy-1", "deploy-2", "deploy-3"):
+            rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", boot, "--all-interrupted")
+            self.assertEqual(rc, 0, (boot, err))
+        self.assertEqual(len(f["posts"]), 2, "one POST per root across three restart ids")
+        self.assertEqual({row["status"] for row in json.loads(out)}, {"already_resumed"})
+        state = json.loads((self.config.parent / "state" / "resume-after-restart.json").read_text())
+        self.assertEqual(set(state["resumed"]), {f["legacy"], f["managed"]})
+        direct = f["invoke"]("POST", f"/api/session/{f['legacy']}/prompt",
+                             {"id": resume_message_id("deploy-9", f["legacy"]), "text": RESUME_TEXT.format(children="ses_lchild")},
+                             restart_id="deploy-9")
+        self.assertEqual(direct.returncode, SCOPE_DENIED_EXIT, direct.stderr)
+        self.assertEqual(len(f["posts"]), 2)
+        # The child ran again (newer time.updated) and was interrupted again.
+        f["children"][f["legacy"]][0]["time"] = {"updated": 2_000_000_000_000}
+        rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "deploy-4", "--all-interrupted")
+        self.assertEqual(rc, 0, err)
+        rows = {row["session"]: row["status"] for row in json.loads(out)}
+        self.assertEqual(rows, {f["legacy"]: "resumed", f["managed"]: "already_resumed"})
+        rc, out, _ = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "deploy-5", "--all-interrupted")
+        self.assertEqual({row["status"] for row in json.loads(out)}, {"already_resumed"})
+        self.assertEqual(len(f["posts"]), 3)
+
+    def test_resume_deleted_root_and_guard_outage_are_not_scope_denied(self):
+        """M2: a ledger root deleted natively -> not_found (exit 0); a 5xx in
+        the guard's own probe -> service_unavailable (exit 4), never exit 3."""
+        f = self._installed_resume_fixture()
+        del f["sessions"][f["managed"]]
+        rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "b1", "--all-interrupted")
+        self.assertEqual(rc, 0, err)
+        rows = {row["session"]: row["status"] for row in json.loads(out)}
+        self.assertEqual(rows, {f["legacy"]: "resumed", f["managed"]: "not_found"})
+        probe = f["invoke"]("GET", f"/api/session/{f['managed']}")
+        self.assertEqual((probe.returncode, json.loads(probe.stdout)["status"]), (0, 404))
+        # Not ledger-proven: still a scope denial, even though it is missing too.
+        self.assertEqual(f["invoke"]("GET", "/api/session/ses_nowhere").returncode, SCOPE_DENIED_EXIT)
+        f["errors"][f"/api/session/{f['legacy']}"] = 503
+        self.assertEqual(f["invoke"]("GET", f"/api/session/{f['legacy']}").returncode, cli.EXIT_SERVICE_UNAVAILABLE)
+        rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "b2", "--root", f["legacy"])
+        self.assertEqual(rc, cli.EXIT_SERVICE_UNAVAILABLE, err)
+        self.assertEqual(json.loads(out)[0]["status"], "service_unavailable")
+
+    def test_resume_managed_scope_is_current_binding_and_allowed_directory(self):
+        """M1: rotated binding or de-listed directory -> out_of_scope (exit 0,
+        nothing sent); the transport refuses them directly; unsafe ledger -> 2."""
+        f = self._installed_resume_fixture()
+        from workrelay.supervision import RESUME_TEXT, resume_message_id
+        post = {"id": resume_message_id("x1", f["managed"]), "text": RESUME_TEXT.format(children="ses_mchild")}
+        # De-listed directory.
+        self.data["managed_allowed_directories"] = [self.data["directory"]]
+        self.write_config()
+        rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "x1", "--root", f["managed"])
+        self.assertEqual((rc, json.loads(out)[0]["status"]), (0, "out_of_scope"), err)
+        self.assertEqual(f["invoke"]("POST", f"/api/session/{f['managed']}/prompt", post, restart_id="x1").returncode, SCOPE_DENIED_EXIT)
+        # Rotated binding: never probed at all.
+        self.data["managed_allowed_directories"] = [self.data["directory"], f["project"]]
+        self.write_config()
+        f["capability"].write_text(json.dumps({"enabled": True, "revoked": False, "issuer": "https://rotated.test"}))
+        f["capability"].chmod(0o600)
+        before = len(f["hits"])
+        rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "x2", "--root", f["managed"])
+        self.assertEqual((rc, json.loads(out)[0]["status"]), (0, "out_of_scope"), err)
+        self.assertEqual(f["hits"][before:], [])
+        self.assertEqual(f["invoke"]("GET", f"/api/session/{f['managed']}").returncode, SCOPE_DENIED_EXIT)
+        self.assertEqual(len(f["posts"]), 0)
+        # Unsafe managed ledger in the transport: generic failure, not a scope result.
+        f["ledger"].chmod(0o644)
+        self.assertEqual(f["invoke"]("GET", f"/api/session/{f['managed']}").returncode, cli.EXIT_ERROR)
+
+    def test_resume_scoped_attestation_requires_session_location(self):
+        f = self._installed_resume_fixture()
+        invoke = lambda path, sid: subprocess.run([f["node"], f["script"], str(self.config)],
+            input=json.dumps({"method": "GET", "path": path, "body": None, "resume": {"restart_id": "a1", "session_id": sid}}),
+            capture_output=True, text=True, timeout=15)
+        ok = invoke("/api/plugin", f["managed"])
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["data"]["location"]["directory"], f["project"])
+        self.assertEqual(f["hits"][-1], "/api/plugin?" + urlencode({"location[directory]": f["project"]}))
+        self.assertEqual(invoke("/api/provider/anthropic", f["managed"]).returncode, SCOPE_DENIED_EXIT, "foreign provider")
+        self.assertEqual(invoke("/api/plugin", "ses_stranger").returncode, SCOPE_DENIED_EXIT)
+        result = subprocess.run([f["node"], f["script"], str(self.config)], input=json.dumps({"method": "GET",
+            "path": f"/api/session/{f['managed']}", "body": None, "resume": {"restart_id": "a1", "session_id": f["managed"]}}),
+            capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, SCOPE_DENIED_EXIT, "session scope is for attestation reads only")
 
     def test_resume_exit_code_precedence(self):
         self.assertEqual(cli.resume_exit_code([]), 0)

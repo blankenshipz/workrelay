@@ -29,7 +29,7 @@
 // recorded as delivery status only; they never affect a tool call or a run.
 // Secrets (URL path, header value, HMAC secret) are never returned by any
 // tool, log line or event payload; tools see only the URL host and flags.
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { dirname, basename, join, isAbsolute, resolve as resolvePath } from 'node:path';
 import { isIP } from 'node:net';
@@ -74,9 +74,9 @@ export function validateSessionNotifySettings(value) {
   const ints = { stall_minutes: [1, 1440], min_interval_ms: [30000, 3600000], poll_interval_ms: [5000, 600000], max_targets: [1, 1000], ttl_hours: [1, 720] };
   const defaults = value?.default_targets;
   const ok = value && typeof value === 'object' && !Array.isArray(value) && value.enabled === true &&
-    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', ...Object.keys(ints)].includes(key)) &&
+    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', 'resume_state_file', ...Object.keys(ints)].includes(key)) &&
     (value.state_file === undefined || typeof value.state_file === 'string' && value.state_file.startsWith('/') && !value.state_file.split('/').includes('..')) &&
-    (value.secrets_file === undefined || safePath(value.secrets_file)) && (value.permission_park_log === undefined || safePath(value.permission_park_log)) && (value.clients_file === undefined || safePath(value.clients_file)) &&
+    (value.secrets_file === undefined || safePath(value.secrets_file)) && (value.permission_park_log === undefined || safePath(value.permission_park_log)) && (value.resume_state_file === undefined || safePath(value.resume_state_file)) && (value.clients_file === undefined || safePath(value.clients_file)) &&
     (defaults === undefined || Array.isArray(defaults) && defaults.length <= 50 && defaults.every(validateDefaultTarget) &&
       new Set(defaults.map(entry => entry.name)).size === defaults.length &&
       (value.secrets_file !== undefined || defaults.every(entry => entry.secret === undefined))) &&
@@ -483,11 +483,27 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
 }
 
 // Children interrupted (typically by a service restart). Managed sessions are
-// resumed by the delegating agent with its own authority.
-export const RESUME_GUIDANCE = 'Child sessions were interrupted (for example by a server restart). To continue, call workrelay_server_resume on this session with a fresh operation_id such as resume-<restart or event id>; retrying with the same operation_id never sends twice.';
-export function interruptedFields(view) {
-  const ids = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string').slice(0, 10) : [];
-  return ids.length ? { interrupted_child_session_ids: ids, resume_guidance: RESUME_GUIDANCE } : {};
+// resumed by the delegating agent with its own authority, or by the deploy
+// hook (`workrelay resume-interrupted`). Each interrupted child is reported
+// once per target (`reported`), and never when the resume state file already
+// records it as resumed for this root (`resumed`). The suggested operation_id
+// is derived from the sorted child ids, so two agents (or a retry) acting on
+// the same interruption collapse into one native message.
+export const RESUME_GUIDANCE = 'Child sessions were interrupted (for example by a server restart). Read the session first: the deploy hook (workrelay resume-interrupted) may already have sent a resume message. To continue, call workrelay_server_resume on this session with operation_id set to resume_operation_id; reusing that operation_id never sends twice.';
+export const resumeOperationID = ids => 'resume-' + createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 24);
+export function interruptedFields(view, { reported = new Set(), resumed = new Set() } = {}) {
+  const all = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string') : [];
+  const ids = all.filter(id => !reported.has(id) && !resumed.has(id)).slice(0, 10);
+  return ids.length ? { interrupted_child_session_ids: ids, resume_operation_id: resumeOperationID(ids), resume_guidance: RESUME_GUIDANCE,
+    resume_cli: 'workrelay resume-interrupted --owner <owner> --restart-id <id> --root ' + view.session_id } : {};
+}
+// Children of `root` the resume CLI already resumed (resume-after-restart.json).
+function resumedChildren(path, root) {
+  if (!path) return new Set();
+  try {
+    const markers = readPrivateJSON(path, 8_000_000)?.resumed?.[root];
+    return new Set(markers && typeof markers === 'object' && !Array.isArray(markers) ? Object.keys(markers) : []);
+  } catch { return new Set(); }
 }
 
 // Human/agent readable one-line summary. Titles are untrusted session text.
@@ -946,7 +962,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       });
     if (denials.length) {
       for (const item of denials) deniedSent.add(item.key);
-      t.denied_notified = [...deniedSent].slice(-500);
+      t.denied_notified = [...deniedSent].slice(-2000); // >= the 2000-line read window (L1)
       enqueue(t, sessionID, 'permission_auto_denied', { ...base, denials: denials.slice(0, 5), denials_omitted: Math.max(0, denials.length - 5),
         decision: 'rejected', guidance: 'The ask was rejected automatically, not approved and no longer pending. Read the session to see how the run continued.' }, { limited: false });
     }
@@ -966,10 +982,18 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     // not. A truncated tree (unknown aggregate) counts when the root is not
     // running and no visible child is running.
     if (!busy && t.saw_work && !t.finished_sent) {
+      // Interrupted children: once each (a child seen running/finished again
+      // since is forgotten, so a later re-interruption is reported again).
+      const tree = new Set(Array.isArray(view.tree_session_ids) ? view.tree_session_ids : []);
+      const nowInterrupted = new Set(Array.isArray(view.interrupted_children) ? view.interrupted_children : []);
+      const reported = new Set((t.interrupted_reported ?? []).filter(id => !tree.has(id) || nowInterrupted.has(id)));
+      const interrupted = interruptedFields(view, { reported, resumed: resumedChildren(settings.resume_state_file, sessionID) });
+      for (const id of interrupted.interrupted_child_session_ids ?? []) reported.add(id);
+      t.interrupted_reported = [...reported].slice(-200);
       t.finished_sent = true; t.saw_work = false; t.armed_at = undefined; t.deferred = undefined;
       enqueue(t, sessionID, view.runtime_status === 'failed' ? 'failed' : 'finished', { ...base, outcome: view.runtime_status, task_outcome: view.task_outcome,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}),
-        ...interruptedFields(view),
+        ...interrupted,
         ...(view.tree_truncated ? { tree_truncated: true } : {}), ...taskFields(view.task_detail),
         next: readHint(sessionID),
         guidance: 'Runtime completion is not verified task success; read the session for the result.' }, { limited: false });

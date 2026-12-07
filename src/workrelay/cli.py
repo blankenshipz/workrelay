@@ -474,6 +474,23 @@ def managed_resume_roots(state):
     return roots
 
 
+def managed_directory_allowed(config, session):
+    """A managed session's directory is still in scope: the profile allows it,
+    or it is the native project root recorded at create time
+    (workrelayProjectRootHash). Mirrors transport.managedDirectoryAllowed."""
+    import hashlib
+    location = session.get("location") if isinstance(session, dict) else None
+    directory = location.get("directory") if isinstance(location, dict) else None
+    if not (isinstance(directory, str) and directory.startswith("/")):
+        return False
+    allowed = config.get("managed_allowed_directories", [config.get("directory")])
+    if isinstance(allowed, list) and directory in allowed:
+        return True
+    metadata = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
+    root_hash = metadata.get("workrelayProjectRootHash")
+    return isinstance(root_hash, str) and directory != "/" and root_hash == hashlib.sha256(directory.encode()).hexdigest()
+
+
 def resume_exit_code(results):
     """0 when every root needs no follow-up; else the most specific failure:
     3 scope denied > 4 service unavailable > 5 incomplete (other per-root failure)."""
@@ -527,7 +544,8 @@ def main(argv=None):
     cancel = commands.add_parser("cancel")
     cancel.add_argument("--key", required=True)
     cancel.add_argument("--owner", required=True)
-    resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root with interrupted children (idempotent per restart id). "
+    resume = commands.add_parser("resume-interrupted", help="After a restart: one resume message per root naming only children interrupted now and not resumed before "
+                                 "(per-child markers in the private resume state; idempotent across restart ids). "
                                  "Exit 0 ok, 2 error, 3 scope denied, 4 service unavailable, 5 some roots not resumed")
     resume.add_argument("--owner", required=True)
     resume.add_argument("--restart-id", required=True)
@@ -618,20 +636,44 @@ def main(argv=None):
             else:
                 roots = list(dict.fromkeys(args.root))
 
+            resume_authority = config["_supervision_authority"]
+            current_binding = []
+
+            def in_scope(session, managed_row):
+                # Same scope as managed control(): the CURRENT binding only (a
+                # rotated binding's sessions are out of scope, not denied), and a
+                # directory managed create still admits. The transport re-checks.
+                if not current_binding:
+                    value = None
+                    if config.get("transport") == "installed-client":
+                        result = client.request("GET", "/__resume/binding")
+                        value = result.get("binding_id") if isinstance(result, dict) else None
+                    current_binding.append(value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else None)
+                if current_binding[0] is None or managed_row[0] != current_binding[0]:
+                    return False
+                return session is None or managed_directory_allowed(config, session)
+
             def admit(session, managed_row):
                 model = config["model"]
-                if managed_row is not None:
-                    # Existing managed session: attest its own native model, as control() does.
-                    model = session.get("model") if isinstance(session, dict) else None
-                    if not (isinstance(model, dict) and model.get("providerID") in ("openai", "anthropic") and
-                            set(model) <= {"providerID", "id", "variant"} and isinstance(model.get("id"), str) and model["id"]):
-                        raise GuardFailure("MODEL_MISMATCH")
-                admission_with_plugin_warmup({**config, "model": model}, client)
+                if managed_row is None:
+                    admission_with_plugin_warmup({**config, "model": model}, client)
+                    return
+                # Existing managed session: attest its own native model at its own
+                # native location, as control() does (session-scoped reads).
+                model = session.get("model") if isinstance(session, dict) else None
+                if not (isinstance(model, dict) and model.get("providerID") in ("openai", "anthropic") and
+                        set(model) <= {"providerID", "id", "variant"} and isinstance(model.get("id"), str) and model["id"]):
+                    raise GuardFailure("MODEL_MISMATCH")
+                config["_supervision_authority"] = {"resume": {**resume_authority["resume"], "session_id": session["id"]}}
+                try:
+                    admission_with_plugin_warmup({**config, "model": model}, client)
+                finally:
+                    config["_supervision_authority"] = resume_authority
 
             results = resume_interrupted_roots(client, roots, state / "resume-after-restart.json",
                                                restart_id=args.restart_id, owner=args.owner,
                                                managed_roots={sid: managed[sid] for sid in roots if sid in managed},
-                                               admit=admit)
+                                               admit=admit, in_scope=in_scope)
             print(json.dumps(results))
             return resume_exit_code(results)
         if args.command == "discover":
