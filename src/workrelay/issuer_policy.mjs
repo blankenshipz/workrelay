@@ -368,6 +368,24 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
         } },
     },
   });
+  // A completed authorization (code issued, on /auth directly or on resume
+  // after an interactive sign-in/consent) proves the human's issuer session
+  // authorized this grant now. Renew the grant to the full grant TTL whatever
+  // path loaded it: the default loader silently reuses a grant (live browser
+  // session, nothing new to consent to) and would otherwise leave a 0.6.x
+  // grant on its 14-day expiry, capping every new chain under it.
+  provider.use(async (ctx, next) => {
+    await next();
+    try {
+      if (!['authorization', 'resume'].includes(ctx.oidc?.route)) return;
+      const code = ctx.oidc.entities?.AuthorizationCode, grant = ctx.oidc.entities?.Grant;
+      if (!code || !grant?.jti || code.grantId !== grant.jti || grant.accountId !== principal ||
+          grant.clientId !== clientId || ctx.oidc.session?.accountId !== principal) return;
+      const exp = grant.exp;
+      renewGrantExpiry(grant, lifetime);
+      if (grant.exp !== exp) await grant.save();
+    } catch { /* renewal is best effort; the authorization result stands */ }
+  });
   if (preapproveChatGPT) provider.use(async (ctx, next) => {
     await next();
     // Provider.use wraps the maintained router. Change only its successful
