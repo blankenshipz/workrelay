@@ -119,6 +119,7 @@ async function allowEnrollment(input, config, endpoint, headers) {
 // grants exactly three request shapes for a ledger-proven root and nothing else:
 //   GET  /api/session/<root>                          (ownership probe)
 //   GET  /api/session?parentID=<root>&limit=50&order=desc (direct children)
+//   GET  /api/session/active                          (running sessions: never resume those)
 //   POST /api/session/<root>/prompt {id,text}         (one resume message)
 // plus the fixed attestation reads (rootRoutes). The prompt ID is derived from
 // (restart_id, root), so a re-sent POST after a timeout is the same message, and
@@ -177,7 +178,9 @@ function managedDirectoryAllowed(config, session) {
 
 // Per-child resumed markers written by `workrelay resume-interrupted`
 // (supervision.resumed_marker): a child already resumed is never named again
-// unless it ran since (newer time.updated). Same rule as the CLI.
+// unless it was interrupted again since (newer time.idle: the interruption
+// itself; time.updated also moves while a re-dispatched child runs with its
+// stale outcome). Same rule as the CLI.
 function alreadyResumed(state, root, child) {
   let found = false, marker = null;
   const markers = state?.resumed?.[root];
@@ -187,7 +190,7 @@ function alreadyResumed(state, root, child) {
     found = Object.entries(state.sent).some(([key, record]) => key.endsWith(':' + root) && Array.isArray(record?.children) && record.children.includes(child.id));
   }
   if (!found) return false;
-  const current = child.time?.updated;
+  const current = child.time?.idle;
   return marker === null || !Number.isSafeInteger(current) || current < 0 || current <= marker;
 }
 
@@ -223,6 +226,15 @@ async function resumableRoot(config, sid, endpoint, headers, { scoped = false } 
     session.metadata?.agentComputerBridge === legacy[0] && session.metadata?.agentComputerBridgeOwner === legacy[5] ? session : false;
   return session.metadata?.workrelayBinding === managed[0] && session.metadata?.workrelayOperation === managed[1] &&
     (!scoped || managedDirectoryAllowed(config, session)) ? session : false;
+}
+
+// Running executions (`/api/session/active`). null when unreadable.
+async function activeSessions(endpoint, headers) {
+  const response = await guardFetch('/api/session/active', endpoint, headers);
+  if (!response.ok) { await response.body?.cancel(); return null; }
+  let data;
+  try { data = (await boundedJSON(response))?.data; } catch { throw new GuardServiceError(); }
+  return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
 }
 
 async function interruptedChildren(sid, endpoint, headers) {
@@ -264,6 +276,7 @@ async function allowResume(input, config, endpoint, headers) {
   }
   if (authority.session_id !== undefined) return false; // session scope is for attestation reads only
   if (input.method === 'GET' && input.body === null) {
+    if (path === '/api/session/active') return true;
     const probe = /^\/api\/session\/(ses[A-Za-z0-9_-]{1,160})$/.exec(path);
     // A ledger-proven root the service no longer has is forwarded: its 404
     // is the answer (not_found), not a scope denial.
@@ -285,6 +298,10 @@ async function allowResume(input, config, endpoint, headers) {
   const interrupted = await interruptedChildren(sid, endpoint, headers);
   const listed = named[1].split(', ');
   if (interrupted === null || new Set(listed).size !== listed.length || !listed.every(child => interrupted.has(child))) return false;
+  // Never resume a running root or name a running child (its interrupted
+  // outcome is stale until it idles again).
+  const active = await activeSessions(endpoint, headers);
+  if (active === null || [sid, ...listed].some(id => active[id]?.type === 'running')) return false;
   // One resume per interruption, whatever the restart id: refuse a child the
   // resume state already records as resumed (H1).
   const state = privateJSON(`${config.state_dir}/resume-after-restart.json`, 8_000_000);

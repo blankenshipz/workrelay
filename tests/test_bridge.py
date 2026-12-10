@@ -40,6 +40,8 @@ class FakeClient:
         self.calls.append((method, path))
         if path in self.metadata and method == "GET":
             return {"data": self.metadata[path]}
+        if path == "/api/session/active" and method == "GET":
+            return {"data": {}}
         if path == "/api/session" and method == "POST":
             data = {"id": body["id"], "location": body["location"], "metadata": body["metadata"], "agent": body["agent"]}
             self.sessions[body["id"]] = data
@@ -938,7 +940,7 @@ class BridgeTests(unittest.TestCase):
                     managed: [{"id": "ses_mchild", "parentID": managed, "outcome": "interrupted"}],
                     "ses_stranger": [{"id": "ses_schild", "parentID": "ses_stranger", "outcome": "interrupted"}]}
         metadata = FakeClient.metadata
-        hits, posts, errors = [], [], {}
+        hits, posts, errors, active, consume = [], [], {}, {}, [True]
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_): pass
@@ -950,6 +952,8 @@ class BridgeTests(unittest.TestCase):
                 if self.path in errors:
                     self.send_response(errors[self.path]); self.end_headers(); return
                 split = urlsplit(self.path)
+                if self.path == "/api/session/active":
+                    return self.reply({"data": active})
                 if split.path == "/api/session" and split.query:
                     return self.reply({"data": children.get(parse_qs(split.query)["parentID"][0], [])})
                 if self.path in metadata:
@@ -964,6 +968,10 @@ class BridgeTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 hits.append("POST " + self.path); posts.append((self.path, body))
+                target = sessions.get(self.path.split("/")[3])
+                if target is not None and consume[0]:
+                    # The root handles the resume at once: its drain ends after the send.
+                    target["time"] = {"idle": int(time.time() * 1000) + 1000}
                 self.reply({"data": {"id": body["id"], "sessionID": self.path.split("/")[3]}})
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1001,7 +1009,7 @@ class BridgeTests(unittest.TestCase):
             return subprocess.run([node, script, str(self.config)],
                                   input=json.dumps({"method": method, "path": path, "body": body, "resume": {"restart_id": restart_id}}),
                                   capture_output=True, text=True, timeout=15)
-        return dict(legacy=legacy, managed=managed, sessions=sessions, children=children, hits=hits, posts=posts,
+        return dict(legacy=legacy, managed=managed, sessions=sessions, children=children, hits=hits, posts=posts, active=active, consume=consume,
                     invoke=invoke, owner=owner, errors=errors, binding=binding, operation=operation, project=project,
                     capability=capability, ledger=ledger_path, script=script, node=node)
 
@@ -1117,7 +1125,7 @@ class BridgeTests(unittest.TestCase):
         child that ran again and was re-interrupted is resumed again."""
         f = self._installed_resume_fixture()
         from workrelay.supervision import RESUME_TEXT, resume_message_id
-        f["children"][f["legacy"]][0]["time"] = {"updated": 1_000_000_000_000}
+        f["children"][f["legacy"]][0]["time"] = {"idle": 1_000_000_000_000, "updated": 1_000_000_000_000}
         for boot in ("deploy-1", "deploy-2", "deploy-3"):
             rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", boot, "--all-interrupted")
             self.assertEqual(rc, 0, (boot, err))
@@ -1130,8 +1138,8 @@ class BridgeTests(unittest.TestCase):
                              restart_id="deploy-9")
         self.assertEqual(direct.returncode, SCOPE_DENIED_EXIT, direct.stderr)
         self.assertEqual(len(f["posts"]), 2)
-        # The child ran again (newer time.updated) and was interrupted again.
-        f["children"][f["legacy"]][0]["time"] = {"updated": 2_000_000_000_000}
+        # The child ran again (newer time.idle) and was interrupted again.
+        f["children"][f["legacy"]][0]["time"] = {"idle": 2_000_000_000_000, "updated": 2_000_000_000_000}
         rc, out, err = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "deploy-4", "--all-interrupted")
         self.assertEqual(rc, 0, err)
         rows = {row["session"]: row["status"] for row in json.loads(out)}
@@ -1139,6 +1147,38 @@ class BridgeTests(unittest.TestCase):
         rc, out, _ = self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", "deploy-5", "--all-interrupted")
         self.assertEqual({row["status"] for row in json.loads(out)}, {"already_resumed"})
         self.assertEqual(len(f["posts"]), 3)
+
+    def test_resume_dec7_sequence_through_real_transport(self):
+        """0.6.2 (H1): child interrupted -> resume sent -> the root re-dispatches
+        the child (running again, outcome still interrupted, time.updated
+        moving) -> a second restart id must NOT prompt; the transport itself
+        refuses a prompt naming a running child or for a running root."""
+        f = self._installed_resume_fixture()
+        from workrelay.supervision import RESUME_TEXT, resume_message_id
+        legacy, child = f["legacy"], f["children"][f["legacy"]][0]
+        child["time"] = {"idle": 1_000_000_000_000, "updated": 1_000_000_000_000}
+        run = lambda boot: self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", boot, "--root", legacy)
+        rc, out, err = run("0411")
+        self.assertEqual((rc, json.loads(out)[0]["status"]), (0, "resumed"), err)
+        self.assertIn("/api/session/active", f["hits"])
+        # The root re-dispatches the child itself.
+        f["active"].update({legacy: {"type": "running"}, "ses_lchild": {"type": "running"}})
+        child["time"] = {"idle": 1_000_000_000_000, "updated": 1_000_000_500_000}
+        rc, out, err = run("0411b")
+        self.assertEqual((rc, json.loads(out)[0]["status"]), (0, "root_running"), err)
+        del f["active"][legacy]
+        rc, out, err = run("0411c")
+        self.assertEqual((rc, json.loads(out)[0]["status"]), (0, "children_running"), err)
+        direct = lambda boot: f["invoke"]("POST", f"/api/session/{legacy}/prompt",
+                                          {"id": resume_message_id(boot, legacy), "text": RESUME_TEXT.format(children="ses_lchild")},
+                                          restart_id=boot)
+        # The guard refuses naming a running child even with no resume state.
+        (self.config.parent / "state" / "resume-after-restart.json").unlink()
+        self.assertEqual(direct("0411x").returncode, SCOPE_DENIED_EXIT)
+        f["active"].clear(); f["active"][legacy] = {"type": "running"}
+        self.assertEqual(direct("0411y").returncode, SCOPE_DENIED_EXIT)
+        self.assertEqual(len(f["posts"]), 1, "exactly one prompt for one interruption")
+        self.assertEqual(f["invoke"]("GET", "/api/session/active").returncode, 0)
 
     def test_resume_deleted_root_and_guard_outage_are_not_scope_denied(self):
         """M2: a ledger root deleted natively -> not_found (exit 0); a 5xx in
