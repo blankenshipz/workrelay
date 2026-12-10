@@ -1,0 +1,88 @@
+# Gateway start and supervision
+
+The gateway (`node src/workrelay/mcp.mjs <gateway>/mcp.json`) is started by a
+per-install `<root>/gateway/start-gateway.sh`. Until now that script was written
+by hand on the box and never lived in this repo; the template is now
+`scripts/start-gateway.sh`. To adopt it, copy it over the local script (keep a
+`.bak` of the old one) and set the variables below only where your layout
+differs from the defaults. Nothing in this repo or in the harness installs,
+enables or runs either script for you.
+
+## `scripts/start-gateway.sh`
+
+| Variable | Default |
+|---|---|
+| `WORKRELAY_ROOT` | the directory above the script's directory (`<root>` when installed as `<root>/gateway/start-gateway.sh`) |
+| `WORKRELAY_GATEWAY_DIR` | `$WORKRELAY_ROOT/gateway` (`mcp.json`, `gateway.pid`, `gateway.log`) |
+| `WORKRELAY_SRC` | `$WORKRELAY_ROOT/workrelay` |
+| `WORKRELAY_STATE_DIR` | `$WORKRELAY_ROOT/workrelay-state` |
+| `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`) |
+| `WORKRELAY_START_WAIT` | `5` seconds |
+| `WORKRELAY_NODE` | `node` |
+
+What it checks:
+
+- **Private modes.** `<root>`, `gateway`, `gateway/{issuer,secrets,managed}` (when
+  present) and the state dir must be 0700. `mcp.json`, `gateway/secrets/*`,
+  `gateway/issuer/*.json|*.sqlite`, `gateway/managed/*.json` and
+  `<state dir>/*.json` must be 0600 (no group/other bits) and owned by the
+  current user. Only names and modes are printed, never contents. Exit 3.
+- **"already running" means the gateway.** The pid in `gateway.pid` must be a
+  live process whose `/proc/<pid>/cmdline` is `mcp.mjs <gateway>/mcp.json`. A
+  stale or recycled pid is logged and the file replaced.
+- **"started" means listening.** After launch it polls `127.0.0.1:<port>` for
+  up to `WORKRELAY_START_WAIT` seconds. If node exits, or stays up without
+  listening (it is then stopped), the script exits 4 and removes `gateway.pid`.
+  A port already held by some other process is exit 5.
+- `umask 077`, so a new `gateway.log` is 0600. The script adds timestamped
+  `start-gateway:` lines to `gateway.log`.
+
+## `scripts/gateway-supervise.sh`
+
+Every `WORKRELAY_SUPERVISE_INTERVAL` seconds (default 60) it checks that
+`gateway.pid` is the gateway (same `/proc` check) and that the port accepts
+connections. If not, it runs `start-gateway.sh` (`WORKRELAY_START_SCRIPT`,
+default `<gateway>/start-gateway.sh`). A gateway that is alive but not
+listening on two checks in a row is stopped and restarted. While starts keep
+failing the wait doubles up to `WORKRELAY_SUPERVISE_BACKOFF_MAX` (default 600 s).
+Each restart writes one timestamped `restart reason=<not_running|not_listening>
+result=<ok|failed ...>` line to `<gateway>/supervise.log`. Optionally,
+`WORKRELAY_SUPERVISE_ALERT=/path/to/command` is run with a one-line message
+after each restart attempt (for example a script that calls your notify
+webhook; the message has no secrets).
+
+`--once` does one check and at most one restart (exit 1 if the restart
+failed); with `--once` a live gateway that is not listening is restarted on the
+first check.
+
+### Running it (opt-in)
+
+systemd user unit, `~/.config/systemd/user/workrelay-gateway-supervise.service`:
+
+```ini
+[Unit]
+Description=Workrelay gateway supervisor
+
+[Service]
+Environment=WORKRELAY_ROOT=/path/to/root
+ExecStart=/path/to/root/workrelay/scripts/gateway-supervise.sh
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Then `systemctl --user daemon-reload && systemctl --user enable --now
+workrelay-gateway-supervise`. For the gateway to survive logout, run
+`loginctl enable-linger` once.
+
+Without systemd (for example in a sandbox), use a detached loop:
+
+```sh
+WORKRELAY_ROOT=/path/to/root setsid nohup /path/to/root/workrelay/scripts/gateway-supervise.sh \
+  >/dev/null 2>&1 </dev/null &
+```
+
+or a cron entry: `* * * * * WORKRELAY_ROOT=/path/to/root /path/to/root/workrelay/scripts/gateway-supervise.sh --once`.
+The supervisor is a separate process: stop it before you stop the gateway on
+purpose (deploys), or it will start the gateway again.
