@@ -20,6 +20,7 @@ import { createManagedEventSource } from './managed_event_source.mjs';
 import { createManagedReader, managedServerID, managedClientID } from './managed_server.mjs';
 import { createIssuerAdapter, issuerChainExpiry } from './oidc_adapter.mjs';
 import { createExpiryWatch } from './issuer_expiry.mjs';
+import { configFailureReason, createHealthReporter, privateFilePreflight } from './gateway_health.mjs';
 import { createUnexposedIssuerPolicy, tokenLifetime, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
 import { createPermissionNotifier, createOperatorAlert, validateNotifySettings } from './permission_notify.mjs';
@@ -885,7 +886,13 @@ export function createGateway(rawConfig, options = {}) {
   const config = validateConfig(rawConfig, options);
   const observation = config.mcp_observation?.enabled === true ? createMcpObservation(config.mcp_observation.directory) : null;
   const auditLog = auditSettings(config);
-  const audit = auditLog ? createToolAudit({ ...auditLog, codes: { denialCodes: CONTROL_DENIAL_CODES, checkIds: ATTESTATION_CHECK_IDS } }) : null;
+  // Self-check failures (file modes, issuer store, audit writes) are logged and
+  // sent to the operator alert channels once per distinct reason (M4).
+  let healthAlert = null;
+  const health = createHealthReporter({ log: message => process.stderr.write(message + '\n'), alert: event => healthAlert?.(event),
+    ...(options.now ? { now: options.now } : {}) });
+  const audit = auditLog ? createToolAudit({ ...auditLog, codes: { denialCodes: CONTROL_DENIAL_CODES, checkIds: ATTESTATION_CHECK_IDS },
+    onFailure: reason => health.report('tool_audit', reason), onSuccess: () => health.clear('tool_audit') }) : null;
   const publicProxy = config.issuer_mode === 'self-hosted' && config.issuer_exposure === 'public-proxy';
   let issuerProvider = null, issuerInteraction = null, localJwks = null;
   // Human-operator permission approvals. The MCP reader never gets
@@ -979,27 +986,38 @@ export function createGateway(rawConfig, options = {}) {
       ...(options.loopbackSignInDelay ? { loopbackSignInDelay: options.loopbackSignInDelay } : {}),
       ...(options.operatorSleep ? { sleep: options.operatorSleep } : {}) });
   }
-  // Chain/grant expiry warning (self-hosted only). Operator channels: the
-  // operator_approvals notify command/webhook, and any session_notify default
-  // target not scoped to directories or clients. Otherwise gateway.log only.
+  // Operator alert channels: the operator_approvals notify command/webhook, and
+  // any session_notify default target not scoped to directories or clients.
+  // Used by the chain/grant expiry warning and gateway health; otherwise
+  // gateway.log only.
+  const operatorAlert = approvals ? createOperatorAlert({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url,
+    ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
+  const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
+  const alertTransport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
+  const alert = operatorAlert || wideDefaults.length ? event => {
+    operatorAlert?.(event);
+    for (const name of wideDefaults) {
+      const resolved = notifyDefaults.resolve(name);
+      if (resolved.target) void postNotifyEvent(resolved.target, event, { transport: alertTransport }).catch(() => {});
+    }
+  } : null;
+  healthAlert = alert;
   let expiryWatch = null;
   if (config.issuer_mode === 'self-hosted') {
-    const operatorAlert = approvals ? createOperatorAlert({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url,
-      ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
-    const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
-    const transport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
-    const alert = event => {
-      operatorAlert?.(event);
-      for (const name of wideDefaults) {
-        const resolved = notifyDefaults.resolve(name);
-        if (resolved.target) void postNotifyEvent(resolved.target, event, { transport }).catch(() => {});
-      }
-    };
     expiryWatch = createExpiryWatch({ query: options.issuerExpiryQuery ?? (() => issuerChainExpiry(config.issuer_state_dir)),
       warnSeconds: tokenLifetime(config.issuer_token_lifetime ?? {}).warnSeconds,
       ...(options.now ? { now: options.now } : {}), ...(options.expiryIntervalMs ? { intervalMs: options.expiryIntervalMs } : {}),
       log: message => process.stderr.write(message + '\n'),
-      ...(operatorAlert || wideDefaults.length ? { alert } : {}) });
+      onQuery: ok => ok ? health.clear('issuer_store') : health.report('issuer_store', 'expiry_query_failed'),
+      ...(alert ? { alert } : {}) });
+  }
+  // Startup preflight (the real entry point passes configPath; tests opt in):
+  // sensitive files must be 0600, ours, regular and singly linked. Reported,
+  // not fatal: each file is still enforced where it is used.
+  const preflight = options.configPath !== undefined || options.privatePreflight === true;
+  if (preflight) {
+    for (const failure of privateFilePreflight(config, { configPath: options.configPath, sessionNotifyPaths }))
+      health.report('private_file', failure.reason, `${failure.key}:${failure.file}`);
   }
   // Local-admin-only file. Any token hash revocation conservatively disables
   // this sole principal and its subscriptions until an explicit admin re-enable.
@@ -1024,17 +1042,22 @@ export function createGateway(rawConfig, options = {}) {
     } catch { return false; }
     finally { if (fd !== undefined) closeSync(fd); }
   };
-  if (publicProxy) {
-    if (!active()) throw Error('private revocation unavailable');
-    // Require actual private SQLite adapter admission before any listener exists.
-    // No credential or record content is supplied on argv or returned to logs.
-    const ready = spawnSync('/usr/bin/python3', ['-m', 'workrelay.oidc_store', config.issuer_state_dir], {
+  // Require actual private SQLite adapter admission before any listener exists.
+  // No credential or record content is supplied on argv or returned to logs.
+  const storeReady = () => {
+    const ready = (options.issuerStoreCheck ?? spawnSync)('/usr/bin/python3', ['-m', 'workrelay.oidc_store', config.issuer_state_dir], {
       env: { PATH: '/usr/bin:/bin', PYTHONPATH: resolve(dirname(fileURLToPath(import.meta.url)), '..') },
       input: JSON.stringify({ model: 'Issuer', action: 'find', id: 'startup-readiness' }),
       encoding: 'utf8', timeout: 3000, maxBuffer: 256,
     });
-    if (ready.error || ready.status !== 0 || ready.stdout.trim() !== 'null')
-      throw Error('private issuer store unavailable');
+    return !ready.error && ready.status === 0 && ready.stdout.trim() === 'null';
+  };
+  if (publicProxy) {
+    if (!active()) throw Error('private revocation unavailable');
+    if (!storeReady()) { health.report('issuer_store', 'startup_check_failed'); throw Error('private issuer store unavailable'); }
+  } else if (config.issuer_mode === 'self-hosted' && (preflight || options.issuerStoreCheck)) {
+    // local-only: a broken store used to surface only at the next token refresh.
+    if (!storeReady()) health.report('issuer_store', 'startup_check_failed');
   }
   const invoke = options.invoke ?? bridge;
   const managedClaims = { iss: config.issuer, aud: config.audience, sub: config.principal, client_id: managedClientID(config) };
@@ -1610,6 +1633,7 @@ export function createGateway(rawConfig, options = {}) {
     });
     server.on('close', () => { operatorServer.close(); operatorServer.closeAllConnections?.(); });
   }
+  server.health = health;
   if (expiryWatch) {
     server.expiryWatch = expiryWatch;
     server.on('listening', () => expiryWatch.start());
@@ -1640,6 +1664,10 @@ export function createGateway(rawConfig, options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const config = readPrivateConfig(process.argv[2]);
-    createGateway(config).listen(config.port, '127.0.0.1');
-  } catch { process.stderr.write('private MCP configuration unavailable\n'); process.exitCode = 2; }
+    createGateway(config, { configPath: process.argv[2] }).listen(config.port, '127.0.0.1');
+  } catch {
+    let reason = 'gateway_setup_failed';
+    try { readPrivateConfig(process.argv[2]); } catch { try { reason = configFailureReason(process.argv[2]); } catch { reason = 'config_unavailable'; } }
+    process.stderr.write(`private MCP configuration unavailable: reason=${reason}\n`); process.exitCode = 2;
+  }
 }

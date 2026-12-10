@@ -94,7 +94,9 @@ export function operatorDecisionEntry({ session_id, permission_id, decision, lis
   };
 }
 
-export function createToolAudit({ path, maxBytes = AUDIT_DEFAULT_MAX_BYTES, maxFiles = AUDIT_DEFAULT_MAX_FILES, now = Date.now, codes } = {}) {
+// onFailure(reason) gets a closed reason when a record cannot be written
+// (unsafe_directory, unsafe_file, write_failed); onSuccess() after a good write.
+export function createToolAudit({ path, maxBytes = AUDIT_DEFAULT_MAX_BYTES, maxFiles = AUDIT_DEFAULT_MAX_FILES, now = Date.now, codes, onFailure, onSuccess } = {}) {
   const safe = info => info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.nlink === 1;
   const open = () => openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   function rotate() {
@@ -106,22 +108,25 @@ export function createToolAudit({ path, maxBytes = AUDIT_DEFAULT_MAX_BYTES, maxF
     }
     renameSync(path, `${path}.1`);
   }
+  const failed = reason => { try { onFailure?.(reason); } catch { /* ignored */ } return false; };
   function write(line) {
-    let fd;
+    let fd, stage = 'unsafe_directory';
     try {
       privateDirectory(dirname(path));
+      stage = 'write_failed';
       fd = open();
       let info = fstatSync(fd);
-      if (!safe(info)) return false;
+      if (!safe(info)) return failed('unsafe_file');
       if (info.size > 0 && info.size + Buffer.byteLength(line) > maxBytes) {
         closeSync(fd); fd = undefined;
         rotate();
         fd = open(); info = fstatSync(fd);
-        if (!safe(info)) return false;
+        if (!safe(info)) return failed('unsafe_file');
       }
       writeSync(fd, line);
+      try { onSuccess?.(); } catch { /* ignored */ }
       return true;
-    } catch { return false; } finally {
+    } catch (error) { return failed(stage === 'write_failed' && error?.code === 'ELOOP' ? 'unsafe_file' : stage); } finally {
       if (fd !== undefined) try { closeSync(fd); } catch { /* ignored */ }
     }
   }

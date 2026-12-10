@@ -7,14 +7,17 @@ import { randomBytes } from 'node:crypto';
 
 export const EXPIRY_CHECK_INTERVAL_MS = 15 * 60 * 1000;
 
-export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = () => {}, alert, intervalMs = EXPIRY_CHECK_INTERVAL_MS } = {}) {
+// onQuery(ok) reports whether the store query itself worked (gateway health).
+export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = () => {}, alert, onQuery, intervalMs = EXPIRY_CHECK_INTERVAL_MS } = {}) {
   if (typeof query !== 'function' || !Number.isSafeInteger(warnSeconds) || warnSeconds < 1) throw Error('invalid expiry watch');
   let warned = null, running = false, timer;
   async function check() {
     if (running) return null;
     running = true;
     try {
-      const result = await query();
+      let result;
+      try { result = await query(); } catch (error) { try { onQuery?.(false); } catch { /* ignored */ } throw error; }
+      try { onQuery?.(true); } catch { /* ignored */ }
       const instant = Math.floor(now() / 1000);
       const candidates = [['refresh_chain', result?.refresh_expires], ['grant', result?.grant_expires]]
         .filter(([, value]) => Number.isSafeInteger(value));
