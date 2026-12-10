@@ -53,3 +53,24 @@ export function createPermissionNotifier({ command, webhookUrl, approvalUrl, spa
     }
   };
 }
+
+// Operator alert over the same operator_approvals channel (notify_command and/or
+// notify_webhook_url). The event is a fixed, non-secret JSON object built by the
+// caller (e.g. workrelay.oauth.expiring); fire-and-forget, never throws.
+export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fetchImpl = fetch } = {}) {
+  if (!command && !webhookUrl) return null;
+  return function alert(event) {
+    try {
+      const payload = JSON.stringify(event);
+      if (command) {
+        const child = spawnImpl(command[0], command.slice(1), { stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: '/usr/bin:/bin' }, timeout: 10000 });
+        child.on?.('error', () => {}); child.stdin?.on?.('error', () => {});
+        child.stdin?.end(payload);
+      }
+      if (webhookUrl) {
+        Promise.resolve().then(() => fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
+          redirect: 'error', signal: AbortSignal.timeout(5000) })).then(response => response?.body?.cancel?.()).catch(() => {});
+      }
+    } catch { /* alert failure never affects the gateway */ }
+  };
+}

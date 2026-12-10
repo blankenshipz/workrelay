@@ -11,17 +11,18 @@ import { resolve, dirname, basename, join, parse } from 'node:path';
 import { McpServer, createMcpHandler, ProtocolError } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { createLocalJWKSet, createRemoteJWKSet, jwtVerify } from 'jose';
-import { createEventsService } from './events.mjs';
+import { createEventsService, createPinnedWebhookTransport } from './events.mjs';
 import { createMcpObservation } from './mcp_observation.mjs';
 import { auditSettings, createToolAudit } from './tool_audit.mjs';
 import { createManagedEventTools, managedEventToolDefinitions } from './managed_event_tools.mjs';
 import { createManagedEventSource } from './managed_event_source.mjs';
 import { createManagedReader, managedServerID, managedClientID } from './managed_server.mjs';
-import { createIssuerAdapter } from './oidc_adapter.mjs';
-import { createUnexposedIssuerPolicy, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
+import { createIssuerAdapter, issuerChainExpiry } from './oidc_adapter.mjs';
+import { createExpiryWatch } from './issuer_expiry.mjs';
+import { createUnexposedIssuerPolicy, tokenLifetime, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
-import { createPermissionNotifier, validateNotifySettings } from './permission_notify.mjs';
-import { createSessionNotifier, createDefaultTargets, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON, detectWaitEvent, WAIT_EVENTS } from './session_notify.mjs';
+import { createPermissionNotifier, createOperatorAlert, validateNotifySettings } from './permission_notify.mjs';
+import { createSessionNotifier, createDefaultTargets, postNotifyEvent, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON, detectWaitEvent, WAIT_EVENTS } from './session_notify.mjs';
 const loopback = new Set(['127.0.0.1', '::1']);
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 const grantId = z.string().regex(/^grant_[0-9a-f]{32}$/);
@@ -175,6 +176,10 @@ export function validateConfig(config, { testIssuer = false } = {}) {
     throw Error('private principal revocation file required for events');
   if (config.revocation_file && (typeof config.revocation_file !== 'string' ||
       !config.revocation_file.startsWith('/'))) throw Error('private revocation file path required');
+  if (config.issuer_token_lifetime !== undefined) {
+    if (!selfHosted) throw Error('issuer token lifetime requires a self-hosted issuer');
+    tokenLifetime(config.issuer_token_lifetime); // throws on invalid bounds/keys
+  }
   auditSettings(config); // throws on an invalid explicit audit_log
   validateNotifySettings(config.operator_approvals);
   validateSessionNotifySettings(config.session_notify);
@@ -890,6 +895,7 @@ export function createGateway(rawConfig, options = {}) {
   const operatorApprovals = approvals ? {
     list: () => operatorReader('pending_permissions', { directories: approvalDirectories() }, operatorClaims()),
     reply: input => operatorReader('permission_reply', { ...input, directories: approvalDirectories() }, operatorClaims()),
+    ...(audit ? { recordDecision: details => audit.recordOperatorDecision(details) } : {}),
     // Shared 3s cache so several open live-view tabs cost one native scan.
     ...(localOperatorPort ? { activity: () => {
       if (activityCache && Date.now() - activityCache.at < 3000) return activityCache.promise;
@@ -898,8 +904,9 @@ export function createGateway(rawConfig, options = {}) {
       return promise;
     } } : {}),
   } : undefined;
+  const notifyDefaults = notifySettings ? createDefaultTargets({ entries: notifySettings.default_targets ?? [], secretsFile: notifySettings.secrets_file, ...(options.notifyEnv ? { env: options.notifyEnv } : {}) }) : null;
   const sessionNotifier = notifySettings ? createSessionNotifier({ settings: notifySettings, serverId: managedServerID(config.managed_server),
-    defaults: createDefaultTargets({ entries: notifySettings.default_targets ?? [], secretsFile: notifySettings.secrets_file, ...(options.notifyEnv ? { env: options.notifyEnv } : {}) }),
+    defaults: notifyDefaults,
     clients: createClientDefaults({ file: sessionNotifyPaths(config).clientsPath }),
     statePath: sessionNotifyPaths(config).statePath, parkLogPath: notifySettings.permission_park_log,
     approvalUrl: localOperatorPort ? `http://127.0.0.1:${localOperatorPort}/operator/permissions` : undefined,
@@ -923,6 +930,7 @@ export function createGateway(rawConfig, options = {}) {
       redirectUris: settings.redirectUris, clientRegistration: settings.clientRegistration ?? 'static',
       fetchClientDocument: options.fetchClientDocument,
       preapproveChatGPT: config.issuer_preapprove_chatgpt ?? false,
+      tokenLifetime: config.issuer_token_lifetime,
       onAuthorizationOutcome: config.issuer_authorization_observation?.enabled === true ? createAuthorizationOutcomeDiagnostic(config.issuer_state_dir) : undefined,
       onTokenError: config.issuer_token_error_observation?.enabled === true ? createTokenErrorDiagnostic(config.issuer_state_dir) : undefined,
       onPreapprovalDenied: config.issuer_preapproval_observation?.enabled === true ?
@@ -940,7 +948,31 @@ export function createGateway(rawConfig, options = {}) {
     issuerInteraction = createLocalInteractions({ provider: issuerProvider,
       directory: config.issuer_state_dir, origin: config.public_origin,
       clientId: settings.clientId, resource: `${config.public_origin}/mcp`,
-      captureConsent: (req, res) => captureOrigin?.(req, res, 'consent'), operatorApprovals });
+      captureConsent: (req, res) => captureOrigin?.(req, res, 'consent'), operatorApprovals,
+      ...(options.loopbackSignInDelay ? { loopbackSignInDelay: options.loopbackSignInDelay } : {}),
+      ...(options.operatorSleep ? { sleep: options.operatorSleep } : {}) });
+  }
+  // Chain/grant expiry warning (self-hosted only). Operator channels: the
+  // operator_approvals notify command/webhook, and any session_notify default
+  // target not scoped to directories or clients. Otherwise gateway.log only.
+  let expiryWatch = null;
+  if (config.issuer_mode === 'self-hosted') {
+    const operatorAlert = approvals ? createOperatorAlert({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url,
+      ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
+    const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
+    const transport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
+    const alert = event => {
+      operatorAlert?.(event);
+      for (const name of wideDefaults) {
+        const resolved = notifyDefaults.resolve(name);
+        if (resolved.target) void postNotifyEvent(resolved.target, event, { transport }).catch(() => {});
+      }
+    };
+    expiryWatch = createExpiryWatch({ query: options.issuerExpiryQuery ?? (() => issuerChainExpiry(config.issuer_state_dir)),
+      warnSeconds: tokenLifetime(config.issuer_token_lifetime ?? {}).warnSeconds,
+      ...(options.now ? { now: options.now } : {}), ...(options.expiryIntervalMs ? { intervalMs: options.expiryIntervalMs } : {}),
+      log: message => process.stderr.write(message + '\n'),
+      ...(operatorAlert || wideDefaults.length ? { alert } : {}) });
   }
   // Local-admin-only file. Any token hash revocation conservatively disables
   // this sole principal and its subscriptions until an explicit admin re-enable.
@@ -1550,6 +1582,11 @@ export function createGateway(rawConfig, options = {}) {
       operatorServer.listen(localOperatorPort, '127.0.0.1');
     });
     server.on('close', () => { operatorServer.close(); operatorServer.closeAllConnections?.(); });
+  }
+  if (expiryWatch) {
+    server.expiryWatch = expiryWatch;
+    server.on('listening', () => expiryWatch.start());
+    server.on('close', () => expiryWatch.stop());
   }
   if (sessionNotifier) {
     // Background poller; never blocks tool calls. Paused while revoked.

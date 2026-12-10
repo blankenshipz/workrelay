@@ -1,0 +1,179 @@
+// H1: sliding refresh-chain lifetime with an absolute cap, grant TTL, and the
+// pre-expiry operator warning. Fake clock throughout; no real config or tokens.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
+  TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
+import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
+import { createOperatorAlert } from '../src/workrelay/permission_notify.mjs';
+import { validateConfig } from '../src/workrelay/mcp.mjs';
+
+const DAY = 86400;
+
+test('token lifetime settings: defaults, bounds and warning inside the sliding window', () => {
+  assert.deepEqual(TOKEN_LIFETIME_DEFAULTS, { refresh_days: 14, absolute_days: 90, warn_hours: 72 });
+  assert.deepEqual({ ...tokenLifetime() }, { refreshSeconds: 14 * DAY, absoluteSeconds: 90 * DAY, warnSeconds: 72 * 3600 });
+  assert.equal(tokenLifetime({ absolute_days: 30 }).absoluteSeconds, 30 * DAY);
+  for (const bad of [{ refresh_days: 0 }, { absolute_days: 7 }, { absolute_days: 366 }, { warn_hours: 0 },
+    { warn_hours: 14 * 24 }, { refresh_days: 2, warn_hours: 72 }, { other: 1 }, { refresh_days: '14' }, []])
+    assert.throws(() => tokenLifetime(bad), /invalid issuer token lifetime/, JSON.stringify(bad));
+});
+
+test('refresh TTL slides per rotation, bounded by the absolute cap and the grant', () => {
+  const life = tokenLifetime();
+  const now = 2_000_000_000;
+  assert.equal(refreshTokenTTL({}, { iiat: now }, life, now), 14 * DAY);
+  // 13 days into a chain the default provider would give 1 day; we give 14.
+  assert.equal(refreshTokenTTL({}, { iiat: now - 13 * DAY }, life, now), 14 * DAY);
+  assert.equal(refreshTokenTTL({}, { iiat: now - 80 * DAY }, life, now), 10 * DAY);
+  assert.equal(refreshTokenTTL({}, { iiat: now - 95 * DAY }, life, now), 1);
+  const ctx = { oidc: { entities: { Grant: { exp: now + 2 * DAY } } } };
+  assert.equal(refreshTokenTTL(ctx, { iiat: now }, life, now), 2 * DAY);
+  // Future/missing iiat counts from now.
+  assert.equal(refreshTokenTTL({}, { iiat: now + 50 }, life, now), 14 * DAY);
+  assert.equal(refreshTokenTTL({}, {}, life, now), 14 * DAY);
+  const grant = { exp: now + DAY };
+  renewGrantExpiry(grant, life, now);
+  assert.equal(grant.exp, now + 90 * DAY);
+  renewGrantExpiry(grant, undefined, now + 5);
+  assert.equal(grant.exp, now + 90 * DAY);
+});
+
+test('self-hosted config accepts issuer_token_lifetime and rejects it elsewhere', () => {
+  const base = { issuer_mode: 'self-hosted', issuer_exposure: 'local-only', issuer_state_dir: '/private/issuer',
+    public_origin: 'https://issuer.example.test', audience: 'https://issuer.example.test/mcp', principal: 'person',
+    owner: 'owner', bridge_config: '/private/bridge.json', port: 49380 };
+  assert.doesNotThrow(() => validateConfig({ ...base, issuer_token_lifetime: { absolute_days: 60 } }));
+  assert.throws(() => validateConfig({ ...base, issuer_token_lifetime: { absolute_days: 3 } }), /lifetime/);
+  const external = { ...base, issuer_mode: 'external', issuer: 'https://issuer.example.test', jwks_uri: 'https://issuer.example.test/jwks' };
+  delete external.issuer_exposure;
+  assert.throws(() => validateConfig({ ...external, issuer_token_lifetime: {} }), /self-hosted/);
+});
+
+// In-memory adapter whose expiry follows the (fake) Date.now.
+function memoryAdapter(store) {
+  return class MemoryAdapter {
+    constructor(model) { this.model = model; }
+    key(id) { return `${this.model}:${id}`; }
+    async upsert(id, payload, expiresIn) { store.set(this.key(id), { payload: structuredClone(payload), expiresIn, expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : Infinity }); }
+    async find(id) { const row = store.get(this.key(id)); return row && row.expiresAt > Date.now() ? structuredClone(row.payload) : undefined; }
+    async findByUid() { return undefined; }
+    async findByUserCode() { return undefined; }
+    async consume(id) { const row = store.get(this.key(id)); if (row) row.payload.consumed = Math.floor(Date.now() / 1000); }
+    async destroy(id) { store.delete(this.key(id)); }
+    async revokeByGrantId(grantId) { for (const [key, row] of store) if (row.payload.grantId === grantId) store.delete(key); }
+  };
+}
+
+test('actual provider: a refreshing chain slides past 14 days and stops at the absolute cap', async t => {
+  const realNow = Date.now;
+  let offset = 0;
+  Date.now = () => realNow() + offset;
+  t.after(() => { Date.now = realNow; });
+  const store = new Map();
+  const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'jwk' });
+  const issuer = 'https://issuer.example.test', resource = `${issuer}/mcp`, clientId = 'approved-client';
+  const redirect = 'https://client.example.test/callback';
+  const provider = createUnexposedIssuerPolicy({ origin: issuer, principal: 'person1',
+    jwks: { keys: [{ ...key, kid: 'lifetime-test', alg: 'RS256', use: 'sig' }] },
+    cookieKeys: [randomBytes(32).toString('base64url')], clientId, redirectUris: [redirect],
+    adapter: memoryAdapter(store), tokenLifetime: { refresh_days: 14, absolute_days: 40 },
+    findAccount: async (_ctx, id) => ({ accountId: id, claims: async () => ({ sub: id }) }) });
+  provider.on('server_error', () => {});
+  const server = createServer(provider.callback());
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const tokenEndpoint = `http://127.0.0.1:${server.address().port}/token`;
+  const client = await provider.Client.find(clientId);
+  const verifier = randomBytes(32).toString('base64url');
+  const grant = new provider.Grant({ accountId: 'person1', clientId });
+  grant.addResourceScope(resource, 'workrelay:tasks');
+  const grantId = await grant.save();
+  assert.equal(store.get(`Grant:${grantId}`).expiresIn, 40 * DAY, 'grant lives for the absolute cap');
+  const code = await new provider.AuthorizationCode({ client, accountId: 'person1', grantId,
+    codeChallenge: createHash('sha256').update(verifier).digest('base64url'), codeChallengeMethod: 'S256',
+    redirectUri: redirect, resource, scope: 'workrelay:tasks', claims: {} }).save();
+  const post = async fields => {
+    const response = await fetch(tokenEndpoint, { method: 'POST', body: new URLSearchParams({ client_id: clientId, resource, ...fields }) });
+    return { status: response.status, body: await response.json() };
+  };
+  const first = await post({ grant_type: 'authorization_code', code, redirect_uri: redirect, code_verifier: verifier });
+  assert.equal(first.status, 200);
+  const storedTTL = () => [...store.entries()].filter(([k, row]) => k.startsWith('RefreshToken:') && !row.payload.consumed)
+    .map(([, row]) => row.expiresIn);
+  assert.deepEqual(storedTTL(), [14 * DAY]);
+  let refresh = first.body.refresh_token;
+  // Rotate every 10 days: each rotation gets a fresh 14-day window (the
+  // provider default would have shrunk it to 4 days and died at day 14).
+  for (const [day, expected] of [[10, 14], [20, 14], [30, 10], [39, 1]]) {
+    offset = day * DAY * 1000;
+    const next = await post({ grant_type: 'refresh_token', refresh_token: refresh });
+    assert.equal(next.status, 200, `refresh on day ${day}`);
+    refresh = next.body.refresh_token;
+    assert.deepEqual(storedTTL(), [expected * DAY], `day ${day}`);
+  }
+  offset = 40 * DAY * 1000 + 1000;
+  const capped = await post({ grant_type: 'refresh_token', refresh_token: refresh });
+  assert.equal(capped.status, 400);
+  assert.equal(capped.body.error, 'invalid_grant');
+});
+
+test('expiry watch logs one line and alerts once per expiry, without token values', async () => {
+  let now = 1_800_000_000_000;
+  let answer = { refresh_expires: now / 1000 + 10 * DAY, grant_expires: now / 1000 + 80 * DAY };
+  const lines = [], alerts = [];
+  const watch = createExpiryWatch({ query: async () => answer, warnSeconds: 72 * 3600, now: () => now,
+    log: line => lines.push(line), alert: event => alerts.push(event) });
+  assert.equal(await watch.check(), null);
+  // Client stopped refreshing: 8 days later the head is 48h from expiry.
+  now += 8 * DAY * 1000;
+  const event = await watch.check();
+  assert.equal(event.type, 'workrelay.oauth.expiring');
+  assert.equal(event.kind, 'refresh_chain');
+  assert.equal(event.hours_left, 48);
+  assert.equal(event.expires_at, new Date(answer.refresh_expires * 1000).toISOString());
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^issuer expiry warning: refresh_chain expires_at=\S+ hours_left=48;/);
+  assert.equal(alerts.length, 1);
+  now += 3600 * 1000;
+  assert.equal(await watch.check(), null, 'same expiry is not re-announced');
+  assert.equal(lines.length, 1);
+  // A rotation slides the chain out of the window; the grant then dominates.
+  answer = { refresh_expires: now / 1000 + 14 * DAY, grant_expires: now / 1000 + 50 * 3600 };
+  const grantEvent = await watch.check();
+  assert.equal(grantEvent.kind, 'grant');
+  assert.equal(grantEvent.hours_left, 50);
+  assert.equal(lines.length, 2);
+  // Healthy again, then nearing again: announced afresh.
+  answer = { refresh_expires: now / 1000 + 14 * DAY, grant_expires: now / 1000 + 80 * DAY };
+  assert.equal(await watch.check(), null);
+  answer = { refresh_expires: null, grant_expires: null };
+  assert.equal(await watch.check(), null);
+  const text = JSON.stringify([lines, alerts]);
+  assert.doesNotMatch(text, /token\b|eyJ|Bearer/i);
+  // No alert sink configured: log only. Store failures are silent.
+  const logOnly = [];
+  const quiet = createExpiryWatch({ query: async () => ({ refresh_expires: now / 1000 + 3600, grant_expires: null }), warnSeconds: 72 * 3600,
+    now: () => now, log: line => logOnly.push(line) });
+  assert.equal((await quiet.check()).hours_left, 1);
+  assert.equal(logOnly.length, 1);
+  const failing = createExpiryWatch({ query: async () => { throw Error('private issuer storage unavailable'); }, warnSeconds: 3600, log: line => logOnly.push(line) });
+  assert.equal(await failing.check(), null);
+  assert.equal(logOnly.length, 1);
+});
+
+test('operator alert delivers the fixed event over the operator notify command and webhook', async () => {
+  const spawned = [], posted = [];
+  const alert = createOperatorAlert({ command: ['/usr/bin/true', 'arg'], webhookUrl: 'https://alerts.example.test/hook',
+    spawnImpl: (file, args) => { const entry = { file, args, input: '' }; spawned.push(entry);
+      return { on() {}, stdin: { on() {}, end(text) { entry.input = text; } } }; },
+    fetchImpl: async (url, init) => { posted.push({ url, body: init.body }); return {}; } });
+  alert({ type: 'workrelay.oauth.expiring', kind: 'grant', hours_left: 3 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(spawned[0].file, '/usr/bin/true');
+  assert.equal(JSON.parse(spawned[0].input).kind, 'grant');
+  assert.equal(posted[0].url, 'https://alerts.example.test/hook');
+  assert.equal(createOperatorAlert({}), null);
+});

@@ -5,8 +5,10 @@ import { createServer, request as httpRequest } from 'node:http';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import argon2 from 'argon2';
+import { DatabaseSync } from 'node:sqlite';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
 import { createGateway, validateConfig } from '../src/workrelay/mcp.mjs';
+import { issuerChainExpiry } from '../src/workrelay/oidc_adapter.mjs';
 import { validateNotifySettings } from '../src/workrelay/permission_notify.mjs';
 import { CHATGPT_CIMD_ID, CHATGPT_CIMD_REDIRECT } from '../src/workrelay/issuer_policy.mjs';
 
@@ -214,4 +216,129 @@ test('without local_listen no operator listener is opened', async t => {
   const gateway = await start(t, validateConfig({ ...baseConfig(directory, mainPort), operator_approvals: { enabled: true, directories: ['/work/dd'] } }));
   assert.equal(gateway.operatorServer, undefined);
   await assert.rejects(call(unusedPort), /ECONNREFUSED/);
+});
+
+test('gateway expiry watch: one gateway.log line and one operator alert when the chain nears expiry', async t => {
+  const directory = await issuerState(t);
+  const mainPort = await freePort();
+  const now = 1_900_000_000_000;
+  const spawned = [], logged = [];
+  const write = process.stderr.write;
+  process.stderr.write = function (chunk, ...rest) { logged.push(String(chunk)); return write.call(this, chunk, ...rest); };
+  t.after(() => { process.stderr.write = write; });
+  const config = validateConfig({ ...baseConfig(directory, mainPort), issuer_token_lifetime: { warn_hours: 72 },
+    operator_approvals: { enabled: true, directories: ['/work/dd'], notify_command: ['/usr/bin/true'] } });
+  const gateway = createGateway(config, { now: () => now,
+    issuerExpiryQuery: async () => ({ refresh_expires: now / 1000 + 30 * 3600, grant_expires: now / 1000 + 80 * 86400 }),
+    operatorAlertSpawn: (file, args) => { const entry = { file, args, input: '' }; spawned.push(entry);
+      return { on() {}, stdin: { on() {}, end(text) { entry.input = text; } } }; } });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  for (let i = 0; i < 50 && !spawned.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(spawned.length, 1);
+  const event = JSON.parse(spawned[0].input);
+  assert.equal(event.type, 'workrelay.oauth.expiring');
+  assert.equal(event.kind, 'refresh_chain');
+  assert.equal(event.hours_left, 30);
+  assert.equal(logged.filter(line => line.startsWith('issuer expiry warning:')).length, 1);
+  assert.equal(await gateway.expiryWatch.check(), null, 'announced once per expiry');
+  assert.equal(spawned.length, 1);
+});
+
+test('gateway expiry watch without an operator notify target logs only, and real store yields no warning', async t => {
+  const directory = await issuerState(t);
+  const mainPort = await freePort();
+  const gateway = createGateway(validateConfig(baseConfig(directory, mainPort)));
+  assert.ok(gateway.expiryWatch);
+  // Empty private store: the real metadata query answers, with no active chain.
+  assert.deepEqual(await issuerChainExpiry(directory), { refresh_expires: null, grant_expires: null });
+  assert.equal(await gateway.expiryWatch.check(), null);
+});
+
+test('loopback operator sign-in: exponential delay instead of a hard lock, separate from the account lock and OAuth CSRF budget', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const slept = [];
+  const gateway = createGateway(validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }),
+  { loopbackSignInDelay: { free: 3, baseMs: 1000, maxMs: 8000 }, operatorSleep: async ms => { slept.push(ms); } });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  if (!gateway.operatorServer.listening) await new Promise(resolve => gateway.operatorServer.once('listening', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const local = `http://127.0.0.1:${operatorPort}`;
+  async function attempt(secret, { port = operatorPort, originHeader = local, cookieName = 'workrelay-operator-flow' } = {}) {
+    const page = await call(port);
+    if (page.status !== 200) return page;
+    const flowCookie = [page.headers['set-cookie']].flat()[0].split(';')[0].split('=')[1];
+    return call(port, { method: 'POST', body: new URLSearchParams({ ...tokens(page.text), password: secret }).toString(),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: originHeader, cookie: `${cookieName}=${flowCookie}` } });
+  }
+  // Another local process hammers the loopback sign-in with wrong passwords.
+  for (let i = 0; i < 8; i++) assert.equal((await attempt('wrong password from another process')).status, 403, `attempt ${i}`);
+  assert.deepEqual(slept, [1000, 2000, 4000, 8000, 8000], 'first 3 free, then doubling up to the cap');
+  // Never 429: the operator still signs in (after the capped delay).
+  const ok = await attempt(password);
+  assert.equal(ok.status, 200);
+  assert.match(ok.text, /Workrelay pending permissions/);
+  assert.equal(slept.at(-1), 8000);
+  // A successful sign-in clears the loopback counter.
+  slept.length = 0;
+  assert.equal((await attempt('wrong again')).status, 403);
+  assert.deepEqual(slept, []);
+  // Loopback failures did not touch the account lock used by OAuth and the public page.
+  const db = new DatabaseSync(join(directory, 'interactions.sqlite'));
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE account='person1'").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE account='person1' AND locked>0").get().n, 0);
+  // (The account hard lock used by OAuth login and the public page is covered
+  // in test_issuer_interactions.mjs; the public page needs public-proxy mode.)
+  assert.equal((await attempt(password)).status, 200, 'loopback sign-in still available');
+
+  // Separate CSRF budgets: OAuth interaction nonces filling their 128 rows do not block operator sign-in.
+  const insert = db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)');
+  for (let i = 0; i < 128; i++) insert.run(`oauthuid${i}`, 'x', Date.now() + 300000);
+  assert.equal((await call(operatorPort)).status, 200, 'operator GET unaffected by a full OAuth CSRF table');
+  // ...and the operator budget is its own: 64 live op_ nonces -> 503.
+  const live = db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").get().n;
+  for (let i = live; i < 64; i++) insert.run(`op_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
+  assert.equal((await call(operatorPort)).status, 503, 'operator budget exhausted');
+  db.prepare("DELETE FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").run();
+  assert.equal((await call(operatorPort)).status, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'oauthuid%'").get().n, 128, 'OAuth rows untouched');
+});
+
+test('operator approve/deny decisions are audited to tool-audit.jsonl without secrets (L1)', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const gateway = await start(t, validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }));
+  const local = `http://127.0.0.1:${operatorPort}`;
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const page = await call(operatorPort);
+  const flowCookie = [page.headers['set-cookie']].flat()[0].split(';')[0];
+  const form = (fields, cookie) => call(operatorPort, { method: 'POST', body: new URLSearchParams(fields).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie } });
+  const signedIn = await form({ ...tokens(page.text), password }, flowCookie);
+  assert.equal(signedIn.status, 200);
+  const session = [signedIn.headers['set-cookie']].flat().find(c => c.startsWith('workrelay-operator-session=')).split(';')[0];
+  const decided = await form({ ...tokens(signedIn.text), session_id: 'ses_audit1', permission_id: 'per_audit1', decision: 'always' }, session);
+  assert.equal(decided.status, 200);
+  const live = await call(operatorPort, { path: '/operator/activity', headers: { cookie: session } });
+  const csrf = /const csrf = "([a-f0-9]{64})"/.exec(live.text)[1];
+  const reply = await call(operatorPort, { path: '/operator/activity/reply', method: 'POST',
+    body: new URLSearchParams({ csrf, session_id: 'ses_audit2', permission_id: 'per_audit2', decision: 'reject' }).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
+  assert.equal(reply.status, 200);
+  // Rejected before reaching permission_reply (bad CSRF): not a decision, not audited.
+  await form({ flow: 'op_' + 'x'.repeat(32), csrf: 'y'.repeat(43), session_id: 'ses_audit3', permission_id: 'per_audit3', decision: 'once' }, session);
+  const text = await fs.readFile(join(directory, 'tool-audit.jsonl'), 'utf8');
+  const decisions = text.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'operator_decision');
+  // The fixture has no native server, so replies fail closed: outcome "error".
+  assert.deepEqual(decisions.map(({ ts, ...rest }) => rest), [
+    { event: 'operator_decision', session_id: 'ses_audit1', permission_id: 'per_audit1', decision: 'always', listener: 'loopback', outcome: 'error' },
+    { event: 'operator_decision', session_id: 'ses_audit2', permission_id: 'per_audit2', decision: 'reject', listener: 'loopback_activity', outcome: 'error' },
+  ]);
+  for (const secret of [password, session.split('=')[1], csrf, flowCookie.split('=')[1]]) assert.ok(!text.includes(secret), 'no secret values');
+  assert.equal((await fs.stat(join(directory, 'tool-audit.jsonl'))).mode & 0o777, 0o600);
 });

@@ -1,4 +1,5 @@
 // Structured audit log of gateway MCP tool calls: one JSON line per call.
+// Operator page approve/deny decisions are also recorded (event: operator_decision).
 //
 // Records ONLY: timestamp, tool name, session ID, operation key, OAuth client ID,
 // the self-declared agent name (null if absent),
@@ -18,6 +19,10 @@ const OPERATION = /^[A-Za-z0-9_-]{1,80}$/;
 const CLIENT = /^[\x21-\x7e]{1,2048}$/;
 const TOOL = /^workrelay_[a-z_]{1,64}$/;
 const AGENT = /^[A-Za-z0-9._-]{1,64}$/;
+const PERMISSION = /^per[A-Za-z0-9_-]{1,160}$/;
+const DECISIONS = new Set(['once', 'always', 'reject']);
+const LISTENERS = new Set(['public', 'loopback', 'loopback_activity']);
+const DECISION_OUTCOMES = new Set(['replied', 'not_pending', 'stale_session_stopped', 'error']);
 const CONTROL_CATEGORIES = {
   CONTROL_AUTHORIZATION_OR_VALIDATION_DENIED: 'denied', CONTROL_NOT_SENT: 'denied',
   CONTROL_UNCERTAIN: 'uncertain', CONTROL_RECONCILE_EXISTING: 'conflict',
@@ -74,6 +79,21 @@ export function auditEntry({ tool, input, ctx, result, thrown, durationMs, now =
   };
 }
 
+// Human operator approve/deny on the operator page (not an MCP tool). Only
+// validated identifiers and closed values: never the request text, password,
+// cookies, CSRF nonces or exception text.
+export function operatorDecisionEntry({ session_id, permission_id, decision, listener, outcome, now = Date.now } = {}) {
+  return {
+    ts: new Date(now()).toISOString(),
+    event: 'operator_decision',
+    session_id: pick(SESSION, session_id),
+    permission_id: pick(PERMISSION, permission_id),
+    decision: DECISIONS.has(decision) ? decision : null,
+    listener: LISTENERS.has(listener) ? listener : null,
+    outcome: DECISION_OUTCOMES.has(outcome) ? outcome : 'error',
+  };
+}
+
 export function createToolAudit({ path, maxBytes = AUDIT_DEFAULT_MAX_BYTES, maxFiles = AUDIT_DEFAULT_MAX_FILES, now = Date.now, codes } = {}) {
   const safe = info => info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0 && info.nlink === 1;
   const open = () => openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
@@ -109,6 +129,10 @@ export function createToolAudit({ path, maxBytes = AUDIT_DEFAULT_MAX_BYTES, maxF
     path,
     record(details) {
       try { return write(JSON.stringify(auditEntry({ ...details, now, codes })) + '\n'); }
+      catch { return false; }
+    },
+    recordOperatorDecision(details) {
+      try { return write(JSON.stringify(operatorDecisionEntry({ ...details, now })) + '\n'); }
       catch { return false; }
     },
     // Wrap one tool handler; the audit record never alters its result or error.

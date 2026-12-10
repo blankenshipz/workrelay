@@ -8,11 +8,19 @@ import { join, resolve, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import argon2 from 'argon2';
-import { CHATGPT_CIMD_ID } from './issuer_policy.mjs';
+import { CHATGPT_CIMD_ID, renewGrantExpiry } from './issuer_policy.mjs';
 
 const COOKIE = '__Host-workrelay-flow';
 const WINDOW_MS = 300000;
 const MAX_CSRF = 128;
+// Operator sign-in/decision nonces have their own budget (rows `op_*`), so a
+// flood of OAuth interaction GETs cannot exhaust operator sign-in, nor the reverse.
+const MAX_OPERATOR_CSRF = 64;
+const OPERATOR_CSRF_ROWS = "uid LIKE 'op\\_%' ESCAPE '\\'";
+// Loopback operator sign-in is never hard-locked (any local process could keep
+// the operator out). After `free` attempts within 15 minutes each further
+// attempt waits base * 2^n ms (capped) before the password is checked.
+export const LOOPBACK_SIGNIN_DELAY = Object.freeze({ free: 3, baseMs: 1000, maxMs: 30000 });
 const MAX_DB_BYTES = 262144;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const escaped = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -278,7 +286,8 @@ poll();`;
     `<div id="root"></div><script nonce="${nonce}">${script}</script></html>`;
 }
 
-export function createLocalInteractions({ provider, directory, origin, clientId, resource, captureConsent, operatorApprovals }) {
+export function createLocalInteractions({ provider, directory, origin, clientId, resource, captureConsent, operatorApprovals,
+  loopbackSignInDelay = LOOPBACK_SIGNIN_DELAY, sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
   if (!provider?.interactionDetails || !provider?.interactionFinished ||
       new URL(origin).origin !== origin || !origin.startsWith('https://') ||
       resource !== `${origin}/mcp` || !clientId) throw Error('invalid interaction configuration');
@@ -310,14 +319,19 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     const pageSize = db.prepare('PRAGMA page_size').get().page_size;
     return pages * pageSize <= MAX_DB_BYTES && privateFile(dbPath).size <= MAX_DB_BYTES;
   }
-  function admit(req) {
+  const csrfRows = operator => `SELECT COUNT(*) AS count FROM csrf WHERE ${operator ? '' : 'NOT '}${OPERATOR_CSRF_ROWS}`;
+  const csrfBudget = operator => operator ? MAX_OPERATOR_CSRF : MAX_CSRF;
+  function admit(req, scope = 'oauth') {
     // Never trust caller-controlled X-Forwarded-For. At a loopback TLS proxy
     // every remote caller shares its proxy IP, intentionally failing closed.
+    // OAuth interactions and the operator page have separate request budgets.
+    const operator = scope === 'operator';
     const method = req.method === 'GET' ? 'get' : 'post';
+    const prefix = operator ? `op:${method}` : method;
     const ip = typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.length <= 128
       ? req.socket.remoteAddress : 'unknown';
-    const subjects = [[`${method}:global`, method === 'get' ? 80 : 300],
-      [`${method}:ip:${digest(ip)}`, method === 'get' ? 40 : 120]];
+    const subjects = [[`${prefix}:global`, method === 'get' ? 80 : 300],
+      [`${prefix}:ip:${digest(ip)}`, method === 'get' ? 40 : 120]];
     try {
       db.exec('BEGIN IMMEDIATE');
       const now = Date.now();
@@ -328,7 +342,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       const pending = subjects.map(([, limit], index) => ({
         count: rows[index]?.expires > now ? rows[index].count + 1 : 1, limit }));
       if (pending.some(({ count, limit }) => count > limit)) { db.exec('COMMIT'); return 429; }
-      if (method === 'get' && db.prepare('SELECT COUNT(*) AS count FROM csrf').get().count >= MAX_CSRF) {
+      if (method === 'get' && db.prepare(csrfRows(operator)).get().count >= csrfBudget(operator)) {
         db.exec('COMMIT'); return 503;
       }
       if (db.prepare('SELECT COUNT(*) AS count FROM admission').get().count >= 128 || !bounded()) {
@@ -372,6 +386,24 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   // Reserve one password verification under a cross-process SQLite write lock.
   // Never await Argon2 before admission: concurrent requests may otherwise all
   // pass a stale lockout check. A successful login does not erase other guesses.
+  // Loopback operator sign-in: separate counter, no lock, returns the delay
+  // (ms) to wait before verifying. Reserved under the same write lock.
+  function reserveLoopbackAttempt(accountId) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = Date.now(), key = 'loopback:' + accountId;
+      const row = db.prepare('SELECT count,until FROM attempts WHERE account=?').get(key);
+      const prior = row && row.until > now ? row.count : 0;
+      db.prepare('INSERT INTO attempts(account,count,until,locked) VALUES(?,?,?,0) ON CONFLICT(account) DO UPDATE SET count=excluded.count,until=excluded.until,locked=0')
+        .run(key, prior + 1, now + 900000);
+      db.exec('COMMIT');
+      const { free, baseMs, maxMs } = loopbackSignInDelay;
+      return prior < free ? 0 : Math.min(baseMs * 2 ** Math.min(prior - free, 30), maxMs);
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  function clearLoopbackAttempts(accountId) {
+    try { db.prepare('DELETE FROM attempts WHERE account=?').run('loopback:' + accountId); } catch { /* best effort */ }
+  }
   function reserveAttempt(accountId) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -405,7 +437,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM csrf WHERE expires<=? OR used=1').run(Date.now());
-      if (db.prepare('SELECT COUNT(*) AS count FROM csrf').get().count >= MAX_CSRF || !bounded()) { db.exec('COMMIT'); return null; }
+      if (db.prepare(csrfRows(true)).get().count >= MAX_OPERATOR_CSRF || !bounded()) { db.exec('COMMIT'); return null; }
       db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)').run(flow, digest(JSON.stringify([flow, binding, nonce])), Date.now() + WINDOW_MS);
       db.exec('COMMIT'); return { flow, nonce };
     } catch { try { db.exec('ROLLBACK'); } catch { /* unavailable */ } return null; }
@@ -458,11 +490,19 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     send(res, 200, page('Workrelay pending permissions', `${notice ? `<p><strong>${escaped(notice)}</strong></p>` : ''}${operatorApprovals.activity && liveLink ? '<p><a href="/operator/activity">Live activity view</a></p>' : ''}<p>Requests are untrusted agent-generated text. Command previews are redacted and may be truncated. Each page action is single-use; the operator session expires after five minutes${liveLink ? ' (an open live activity view renews it, up to two hours after sign-in; use its Sign out button when done)' : ''}.</p>${rows}<form method="post" action="${OPERATOR_PATH}">${hidden}<button type="submit">Refresh</button></form>`));
     return true;
   }
+  // L1: every operator approve/deny attempt that reached permission_reply is
+  // audited (ids, decision, listener, closed outcome). Never alters the reply.
+  function auditDecision(sessionID, permissionID, decision, listener, result, failed = false) {
+    try {
+      operatorApprovals?.recordDecision?.({ session_id: sessionID, permission_id: permissionID, decision, listener,
+        outcome: failed ? 'error' : result?.replied ? 'replied' : result?.reason === 'stale_session_stopped' ? 'stale_session_stopped' : 'not_pending' });
+    } catch { /* audit is best effort */ }
+  }
   async function operatorHandle(req, res, site) {
     if (req.method !== 'GET' && req.method !== 'POST') { send(res, 405); return true; }
     if (!operatorApprovals) { send(res, 404); return true; }
     assertState();
-    const admitted = admit(req);
+    const admitted = admit(req, 'operator');
     if (admitted !== 200) { send(res, admitted); return true; }
     if (req.method === 'GET') {
       const cookie = randomBytes(32).toString('base64url');
@@ -481,9 +521,16 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (!cookie || !consumeOperatorCsrf(fields.get('flow'), 'login:' + cookie, fields.get('csrf'))) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
-      if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
+      // Loopback: exponential delay, never a hard lock, and its attempts do not
+      // count toward the account lock shared by OAuth and the public page.
+      const loopback = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie;
+      if (loopback) {
+        const wait = reserveLoopbackAttempt(human.accountId);
+        if (wait > 0) await sleep(wait);
+      } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
       const password = fields.get('password');
       if (!password || Buffer.byteLength(password) > 256 || !(await argon2.verify(human.verifier, password))) { send(res, 403); return true; }
+      if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
       if (!token) { send(res, 503); return true; }
       res.setHeader('set-cookie', [`${site.flowCookie}=; ${site.attributes}; Max-Age=0`,
@@ -498,12 +545,17 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     if (!operatorSession(token) || !consumeOperatorCsrf(fields.get('flow'), 'operator:' + digest(token), fields.get('csrf'))) { send(res, 403); return true; }
     if (refresh) return operatorList(res, token, '', site);
     let notice;
+    const listener = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie ? 'loopback' : 'public';
     try {
       const result = await operatorApprovals.reply({ session_id: sessionID, permission_id: permissionID, decision });
+      auditDecision(sessionID, permissionID, decision, listener, result);
       notice = result?.replied ? `Recorded "${decision}" for ${permissionID}.` :
         result?.reason === 'stale_session_stopped' ? `${permissionID} belongs to a stopped session; approval would resume nothing, so it was not sent. Dismiss (deny) it instead.` :
         `${permissionID} is no longer pending; nothing was changed.`;
-    } catch { notice = `Could not record a decision for ${permissionID}; it was not approved by this page.`; }
+    } catch {
+      auditDecision(sessionID, permissionID, decision, listener, null, true);
+      notice = `Could not record a decision for ${permissionID}; it was not approved by this page.`;
+    }
     return operatorList(res, token, notice, site);
   }
   async function operatorEntry(req, res, site) {
@@ -540,7 +592,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         try {
           db.exec('BEGIN IMMEDIATE');
           db.prepare('DELETE FROM csrf WHERE expires<=? OR used=1').run(Date.now());
-          if (db.prepare('SELECT COUNT(*) AS count FROM csrf').get().count >= MAX_CSRF || !bounded()) {
+          if (db.prepare(csrfRows(false)).get().count >= MAX_CSRF || !bounded()) {
             db.exec('COMMIT'); send(res, 503); return true;
           }
           db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0) ON CONFLICT(uid) DO UPDATE SET bound=excluded.bound,expires=excluded.expires,used=0')
@@ -600,6 +652,8 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
        if (!grant || grant.accountId !== human.accountId || grant.clientId !== clientId) return deny('grant');
        if (oidcScopes.includes('openid')) grant.addOIDCScope('openid');
       if (missing.missingResourceScopes?.[resource]?.length) grant.addResourceScope(resource, 'workrelay:tasks');
+      // Explicit human consent: a reused grant gets a full lifetime again.
+      if (details.grantId) renewGrantExpiry(grant, provider.workrelayTokenLifetime);
       const grantId = await grant.save();
       await provider.interactionFinished(req, res, { consent: details.grantId ? {} : { grantId } }, { mergeWithLastSubmission: true });
       return true;
@@ -692,9 +746,13 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     let notice;
     try {
       const result = await operatorApprovals.reply({ session_id: sessionID, permission_id: permissionID, decision });
+      auditDecision(sessionID, permissionID, decision, 'loopback_activity', result);
       notice = result?.replied ? `Recorded "${decision}" for ${permissionID}.` :
         result?.reason === 'stale_session_stopped' ? `${permissionID} belongs to a stopped session; not sent.` : `${permissionID} is no longer pending; nothing changed.`;
-    } catch { notice = `Could not record a decision for ${permissionID}.`; }
+    } catch {
+      auditDecision(sessionID, permissionID, decision, 'loopback_activity', null, true);
+      notice = `Could not record a decision for ${permissionID}.`;
+    }
     sendJSON(res, 200, { notice });
     return true;
   }
