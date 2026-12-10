@@ -18,7 +18,7 @@ const MAX_CSRF = 128;
 const MAX_OPERATOR_CSRF = 64;
 const OPERATOR_CSRF_ROWS = "uid LIKE 'op\\_%' ESCAPE '\\'";
 // Loopback operator sign-in is never hard-locked (any local process could keep
-// the operator out). After LOOPBACK_FREE_ATTEMPTS attempts in 15 minutes each
+// the operator out). After `free` attempts within 15 minutes each further
 // attempt waits base * 2^n ms (capped) before the password is checked.
 export const LOOPBACK_SIGNIN_DELAY = Object.freeze({ free: 3, baseMs: 1000, maxMs: 30000 });
 const MAX_DB_BYTES = 262144;
