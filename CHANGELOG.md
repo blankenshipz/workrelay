@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Fixes from the Dec 8 Fable gateway review (H1, M1, M2, L1).
+
+- **Refresh chains slide instead of dying 14 days after consent (H1).** Explicit oidc-provider TTLs: each rotated refresh token gets a fresh `refresh_days` window (default 14) from its rotation, capped at `absolute_days` (default 90) from the chain's first issue and at its grant's expiry. Grants live `absolute_days`; a grant reused by a human sign-in/consent is renewed. Refresh/access tokens are bound to the grant instead of the issuer browser session (`expiresWithSession` false), whose TTL stays 14 days. New optional self-hosted config `issuer_token_lifetime: {refresh_days, absolute_days, warn_hours}`. Grants saved before this change keep their 14-day expiry: re-authorize once.
+- **Expiry warning (H1).** A gateway timer (15 min) reads only the active chain's and its grant's expiry times from the private store (new metadata-only `expiry` store action). Within `warn_hours` (default 72) of the sooner one it logs one `issuer expiry warning:` line and sends one `workrelay.oauth.expiring` event to the operator (operator_approvals notify command/webhook, and unscoped session_notify default targets), else log only. No token values.
+- **Consumed tokens kept one hour, not until chain expiry (M1).** `consume` sets `expires = min(expires, now + 3600)`; a 5-minute rotation cadence now holds about a dozen rows instead of ~4000 of the 4096 cap. A replay after the hour is a plain `invalid_grant` without family revocation.
+
 ## 0.6.1 - 2026-12-07
 
 Fixes from the Dec 7 Fable review of 0.6.0 (H1, M1, M2, M3, L1). Nothing here can approve an ask.

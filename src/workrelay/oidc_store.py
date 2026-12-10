@@ -21,6 +21,12 @@ MAX_PURGE_BATCHES = 8
 MAX_SQLITE_BYTES = 96 * 1024 * 1024
 WRITE_ADMISSION_BYTES = 48 * 1024 * 1024
 WAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
+# A consumed record is kept only long enough for the provider to detect a
+# replay of the same token (and revoke its family). Keeping it until chain
+# expiry filled MAX_RECORDS: one client rotating every 300 s for 14 days
+# leaves ~4000 consumed RefreshToken rows. A replay after this window gets an
+# ordinary invalid_grant (record absent) instead of a family revocation.
+CONSUMED_RETENTION_SECONDS = 3600
 
 
 def storage_bytes(db):
@@ -97,7 +103,7 @@ def execute(db, command, now=None):
     require(isinstance(command, dict))
     model, action = command.get("model"), command.get("action")
     require(isinstance(model, str) and re.fullmatch(r"[A-Za-z]{2,80}", model))
-    require(action in ("upsert", "find", "findByUid", "findByUserCode", "consume", "destroy", "revokeByGrantId", "admit"))
+    require(action in ("upsert", "find", "findByUid", "findByUserCode", "consume", "destroy", "revokeByGrantId", "admit", "expiry"))
     now = int(time.time()) if now is None else now
     size, wal = storage_bytes(db)
     if wal > WAL_CHECKPOINT_BYTES:
@@ -205,9 +211,35 @@ def execute(db, command, now=None):
             else:
                 require(isinstance(value, dict) and "consumed" not in value)
                 value["consumed"] = now
-                db.execute("UPDATE records SET payload=? WHERE model=? AND id=?",
-                           (json.dumps(value, separators=(",", ":")), model, identifier))
+                db.execute("""UPDATE records SET payload=?,
+                    expires=min(coalesce(expires, ?), ?) WHERE model=? AND id=?""",
+                           (json.dumps(value, separators=(",", ":")),
+                            now + CONSUMED_RETENTION_SECONDS, now + CONSUMED_RETENTION_SECONDS,
+                            model, identifier))
                 answer = None
+        elif action == "expiry":
+            # Metadata only (two epoch seconds), never ids or payload fields:
+            # the most recently issued unconsumed refresh token (the active
+            # chain head) and the stored expiry of its grant.
+            require(model == "RefreshToken")
+            head, head_iat = None, None
+            for content, expires in db.execute(
+                    """SELECT payload,expires FROM records WHERE model='RefreshToken'
+                    AND (expires IS NULL OR expires>?)""", (now,)).fetchall():
+                value = json.loads(content)
+                iat = value.get("iat")
+                if "consumed" in value or type(iat) is not int:
+                    continue
+                if head is None or iat > head_iat:
+                    head, head_iat = (value.get("grantId"), expires), iat
+            answer = {"refresh_expires": None, "grant_expires": None}
+            if head is not None:
+                answer["refresh_expires"] = head[1]
+                if isinstance(head[0], str) and 0 < len(head[0]) <= 256:
+                    row = db.execute("SELECT expires FROM records WHERE model='Grant' AND id=? AND (expires IS NULL OR expires>?)",
+                                     (head[0], now)).fetchone()
+                    # A missing grant means the chain is already unusable.
+                    answer["grant_expires"] = row[0] if row else now
         elif action == "destroy":
             db.execute("DELETE FROM records WHERE model=? AND id=?", (model, command.get("id")))
             answer = None

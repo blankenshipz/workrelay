@@ -96,6 +96,44 @@ function createFiniteDiagnostic(directory, { nextDenial = false, authorizationOu
   };
 }
 
+// Refresh-chain lifetime. oidc-provider's default gives a rotated token of a
+// public web client only the *remaining* TTL of its predecessor, so every chain
+// died 14 days after consent however often it refreshed. Here each rotation
+// gets a fresh `refreshSeconds` window (sliding), bounded by an absolute cap
+// from the chain's first issue (iiat) and by its grant's remaining lifetime.
+// New grants live for the absolute cap; a grant reused by a human-authenticated
+// consent/authorization is renewed to a full cap, so it never expires underneath
+// a chain that is still inside its own cap.
+export const TOKEN_LIFETIME_DEFAULTS = Object.freeze({ refresh_days: 14, absolute_days: 90, warn_hours: 72 });
+const DAY_SECONDS = 86400;
+export function tokenLifetime(value = {}) {
+  const settings = { ...TOKEN_LIFETIME_DEFAULTS, ...(value ?? {}) };
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => !Object.hasOwn(TOKEN_LIFETIME_DEFAULTS, key)) ||
+      !Number.isSafeInteger(settings.refresh_days) || settings.refresh_days < 1 || settings.refresh_days > 90 ||
+      !Number.isSafeInteger(settings.absolute_days) || settings.absolute_days < settings.refresh_days || settings.absolute_days > 365 ||
+      !Number.isSafeInteger(settings.warn_hours) || settings.warn_hours < 1 || settings.warn_hours > 720 ||
+      // A healthy sliding chain must sit outside the warning window.
+      settings.warn_hours >= settings.refresh_days * 24)
+    throw Error('invalid issuer token lifetime');
+  return Object.freeze({ refreshSeconds: settings.refresh_days * DAY_SECONDS,
+    absoluteSeconds: settings.absolute_days * DAY_SECONDS, warnSeconds: settings.warn_hours * 3600 });
+}
+const epochSeconds = () => Math.floor(Date.now() / 1000);
+export function refreshTokenTTL(ctx, token, lifetime, now = epochSeconds()) {
+  const first = Number.isSafeInteger(token?.iiat) && token.iiat <= now ? token.iiat : now;
+  let ttl = Math.min(lifetime.refreshSeconds, first + lifetime.absoluteSeconds - now);
+  const grantExp = ctx?.oidc?.entities?.Grant?.exp;
+  if (Number.isSafeInteger(grantExp)) ttl = Math.min(ttl, grantExp - now);
+  // A positive integer is required; an exhausted chain gets one second (its
+  // predecessor, grant or cap check rejects it on the next refresh anyway).
+  return Math.max(1, Math.floor(ttl));
+}
+export function renewGrantExpiry(grant, lifetime, now = epochSeconds()) {
+  if (!lifetime || !grant) return;
+  if (!Number.isSafeInteger(grant.exp) || grant.exp < now + lifetime.absoluteSeconds) grant.exp = now + lifetime.absoluteSeconds;
+}
+
 export const CHATGPT_CIMD_ID = 'https://chatgpt.com/oauth/client.json';
 export const CHATGPT_CIMD_REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
 
@@ -207,7 +245,7 @@ export function validateRefreshBinding(ctx, accountId, source, { principal, clie
       requested.some(scope => !granted.includes(scope))) throw new errors.InvalidScope();
 }
 
-export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied }) {
+export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied, lifetime }) {
   const { account, session, client, params, provider } = ctx.oidc;
   const scopes = typeof params.scope === 'string' ? params.scope.split(' ') : [];
   const allowedScope = scopes.includes('workrelay:tasks') && scopes.length <= 2 &&
@@ -233,10 +271,16 @@ export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, on
     if (!existing) return undefined;
     if (existing.accountId !== principal || existing.clientId !== client.clientId)
       throw new errors.AccessDenied('existing grant unavailable');
+    let changed = false;
     if (scopes.includes('openid') && !existing.getOIDCScope().split(' ').includes('openid')) {
       existing.addOIDCScope('openid');
-      await existing.save();
+      changed = true;
     }
+    // This path runs only for an authenticated browser session: renew the
+    // grant so a fresh chain is not capped by an old grant's expiry.
+    const exp = existing.exp;
+    renewGrantExpiry(existing, lifetime);
+    if (changed || existing.exp !== exp) await existing.save();
     return existing; // Never recreate a revoked session-bound grant.
   }
   const grant = new provider.Grant({ accountId: principal, clientId: CHATGPT_CIMD_ID });
@@ -248,7 +292,8 @@ export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, on
 
 export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKeys, clientId,
   redirectUris, adapter, findAccount, clientRegistration = 'static', fetchClientDocument, preapproveChatGPT = false,
-  onPreapprovalDenied, onAuthorizationOutcome, onTokenError }) {
+  onPreapprovalDenied, onAuthorizationOutcome, onTokenError, tokenLifetime: lifetimeSettings }) {
+  const lifetime = tokenLifetime(lifetimeSettings ?? {});
   const issuer = exactHttps(origin, true);
   if (issuer.pathname !== '/' || issuer.search || !principal || typeof principal !== 'string' ||
       !Array.isArray(jwks?.keys) || !jwks.keys.length ||
@@ -265,11 +310,19 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
   if (typeof preapproveChatGPT !== 'boolean' || preapproveChatGPT && !cimd)
     throw Error('preapproval requires exact ChatGPT CIMD policy');
   const provider = new Provider(issuer.origin, {
-    ...(preapproveChatGPT ? { ttl: { IdToken: 300 } } : {}),
+    ttl: { ...(preapproveChatGPT ? { IdToken: 300 } : {}),
+      RefreshToken: (ctx, token) => refreshTokenTTL(ctx, token, lifetime),
+      Grant: lifetime.absoluteSeconds,
+      // Browser sign-in session at the issuer only; it does not bound chains.
+      Session: lifetime.refreshSeconds },
+    // Tokens are bound to their grant (explicitly revocable, capped above), not
+    // to the browser session: without offline_access the provider default ties
+    // every refresh chain to a session nobody touches after consent.
+    expiresWithSession: async () => false,
     ...(preapproveChatGPT ? { loadExistingGrant: ctx => {
       // Supported provider hook, called only after loadAccount. Never invent an
       // authenticated session or expand the single locally approved capability.
-      return loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied: onPreapprovalDenied });
+      return loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied: onPreapprovalDenied, lifetime });
     } } : {}),
     clientAuthMethods: ['none'],
     ...(cimd ? { fetch: (url, options) => restrictedClientDocument(url, options, fetchClientDocument) } : {}),
@@ -350,5 +403,7 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
       try { onTokenError(Object.freeze({ grantKind, errorClass })); } catch { /* cannot alter token response */ }
     });
   }
+  // Read by the local consent handler to renew a reused grant.
+  Object.defineProperty(provider, 'workrelayTokenLifetime', { value: lifetime });
   return provider;
 }

@@ -8,7 +8,7 @@ import { join, resolve, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import argon2 from 'argon2';
-import { CHATGPT_CIMD_ID } from './issuer_policy.mjs';
+import { CHATGPT_CIMD_ID, renewGrantExpiry } from './issuer_policy.mjs';
 
 const COOKIE = '__Host-workrelay-flow';
 const WINDOW_MS = 300000;
@@ -600,6 +600,8 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
        if (!grant || grant.accountId !== human.accountId || grant.clientId !== clientId) return deny('grant');
        if (oidcScopes.includes('openid')) grant.addOIDCScope('openid');
       if (missing.missingResourceScopes?.[resource]?.length) grant.addResourceScope(resource, 'workrelay:tasks');
+      // Explicit human consent: a reused grant gets a full lifetime again.
+      if (details.grantId) renewGrantExpiry(grant, provider.workrelayTokenLifetime);
       const grantId = await grant.save();
       await provider.interactionFinished(req, res, { consent: details.grantId ? {} : { grantId } }, { mergeWithLastSubmission: true });
       return true;

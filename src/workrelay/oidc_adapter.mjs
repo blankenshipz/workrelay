@@ -5,11 +5,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { errors } from 'oidc-provider';
 
-export function createIssuerAdapter(stateDir, python = '/usr/bin/python3') {
-  if (typeof stateDir !== 'string' || !stateDir.startsWith('/') || typeof python !== 'string')
-    throw new Error('private issuer state required');
-  const source = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  function call(command) {
+const source = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+function storeCall(stateDir, python, command) {
     let input;
     try { input = JSON.stringify(command); }
     catch { return Promise.reject(new Error('private issuer storage unavailable')); }
@@ -33,7 +30,23 @@ export function createIssuerAdapter(stateDir, python = '/usr/bin/python3') {
       child.stdin.on('error', () => {}); // EPIPE surfaces as nonzero child status
       child.stdin.end(input); // no token, subject, payload, or secret in argv
     });
-  }
+}
+
+function checkedState(stateDir, python) {
+  if (typeof stateDir !== 'string' || !stateDir.startsWith('/') || typeof python !== 'string')
+    throw new Error('private issuer state required');
+}
+
+// Metadata only: { refresh_expires, grant_expires } epoch seconds (or null) of
+// the active refresh chain head and its grant. Never token ids or payloads.
+export function issuerChainExpiry(stateDir, python = '/usr/bin/python3') {
+  checkedState(stateDir, python);
+  return storeCall(stateDir, python, { model: 'RefreshToken', action: 'expiry' });
+}
+
+export function createIssuerAdapter(stateDir, python = '/usr/bin/python3') {
+  checkedState(stateDir, python);
+  const call = command => storeCall(stateDir, python, command);
   return class PrivateIssuerAdapter {
     constructor(model) { this.model = model; }
     upsert(id, payload, expiresIn) { return call({ model: this.model, action: 'upsert', id, payload, expiresIn }); }

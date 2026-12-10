@@ -594,7 +594,19 @@ Python: `standardwebhooks.Webhook("whsec_…").verify(raw_body, headers)`.
 
 ### OAuth expiry, rotation and reconnect
 
-For the maintained self-hosted OAuth provider, access tokens have a 300-second lifetime. Refresh authorization is supported for up to a fixed 14-day grant lifetime; each successful refresh rotates the refresh token but does not extend that family expiry. Resource access remains bounded to the authorized task scope and existing client, account, redirect, resource and scope bindings.
+For the maintained self-hosted OAuth provider, access tokens have a 300-second lifetime. Refresh tokens rotate on every use, and the chain **slides**: each rotated refresh token is valid for a fresh `refresh_days` window (default 14) from its rotation, so a client that keeps refreshing keeps access. Two bounds apply: an absolute cap of `absolute_days` (default 90) from the chain's first issue at consent, and the chain's grant. A grant lives for `absolute_days` from consent; a grant reused by a later human sign-in/consent is renewed to a full `absolute_days`. A rotated token never outlives its grant. Refresh chains are bound to the grant, not to the issuer's browser sign-in session (which stays `refresh_days` and slides only with browser use), so revoking the grant still ends the chain. Resource access remains bounded to the authorized task scope and existing client, account, redirect, resource and scope bindings.
+
+Configure in the private MCP config (self-hosted only; all keys optional):
+
+```json
+"issuer_token_lifetime": { "refresh_days": 14, "absolute_days": 90, "warn_hours": 72 }
+```
+
+`refresh_days` 1–90, `absolute_days` from `refresh_days` to 365, `warn_hours` 1–720 and below `refresh_days × 24` (so a healthy sliding chain is never inside the warning window). Grants issued before this change keep the 14-day expiry they were saved with; re-authorize once (sign in and consent) to get a grant with the new lifetime.
+
+**Expiry warning.** Every 15 minutes the gateway reads two numbers from the private issuer store: the expiry of the active refresh chain (the most recently issued unconsumed refresh token) and of its grant. When the sooner one is within `warn_hours`, it writes one line to stderr (`gateway.log`), `issuer expiry warning: <refresh_chain|grant> expires_at=<ISO time> hours_left=<n>; ...`, and sends one `workrelay.oauth.expiring` event (`schema_version` 2; `kind`, `expires_at`, `hours_left`, `summary`, `guidance`) to the operator: through `operator_approvals.notify_command`/`notify_webhook_url` when configured, and to every `session_notify.default_targets` entry that has neither `directories` nor `clients`. With neither, it only logs. Each distinct expiry is announced once per gateway process. No token value, id, subject or payload is read or sent. Re-authorizing the client (sign in, consent) starts a fresh chain.
+
+**Consumed refresh tokens** are kept for one hour after rotation (long enough for the provider to detect a replay and revoke the family), not until the chain would have expired. A replay later than that gets a plain `invalid_grant` (the record is gone) instead of a family revocation. This keeps a client rotating every 5 minutes at roughly a dozen stored rows instead of ~4000 against the 4096-record store cap.
 
 The reviewed renewal candidate rejects fresh or stale refresh requests with a wrong client/account/resource/scope binding **before** consuming a token or applying replay handling. A concurrent duplicate consume returns OAuth `invalid_grant`, not HTTP 500; refresh-family revocation is atomic. On explicit reauthorization after revocation, the same client/browser may request the already authorized `workrelay:tasks openid` combination and complete fresh consent to create a new authorized grant. This does not restore the revoked grant: its old tokens remain denied. Do not delete/re-add the client registration or treat revocation as permission to silently recreate a grant.
 

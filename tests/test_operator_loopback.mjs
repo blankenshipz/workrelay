@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import argon2 from 'argon2';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
 import { createGateway, validateConfig } from '../src/workrelay/mcp.mjs';
+import { issuerChainExpiry } from '../src/workrelay/oidc_adapter.mjs';
 import { validateNotifySettings } from '../src/workrelay/permission_notify.mjs';
 import { CHATGPT_CIMD_ID, CHATGPT_CIMD_REDIRECT } from '../src/workrelay/issuer_policy.mjs';
 
@@ -214,4 +215,41 @@ test('without local_listen no operator listener is opened', async t => {
   const gateway = await start(t, validateConfig({ ...baseConfig(directory, mainPort), operator_approvals: { enabled: true, directories: ['/work/dd'] } }));
   assert.equal(gateway.operatorServer, undefined);
   await assert.rejects(call(unusedPort), /ECONNREFUSED/);
+});
+
+test('gateway expiry watch: one gateway.log line and one operator alert when the chain nears expiry', async t => {
+  const directory = await issuerState(t);
+  const mainPort = await freePort();
+  const now = 1_900_000_000_000;
+  const spawned = [], logged = [];
+  const write = process.stderr.write;
+  process.stderr.write = function (chunk, ...rest) { logged.push(String(chunk)); return write.call(this, chunk, ...rest); };
+  t.after(() => { process.stderr.write = write; });
+  const config = validateConfig({ ...baseConfig(directory, mainPort), issuer_token_lifetime: { warn_hours: 72 },
+    operator_approvals: { enabled: true, directories: ['/work/dd'], notify_command: ['/usr/bin/true'] } });
+  const gateway = createGateway(config, { now: () => now,
+    issuerExpiryQuery: async () => ({ refresh_expires: now / 1000 + 30 * 3600, grant_expires: now / 1000 + 80 * 86400 }),
+    operatorAlertSpawn: (file, args) => { const entry = { file, args, input: '' }; spawned.push(entry);
+      return { on() {}, stdin: { on() {}, end(text) { entry.input = text; } } }; } });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  for (let i = 0; i < 50 && !spawned.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(spawned.length, 1);
+  const event = JSON.parse(spawned[0].input);
+  assert.equal(event.type, 'workrelay.oauth.expiring');
+  assert.equal(event.kind, 'refresh_chain');
+  assert.equal(event.hours_left, 30);
+  assert.equal(logged.filter(line => line.startsWith('issuer expiry warning:')).length, 1);
+  assert.equal(await gateway.expiryWatch.check(), null, 'announced once per expiry');
+  assert.equal(spawned.length, 1);
+});
+
+test('gateway expiry watch without an operator notify target logs only, and real store yields no warning', async t => {
+  const directory = await issuerState(t);
+  const mainPort = await freePort();
+  const gateway = createGateway(validateConfig(baseConfig(directory, mainPort)));
+  assert.ok(gateway.expiryWatch);
+  // Empty private store: the real metadata query answers, with no active chain.
+  assert.deepEqual(await issuerChainExpiry(directory), { refresh_expires: null, grant_expires: null });
+  assert.equal(await gateway.expiryWatch.check(), null);
 });
