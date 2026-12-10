@@ -33,7 +33,7 @@ function harness({ statePath, settings = {}, defaults, directory = '/home/u/work
   const run = async () => {
     notifier.armed(S, clock);
     Object.assign(view, { aggregate_status: 'running', runtime_status: 'running', last_activity_at: 2 }); await notifier.tick();
-    Object.assign(view, { aggregate_status: 'idle', runtime_status: 'idle', last_activity_at: 3, idle_at: clock + 1 }); clock += 5000; await notifier.tick();
+    Object.assign(view, { aggregate_status: 'idle', runtime_status: 'idle', last_activity_at: 3, idle_at: clock + 1 }); clock += 30000; await notifier.tick();
   };
   return { notifier, view, sent, run, advance: ms => { clock += ms; }, now: () => clock, watchCalls: () => watchCalls };
 }

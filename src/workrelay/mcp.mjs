@@ -7,7 +7,8 @@ import { readFileSync, statSync, lstatSync, realpathSync, openSync, fstatSync, r
 import { createHash, createPublicKey, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolve, dirname, basename, join, parse } from 'node:path';
+import { resolve, dirname, basename, join, parse, isAbsolute } from 'node:path';
+import { homedir } from 'node:os';
 import { McpServer, createMcpHandler, ProtocolError } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { createLocalJWKSet, createRemoteJWKSet, jwtVerify } from 'jose';
@@ -545,6 +546,11 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
           }
           output.revision = revision;
         }
+        // A given-up important event for this session (M4).
+        if (action === 'read' && output && !output.error && notifier) {
+          const undelivered = notifier.undelivered(input.session_id);
+          if (undelivered) output.notify = { ...(output.notify ?? {}), undelivered };
+        }
         try { ctx.http?.authInfo?.extra?.readBoundary?.stage('tool_serialization'); } catch { /* diagnostic only */ }
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
       } catch (error) {
@@ -809,7 +815,8 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
                 'every session this client creates, messages or resumes without an agent that has its own listener; a per-call notify still overrides' } :
               action === 'clear' ? { scope, ...notifier.clients.clear(clientID, { agent }) } :
               action === 'test' ? { scope, ...await notifier.test({ client_id: clientID, agent }) } :
-              { scope, client_id: clientID, ...(scope === 'agent' ? { agent, agent_default: notifier.clients.get(clientID, agent) } : { client_default: notifier.clients.get(clientID) }), fallback };
+              { scope, client_id: clientID, ...(scope === 'agent' ? { agent, agent_default: notifier.clients.get(clientID, agent) } : { client_default: notifier.clients.get(clientID) }), fallback,
+                undelivered: notifier.undeliveredFor(clientID, scope === 'agent' ? agent : undefined) };
           } catch (error) { if (error.reason) return notifyFailure(error.reason); throw error; }
         } else {
           await managedReader('session_check', { session_id }, claims);
@@ -851,6 +858,22 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
     server.server.setRequestHandler('events/unsubscribe', { params: eventParams }, invokeEvent('unsubscribe'));
   }
   return server;
+}
+
+// `<bridge state_dir>/resume-after-restart.json` (written by `workrelay
+// resume-interrupted`), or undefined when the bridge config is unreadable.
+let resumePathCache;
+export function bridgeResumeStatePath(config) {
+  if (resumePathCache && resumePathCache.key === config.bridge_config && Date.now() - resumePathCache.at < 300000) return resumePathCache.value;
+  let value;
+  try {
+    const bridge = privateIssuerFile(dirname(config.bridge_config), basename(config.bridge_config), 131072);
+    let stateDir = bridge?.state_dir;
+    if (typeof stateDir === 'string' && stateDir.startsWith('~/')) stateDir = join(homedir(), stateDir.slice(2));
+    if (typeof stateDir === 'string' && isAbsolute(stateDir)) value = join(resolve(stateDir), 'resume-after-restart.json');
+  } catch { value = undefined; }
+  resumePathCache = { key: config.bridge_config, at: Date.now(), value };
+  return value;
 }
 
 export function createGateway(rawConfig, options = {}) {
@@ -903,7 +926,9 @@ export function createGateway(rawConfig, options = {}) {
   const sessionNotifier = notifySettings ? createSessionNotifier({ settings: notifySettings, serverId: managedServerID(config.managed_server),
     defaults: createDefaultTargets({ entries: notifySettings.default_targets ?? [], secretsFile: notifySettings.secrets_file, ...(options.notifyEnv ? { env: options.notifyEnv } : {}) }),
     clients: createClientDefaults({ file: sessionNotifyPaths(config).clientsPath }),
-    statePath: sessionNotifyPaths(config).statePath, parkLogPath: notifySettings.permission_park_log,
+    statePath: sessionNotifyPaths(config).statePath, parkLogPath: notifySettings.permission_park_log, dropLogPath: sessionNotifyPaths(config).dropLogPath,
+    // Unset resume_state_file: the resume CLI's file in the bridge state_dir (M1).
+    resumeStatePath: () => bridgeResumeStatePath(config),
     approvalUrl: localOperatorPort ? `http://127.0.0.1:${localOperatorPort}/operator/permissions` : undefined,
     watch: sessionID => activityReader('session_watch', { session_id: sessionID, directories: activityDirectories() }, operatorClaims()),
     ...(options.notifyTransport ? { transport: options.notifyTransport } : {}),

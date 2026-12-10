@@ -56,7 +56,7 @@ async function setup(t, notifyExtra = () => ({}), gatewayOptions = {}) {
       if (input.action === 'create') return { operation_id: input.operation_id, session_id: root, phase: 'created' };
       return { operation_id: input.operation_id, session_id: input.session_id, phase: 'queued' };
     },
-    ...gatewayOptions, notifyTransport: async (url, { body, headers }) => { delivered.push({ url, headers, event: JSON.parse(body) }); return { status: 202, body: '' }; } });
+    ...gatewayOptions, notifyTransport: async (url, { body, headers }) => { delivered.push({ url, headers, event: JSON.parse(body) }); return { status: delivered.status ?? 202, body: '' }; } });
   await new Promise(resolve => gateway.listen(port, '127.0.0.1', resolve)); t.after(() => close(gateway));
   const call = async (name, args) => {
     const token = await new SignJWT({ scope: 'workrelay:tasks', client_id: client }).setProtectedHeader({ alg: 'RS256', kid: 'test' })
@@ -109,6 +109,8 @@ test('MCP create/message register a per-session webhook; events reach it; notify
   native.child = { ...native.child, outcome: 'succeeded', time: { updated: 9, idle: 9 } };
   native.root = { ...native.root, outcome: 'succeeded', time: { created: 1, updated: 10, idle: Date.now() } };
   await gateway.sessionNotifier.tick();
+  assert.equal(delivered.length, 1, 'idle seen once: not yet finished (M2)');
+  await gateway.sessionNotifier.tick();
   assert.equal(delivered.length, 2); assert.equal(delivered[1].event.type, 'workrelay.session.finished');
   assert.deepEqual(delivered[1].event.next, { tool: 'workrelay_server_read', arguments: { session_id: root, include_messages: true } });
 
@@ -153,7 +155,7 @@ test('gateway default target: attached on create via MCP with secrets from a 060
   native.active = { [root]: { type: 'running' } };
   await gateway.sessionNotifier.tick();
   native.active = {}; native.root = { ...native.root, outcome: 'succeeded', time: { created: 1, updated: 10, idle: Date.now() } };
-  await gateway.sessionNotifier.tick();
+  await gateway.sessionNotifier.tick(); await gateway.sessionNotifier.tick();
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].url, HOOK); assert.equal(delivered[0].headers['X-Routine-Secret'], 'default-secret-1');
   assert.match(delivered[0].headers['webhook-signature'], /^v1,/);
@@ -280,4 +282,29 @@ test('agent scope: agents sharing one MCP client each get their own listener; ag
   assert.equal((await call('workrelay_server_notify', { session_id: root, action: 'check' })).result.structuredContent.agent, 'Scanner');
   // Harny is still registered.
   assert.equal((await call('workrelay_server_notify', { action: 'check', scope: 'agent', agent: 'Harny' })).result.structuredContent.agent_default.configured, true);
+});
+
+test('M4/M1: a given-up ask shows as notify.undelivered in read and notify check; bridge state_dir gives the resume state path', async t => {
+  const { dir, call, gateway, delivered, native, project } = await setup(t);
+  await call('workrelay_server_create', { operation_id: 'op-u1', project_id: project, title: 'Deploy fix', notify: { url: HOOK } });
+  await call('workrelay_server_message', { session_id: root, operation_id: 'op-u2', text: 'Deploy it' });
+  native.active = { [root]: { type: 'running' }, [child]: { type: 'running' } };
+  native.child = { id: child, parentID: root, projectID: 'project', agent: 'harness-builder', location: { directory: dir }, time: { updated: 5 } };
+  native.permissions = [{ id: 'per_gone', sessionID: child, action: 'shell', resources: ['ls'] }];
+  delivered.status = 410; // final for any event
+  await gateway.sessionNotifier.tick();
+  assert.equal(delivered.length, 1);
+  const read = (await call('workrelay_server_read', { session_id: root })).result.structuredContent;
+  assert.equal(read.notify.undelivered.event, 'workrelay.session.permission_asked');
+  assert.equal(read.notify.undelivered.reason, 'http_410'); assert.equal(read.notify.undelivered.event_id, delivered[0].event.event_id);
+  const check = (await call('workrelay_server_notify', { session_id: root, action: 'check' })).result.structuredContent;
+  assert.equal(check.undelivered.event_id, delivered[0].event.event_id);
+  const drops = (await fs.readFile(join(dir, 'managed', 'session-notify-drops.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(drops[0].reason, 'http_410'); assert.equal(drops[0].status, 410);
+  // M1: unset resume_state_file defaults to <bridge state_dir>/resume-after-restart.json.
+  const { bridgeResumeStatePath } = await import('../src/workrelay/mcp.mjs');
+  const other = join(dir, 'bridge2.json');
+  await fs.writeFile(other, JSON.stringify({ directory: dir, state_dir: join(dir, 'bstate') }), { mode: 0o600 });
+  assert.equal(bridgeResumeStatePath({ bridge_config: other }), join(dir, 'bstate', 'resume-after-restart.json'));
+  assert.equal(bridgeResumeStatePath({ bridge_config: join(dir, 'missing.json') }), undefined);
 });

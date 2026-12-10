@@ -200,6 +200,8 @@ test('review: a run that ends before the tool returns is reported (armed with th
   Object.assign(h.view(S), { runtime_status: 'failed', aggregate_status: 'failed', idle_at: h.now() }); // failed instantly
   h.advance(500); h.notifier.armed(S, before);
   await h.notifier.tick();
+  assert.equal(h.sent.length, 0, 'idle seen once, 1 s ago: not yet confirmed (M2)');
+  h.advance(30000); await h.notifier.tick();
   assert.deepEqual(h.sent.map(event => event.type), ['workrelay.session.failed']);
   // Registering on an idle session that already finished earlier sends nothing.
   const g = multi();
@@ -278,15 +280,23 @@ test('detectWaitEvent: ask, child failure, finished after work, idle grace, stal
   assert.equal(detectWaitEvent(view({ failed_children: [C] }), { initial_failed: new Set([C]) }, { now: 0 }), null);
   const state = {};
   assert.equal(detectWaitEvent(view(), state, { now: 0 }), null);
-  const done = detectWaitEvent(view({ aggregate_status: 'idle', runtime_status: 'succeeded', root_active: false, task_detail: { status: 'completed', verification: 'harness_self_reported', tasks: [{ task_id: 'T1', status: 'completed', checks: [], checks_passed: 1, checks_total: 1, review_verdict: 'approved', head_after: 'abcdef1' }] } }), state, { now: 1000 });
+  const doneView = view({ aggregate_status: 'idle', runtime_status: 'succeeded', root_active: false, task_detail: { status: 'completed', verification: 'harness_self_reported', tasks: [{ task_id: 'T1', status: 'completed', checks: [], checks_passed: 1, checks_total: 1, review_verdict: 'approved', head_after: 'abcdef1' }] } });
+  // M2: a fresh idle is not finished until confirmed (20 s idle, or quiet since idle_at/last activity).
+  assert.equal(detectWaitEvent(doneView, state, { now: 1000 }), null);
+  assert.equal(detectWaitEvent({ ...doneView, idle_at: 500 }, { saw_work: true }, { now: 15000 }), null);
+  assert.equal(detectWaitEvent({ ...doneView, idle_at: 500 }, { saw_work: true }, { now: 20500 }).event, 'finished');
+  const done = detectWaitEvent(doneView, state, { now: 21000 });
   assert.equal(done.event, 'finished'); assert.equal(done.task.tasks[0].review_verdict, 'approved'); assert.equal(done.task.tasks[0].head_after, 'abcdef1');
   // Already idle at first look: only after the grace period.
   const idle = view({ aggregate_status: 'idle', runtime_status: 'failed', root_active: false }), fresh = {};
   assert.equal(detectWaitEvent(idle, fresh, { now: 0 }), null);
-  assert.equal(detectWaitEvent(idle, fresh, { now: 6000 }).event, 'failed');
+  assert.equal(detectWaitEvent(idle, fresh, { now: 6000 }), null);
+  assert.equal(detectWaitEvent(idle, fresh, { now: 20000 }).event, 'failed');
   assert.equal(detectWaitEvent(idle, {}, { now: 0, idleGraceMs: 0, until: ['permission_asked'] }), null);
   const stall = detectWaitEvent(view({ last_activity_at: 1 }), {}, { now: 11 * 60000 });
-  assert.equal(stall.event, 'stalled'); assert.equal(stall.idle_minutes, 10);
+  assert.equal(stall.event, 'stalled'); assert.equal(stall.idle_minutes, 10); assert.equal(stall.tool_running, null);
+  // M3: a running tool call is activity: no stall.
+  assert.equal(detectWaitEvent(view({ last_activity_at: 1, tool_running: true }), {}, { now: 11 * 60000 }), null);
 });
 
 test('schema 2 task fields are bounded and the event size cap drops detail first', () => {
@@ -471,3 +481,133 @@ test('interrupted children already resumed by the resume CLI are not suggested a
   assert.deepEqual(finished.interrupted_child_session_ids, [C2]);
 });
 
+
+// 0.6.2 review fixes (Dec 8 a4 review: M1-M4).
+function notifierWith({ settings = {}, statePath, dropLogPath, resumeStatePath, status = () => 200 } = {}) {
+  let clock = 10_000_000;
+  const view = { session_id: S, title: 't', directory: '/w', runtime_status: 'idle', aggregate_status: 'idle', root_active: false, last_activity_at: 1,
+    idle_at: null, running_children: 0, failed_children: [], pending: [] };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings, statePath, dropLogPath, resumeStatePath, now: () => clock, watch: async () => structuredClone(view),
+    transport: async (url, { body, headers }) => { const code = status(JSON.parse(body)); if (code === 'throw') throw Object.assign(Error('x'), { data: { reason: 'network_error' } });
+      sent.push({ event: JSON.parse(body), headers, code }); return { status: code, body: '' }; } });
+  return { notifier, view, sent, advance: ms => { clock += ms; }, now: () => clock };
+}
+const run = v => Object.assign(v, { runtime_status: 'running', aggregate_status: 'running', root_active: true });
+const idle = (v, at, extra = {}) => Object.assign(v, { runtime_status: 'idle', aggregate_status: 'idle', root_active: false, idle_at: at, ...extra });
+
+test('M2: the idle gap before the harness re-wakes the root is not finished; one finished per real end', async () => {
+  const h = notifierWith();
+  h.notifier.set(S, { url: URL_OK });
+  run(h.view); await h.notifier.tick();
+  // Dec 7: child stopped, root idle at T, result delivery re-wakes the root at T+8 s.
+  h.advance(30000); idle(h.view, h.now() - 6000, { last_activity_at: h.now() - 6000 }); await h.notifier.tick();
+  assert.equal(h.sent.length, 0, 'idle 6 s, seen once: not finished');
+  h.advance(30000); run(h.view); await h.notifier.tick();
+  h.advance(4 * 60000); await h.notifier.tick();
+  idle(h.view, h.now() - 1000, { last_activity_at: h.now() - 1000 }); await h.notifier.tick();
+  assert.equal(h.sent.length, 0);
+  h.advance(30000); await h.notifier.tick();
+  assert.deepEqual(h.sent.map(item => item.event.type), ['workrelay.session.finished'], 'idle on two consecutive ticks');
+  // Quiet for >= 20 s at the first idle look: finished at once.
+  const g = notifierWith();
+  g.notifier.set(S, { url: URL_OK }); run(g.view); await g.notifier.tick();
+  g.advance(30000); idle(g.view, g.now() - 25000, { last_activity_at: g.now() - 25000 }); await g.notifier.tick();
+  assert.equal(g.sent.length, 1);
+});
+
+test('M3: a running tool call is activity; stalled wording says whether a tool may be running', async () => {
+  const h = notifierWith({ settings: { stall_minutes: 10 } });
+  h.notifier.set(S, { url: URL_OK });
+  Object.assign(run(h.view), { last_activity_at: 5, tool_running: true });
+  for (let i = 0; i < 30; i++) { h.advance(60000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 0, 'a 30-minute tool call is not a stall');
+  h.view.tool_running = false;
+  for (let i = 0; i < 11; i++) { h.advance(60000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].event.type, 'workrelay.session.stalled'); assert.equal(h.sent[0].event.tool_running, false);
+  assert.match(h.sent[0].event.summary, /no new output for 10 minutes and no tool call is running/);
+  const g = notifierWith({ settings: { stall_minutes: 10 } });
+  g.notifier.set(S, { url: URL_OK }); Object.assign(run(g.view), { last_activity_at: 5, tool_running: null });
+  for (let i = 0; i < 11; i++) { g.advance(60000); await g.notifier.tick(); }
+  assert.match(g.sent[0].event.summary, /\(a tool may be running\)/);
+});
+
+test('M1: default resume state path is used; interruptions older than the arming are not re-reported', async t => {
+  const dir = await privateDir(t);
+  const stateFile = join(dir, 'resume-after-restart.json');
+  const C2 = 'ses_child00000000000000002', C3 = 'ses_child00000000000000003';
+  await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C3]: 1 } } }), { mode: 0o600 });
+  const h = notifierWith({ resumeStatePath: () => stateFile });
+  h.notifier.set(S, { url: URL_OK });
+  const armedAt = h.now();
+  h.notifier.armed(S, armedAt);
+  run(h.view); h.advance(1000); await h.notifier.tick();
+  h.advance(60000);
+  // C: interrupted 19 days before this run was armed; C2 during it; C3 resumed by the CLI.
+  idle(h.view, h.now() - 30000, { runtime_status: 'interrupted', aggregate_status: 'interrupted', interrupted_children: [C, C2, C3],
+    interrupted_idle_at: { [C]: armedAt - 19 * 86400000, [C2]: armedAt + 500, [C3]: armedAt + 600 } });
+  await h.notifier.tick();
+  const finished = h.sent.find(item => item.event.type === 'workrelay.session.finished').event;
+  assert.deepEqual(finished.interrupted_child_session_ids, [C2]);
+});
+
+test('M4: undelivered important events are kept, exposed, logged and re-sent after the next success; 401 retries', async t => {
+  const dir = await privateDir(t);
+  const dropLogPath = join(dir, 'drops.jsonl');
+  let mode = 401;
+  const h = notifierWith({ dropLogPath, status: () => mode });
+  h.notifier.set(S, { url: URL_OK, header_name: 'X-Routine-Secret', header_value: 'rotated-secret-value' });
+  h.view.pending = [{ permission_id: 'per_1', session_id: C, action: 'shell', resource_preview: ['ls'], resources_omitted: 0, directory: '/w' }];
+  h.view.aggregate_status = 'blocked_on_permission';
+  await h.notifier.tick();
+  assert.equal(h.sent.length, 1); assert.equal(h.notifier.get(S).failed, 0, 'a 401 on an ask is retried, not dropped');
+  for (let i = 0; i < 12; i++) { h.advance(300000); await h.notifier.tick(); }
+  const status = h.notifier.get(S);
+  assert.equal(status.failed, 1);
+  assert.equal(status.undelivered.event, 'workrelay.session.permission_asked'); assert.equal(status.undelivered.reason, 'retries_exhausted');
+  assert.equal(status.undelivered.status, 401);
+  assert.equal(h.notifier.undelivered(S).event_id, h.sent[0].event.event_id);
+  const log = (await fs.readFile(dropLogPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(log.length, 1); assert.equal(log[0].event_id, h.sent[0].event.event_id); assert.equal(log[0].important, true);
+  assert.equal(log[0].url_host, 'hooks.grok.example.com');
+  assert.doesNotMatch(await fs.readFile(dropLogPath, 'utf8'), /rotated-secret-value|routines|X-Routine-Secret/);
+  assert.equal((await fs.stat(dropLogPath)).mode & 0o777, 0o600);
+  // Listener fixed: the next event is delivered and the missed ask re-sent (same event_id).
+  mode = 200; h.view.pending = []; h.view.aggregate_status = 'running'; h.view.failed_children = [C];
+  const before = h.sent.length;
+  h.advance(60000); await h.notifier.tick(); await h.notifier.tick();
+  const after = h.sent.slice(before).map(item => item.event);
+  assert.deepEqual(after.map(event => event.type), ['workrelay.session.child_failed', 'workrelay.session.permission_asked']);
+  assert.equal(after[1].event_id, h.sent[0].event.event_id);
+  assert.equal(h.notifier.get(S).undelivered, null);
+  // A non-important event on a final 4xx is dropped (and logged) but not kept.
+  const g = notifierWith({ dropLogPath, status: () => 410 });
+  g.notifier.set(S, { url: URL_OK }); Object.assign(run(g.view), { failed_children: [C] }); await g.notifier.tick();
+  assert.equal(g.notifier.get(S).failed, 1); assert.equal(g.notifier.get(S).undelivered, null);
+  assert.equal((await fs.readFile(dropLogPath, 'utf8')).trim().split('\n').length, 2);
+  // A successful test event re-queues the missed event too.
+  const k = notifierWith({ status: event => event.type === 'workrelay.test' || mode === 200 ? 200 : 404 });
+  mode = 404;
+  k.notifier.set(S, { url: URL_OK }); run(k.view); await k.notifier.tick();
+  k.advance(30000); idle(k.view, k.now() - 25000); await k.notifier.tick();
+  for (let i = 0; i < 12; i++) { k.advance(300000); await k.notifier.tick(); }
+  assert.equal(k.notifier.get(S).undelivered.event, 'workrelay.session.finished');
+  const tested = await k.notifier.test({ session_id: S });
+  assert.equal(tested.ok, true); assert.equal(tested.undelivered_requeued, 1);
+  mode = 200; await k.notifier.tick();
+  assert.equal(k.sent.at(-1).event.type, 'workrelay.session.finished'); assert.equal(k.notifier.get(S).undelivered, null);
+});
+
+test('M4: a full outbox evicts unimportant events first and keeps an evicted important one', async () => {
+  const h = notifierWith({ settings: { min_interval_ms: 30000 }, status: () => 'throw' });
+  h.notifier.set(S, { url: URL_OK });
+  h.view.pending = [{ permission_id: 'per_1', session_id: C, action: 'shell', resource_preview: [], resources_omitted: 0, directory: '/w' }];
+  h.view.aggregate_status = 'blocked_on_permission'; await h.notifier.tick();
+  for (let i = 2; i < 30; i++) {
+    h.view.pending = [{ permission_id: 'per_' + i, session_id: C, action: 'shell', resource_preview: [], resources_omitted: 0, directory: '/w' }];
+    h.advance(1000); await h.notifier.tick();
+  }
+  const status = h.notifier.get(S);
+  assert.equal(status.undelivered.event, 'workrelay.session.permission_asked'); assert.equal(status.undelivered.reason, 'outbox_full');
+});
