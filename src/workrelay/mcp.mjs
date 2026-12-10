@@ -584,7 +584,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
       queue.queued_behind === 'busy' ? { queued_guidance: action === 'steer' ? 'The session is running; the steer is delivered at its next supported boundary.' :
         'The session is running; your message is consumed when the current run reaches its next turn. Do not resend; end your turn and act on the notify event.' } : {}) });
   // Workrelay-side notify registration after a successful create/message/resume/steer.
-  const attachNotify = async (output, target, action, { notify, agent, claims, startedAt }) => {
+  const attachNotify = async (output, target, action, { notify, agent, claims, startedAt, replayed = false }) => {
     if (!notifier || typeof target !== 'string' || !/^ses[A-Za-z0-9_-]{1,160}$/.test(target)) return output;
     try {
       let status = null;
@@ -597,7 +597,9 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
         // default (unless this session opted out).
         status = await notifier.attachDefault(target, { client_id: claims?.client_id, agent, at: startedAt });
       }
-      if (['message', 'resume', 'steer', 'start'].includes(action)) notifier.armed(target, startedAt);
+      // A replayed call sent nothing new: it must not re-open completion of a
+      // settled target (L1).
+      if (['message', 'resume', 'steer', 'start'].includes(action) && !replayed) notifier.armed(target, startedAt);
       if (status) output = { ...output, notify: notify === false ? status : notifier.get(target) };
       // Tell an agent that passed a name without a listener under it.
       if (agent !== undefined && notify !== false && notifier.clients.lookupExact(claims?.client_id, agent).state === 'absent')
@@ -765,7 +767,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
           ...(rolledOver ? { rolled_over_from: rolledOver } : {}), ...(!created && contextTokens !== null ? { context_tokens: contextTokens } : {}),
           project: { project_id: target.project_id, label: target.label }, message: output, ...queueFields(queue, 'message'),
           next: 'End your turn. Act on the notify event (asks, finished, failed, stalled), or read later with workrelay_server_read; idle is not done.' };
-        output = await attachNotify(output, sessionID, 'start', { notify, agent, claims, startedAt });
+        output = await attachNotify(output, sessionID, 'start', { notify, agent, claims, startedAt, replayed });
         return reply(output);
       } catch { return { isError: true, content: [{ type: 'text', text: 'Managed control unavailable or denied.' }] }; }
     });
