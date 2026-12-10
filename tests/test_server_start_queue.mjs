@@ -346,3 +346,25 @@ test('start: a lost attempt counter walks past stale denied receipts (one fresh 
     assert.equal(refused.result.isError, true, bad);
   }
 });
+
+test('start: a replayed call does not re-arm the notifier (L1)', async t => {
+  const { call, startFile } = await setup(t);
+  const statePath = join(dirname(startFile), 'session-notify.json');
+  const args = { project: 'Scanner', agent: 'Scan', text: 'replay me', notify: { url: 'https://hooks.workrelay-listener.org/x' } };
+  const first = (await call('workrelay_server_start', args)).result.structuredContent;
+  assert.equal(first.notify.enabled, true);
+  const armed = JSON.parse(await fs.readFile(statePath, 'utf8')).targets[first.session_id];
+  assert.ok(Number.isSafeInteger(armed.armed_at));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const replay = (await call('workrelay_server_start', args)).result.structuredContent;
+  assert.equal(replay.replayed, true);
+  const after = JSON.parse(await fs.readFile(statePath, 'utf8')).targets[first.session_id];
+  assert.equal(after.armed_at, armed.armed_at, 'replay leaves armed_at untouched');
+  assert.equal(after.finished_sent ?? false, armed.finished_sent ?? false);
+  // A new operation (different text) does arm.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const fresh = (await call('workrelay_server_start', { ...args, text: 'new work', reuse: true })).result.structuredContent;
+  assert.equal(fresh.session_id, first.session_id);
+  const rearmed = JSON.parse(await fs.readFile(statePath, 'utf8')).targets[first.session_id];
+  assert.ok(rearmed.armed_at > armed.armed_at);
+});

@@ -264,8 +264,9 @@ test('wait: with `after`, an idle root from the previous run is not reported fin
   clock = 1_000_000;
   const reads = [stale, stale, { ...stale, idle_at: 1_000_500 }];
   const finished = await waitForSessionEvent(async () => reads.shift() ?? reads.at(-1) ?? { ...stale, idle_at: 1_000_500 },
-    { sessionID: 'ses_a', now, sleep, timeoutSeconds: 20, after: 950_000 });
+    { sessionID: 'ses_a', now, sleep, timeoutSeconds: 40, after: 950_000 });
   assert.equal(finished.event, 'finished');
+  assert.ok(finished.waited_seconds >= 20, 'a fresh idle is confirmed for 20 s first (M2)');
   clock = 1_000_000;
   const legacy = await waitForSessionEvent(async () => stale, { sessionID: 'ses_a', now, sleep, timeoutSeconds: 20 });
   assert.equal(legacy.event, 'finished', 'without after, the 5 s grace still applies');

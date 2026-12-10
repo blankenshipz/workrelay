@@ -380,6 +380,19 @@ test('operator session_watch: tree status, live asks with preview and directory,
   assert.equal(view.tree_session_ids[0], router);
   assert.ok(view.tree_session_ids.includes(helper) && view.tree_session_ids.includes(builder));
   assert.ok(Array.isArray(view.interrupted_children));
+  // 0.6.2 (M3): no running tool part in the running builder -> false.
+  assert.equal(view.tool_running, false);
+  assert.deepEqual(view.interrupted_idle_at, {});
+  // A long tool call in the running child is activity (time.updated does not move).
+  state.messages = { [builder]: [{ id: 'msg_t', type: 'assistant', time: { created: 400 },
+    content: [{ type: 'tool', name: 'bash', state: { status: 'running', input: { command: 'pytest' } } }] }] };
+  assert.equal((await operator('session_watch', { session_id: router, directories: ['/work/dd'] }, claims)).tool_running, true);
+  state.messages[builder][0].content[0].state.status = 'completed';
+  assert.equal((await operator('session_watch', { session_id: router, directories: ['/work/dd'] }, claims)).tool_running, false);
+  // An interrupted child reports when it went idle (M1).
+  Object.assign(state.sessions[verifier], { outcome: 'interrupted', time: { idle: 77 } });
+  const interrupted = await operator('session_watch', { session_id: router, directories: ['/work/dd'] }, claims);
+  assert.deepEqual(interrupted.interrupted_children, [verifier]); assert.deepEqual(interrupted.interrupted_idle_at, { [verifier]: 77 });
   // Outside the approved directories, or through a non-operator reader: denied.
   await assert.rejects(operator('session_watch', { session_id: router, directories: ['/work/other'] }, claims));
   await assert.rejects(readerFor(fetcher)('session_watch', { session_id: router, directories: ['/work/dd'] }, claims));

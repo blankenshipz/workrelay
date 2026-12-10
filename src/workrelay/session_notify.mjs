@@ -74,7 +74,8 @@ export function validateSessionNotifySettings(value) {
   const ints = { stall_minutes: [1, 1440], min_interval_ms: [30000, 3600000], poll_interval_ms: [5000, 600000], max_targets: [1, 1000], ttl_hours: [1, 720] };
   const defaults = value?.default_targets;
   const ok = value && typeof value === 'object' && !Array.isArray(value) && value.enabled === true &&
-    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', 'resume_state_file', ...Object.keys(ints)].includes(key)) &&
+    Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', 'resume_state_file', 'drop_log', ...Object.keys(ints)].includes(key)) &&
+    (value.drop_log === undefined || safePath(value.drop_log)) &&
     (value.state_file === undefined || typeof value.state_file === 'string' && value.state_file.startsWith('/') && !value.state_file.split('/').includes('..')) &&
     (value.secrets_file === undefined || safePath(value.secrets_file)) && (value.permission_park_log === undefined || safePath(value.permission_park_log)) && (value.resume_state_file === undefined || safePath(value.resume_state_file)) && (value.clients_file === undefined || safePath(value.clients_file)) &&
     (defaults === undefined || Array.isArray(defaults) && defaults.length <= 50 && defaults.every(validateDefaultTarget) &&
@@ -89,8 +90,10 @@ export function validateSessionNotifySettings(value) {
 export function sessionNotifyPaths(config) {
   const settings = config?.session_notify ?? {};
   const base = config?.managed_supervisor_file ? dirname(config.managed_supervisor_file) : null;
-  return { statePath: settings.state_file ?? (base && join(base, 'session-notify.json')),
-    clientsPath: settings.clients_file ?? (base && join(base, 'notify-clients.json')) };
+  const statePath = settings.state_file ?? (base && join(base, 'session-notify.json'));
+  return { statePath, clientsPath: settings.clients_file ?? (base && join(base, 'notify-clients.json')),
+    // Every dropped event (no header values, no URL path): JSON lines.
+    dropLogPath: settings.drop_log ?? (statePath ? join(dirname(statePath), 'session-notify-drops.jsonl') : null) };
 }
 
 // Standard Webhooks (https://www.standardwebhooks.com) HMAC-SHA256 signature:
@@ -452,7 +455,13 @@ function readTail(path, maxBytes = 262144) {
 // per-wait memory: { initial_pending: Set, initial_failed: Set, saw_work,
 // first_idle_at, last_signature, last_progress_at }. Returns an event or null.
 export const WAIT_EVENTS = ['finished', 'failed', 'permission_asked', 'child_failed', 'stalled'];
-export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EVENTS, stallMs = 10 * MINUTE, idleGraceMs = 5000 } = {}) {
+// A tree must stay idle this long (since its last activity / root idle, or as
+// observed) before it counts as finished: the harness re-wakes a root a few
+// seconds after a child stops (result delivery), and an idle gap in between is
+// not completion.
+export const IDLE_CONFIRM_MS = 20000;
+const quietSince = view => Math.max(0, ...[view.idle_at, view.last_activity_at].filter(value => Number.isSafeInteger(value) && value > 0));
+export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EVENTS, stallMs = 10 * MINUTE, idleGraceMs = 5000, idleConfirmMs = IDLE_CONFIRM_MS } = {}) {
   const pending = view.pending ?? [];
   const busy = BUSY.has(view.aggregate_status) || view.root_active === true || view.running_children > 0 || pending.length > 0;
   const base = { session_id: view.session_id, title: view.title ?? null, status: view.aggregate_status ?? 'unknown' };
@@ -470,15 +479,18 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
     // start. With `after` (a message was sent then), an idle root counts only
     // when it went idle after that time, however long the grace.
     const idleAfterSend = state.after === undefined || (Number.isSafeInteger(view.idle_at) && view.idle_at > state.after);
-    if (state.saw_work || (idleAfterSend && now - state.first_idle_at >= idleGraceMs)) {
+    const quiet = quietSince(view);
+    const confirmed = (quiet > 0 && now - quiet >= idleConfirmMs) || now - state.first_idle_at >= idleConfirmMs;
+    if (confirmed && (state.saw_work || (idleAfterSend && now - state.first_idle_at >= idleGraceMs))) {
       const type = view.runtime_status === 'failed' ? 'failed' : 'finished';
       if (until.includes(type)) return { event: type, ...base, outcome: view.runtime_status ?? null, task_outcome: view.task_outcome ?? null,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}), ...taskFields(view.task_detail) };
     }
   }
   const lastActivity = Number.isSafeInteger(view.last_activity_at) && view.last_activity_at > 0 ? view.last_activity_at : state.last_progress_at;
-  if (until.includes('stalled') && busy && !pending.length && now - lastActivity >= stallMs)
-    return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE) };
+  // A running tool call is activity (its session's update time does not move).
+  if (until.includes('stalled') && busy && !pending.length && view.tool_running !== true && now - lastActivity >= stallMs)
+    return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE), tool_running: view.tool_running === false ? false : null };
   return null;
 }
 
@@ -491,14 +503,19 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
 // the same interruption collapse into one native message.
 export const RESUME_GUIDANCE = 'Child sessions were interrupted (for example by a server restart). Read the session first: the deploy hook (workrelay resume-interrupted) may already have sent a resume message. To continue, call workrelay_server_resume on this session with operation_id set to resume_operation_id; reusing that operation_id never sends twice.';
 export const resumeOperationID = ids => 'resume-' + createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 24);
-export function interruptedFields(view, { reported = new Set(), resumed = new Set() } = {}) {
+// `since` (epoch ms, the target's armed time): a child whose interruption
+// (idle time, view.interrupted_idle_at) predates it is old news, not reported.
+export function interruptedFields(view, { reported = new Set(), resumed = new Set(), since } = {}) {
   const all = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string') : [];
-  const ids = all.filter(id => !reported.has(id) && !resumed.has(id)).slice(0, 10);
+  const idleAt = view?.interrupted_idle_at && typeof view.interrupted_idle_at === 'object' ? view.interrupted_idle_at : {};
+  const stale = id => Number.isSafeInteger(since) && Number.isSafeInteger(idleAt[id]) && idleAt[id] < since;
+  const ids = all.filter(id => !reported.has(id) && !resumed.has(id) && !stale(id)).slice(0, 10);
   return ids.length ? { interrupted_child_session_ids: ids, resume_operation_id: resumeOperationID(ids), resume_guidance: RESUME_GUIDANCE,
     resume_cli: 'workrelay resume-interrupted --owner <owner> --restart-id <id> --root ' + view.session_id } : {};
 }
 // Children of `root` the resume CLI already resumed (resume-after-restart.json).
 function resumedChildren(path, root) {
+  if (typeof path === 'function') { try { path = path(); } catch { path = undefined; } }
   if (!path) return new Set();
   try {
     const markers = readPrivateJSON(path, 8_000_000)?.resumed?.[root];
@@ -518,7 +535,7 @@ function summarize(type, fields) {
     case 'finished': return `Session ${name} finished (outcome: ${fields.outcome ?? 'unknown'}). Read the session for the result; runtime completion is not verified task success.`;
     case 'failed': return `Session ${name} failed. Read the session to see what happened.`;
     case 'child_failed': return `Session ${name}: ${fields.child_session_ids.length} child session${fields.child_session_ids.length === 1 ? '' : 's'} failed while the run continues.`;
-    case 'stalled': return `Session ${name} has shown no progress for ${fields.idle_minutes} minutes. Read it; consider steer or interrupt.`;
+    case 'stalled': return `Session ${name}: no new output for ${fields.idle_minutes} minutes${fields.tool_running === false ? ' and no tool call is running' : ' (a tool may be running)'}. Read it; consider steer or interrupt.`;
     case 'permission_auto_denied': return `Session ${name}: ${fields.denials.length} permission ask${fields.denials.length === 1 ? ' was' : 's were'} automatically REJECTED (${[...new Set(fields.denials.map(d => d.rule ?? d.reason))].join(', ')}). Nothing was approved; read the session.`;
     default: return `Workrelay cannot observe session ${name}.`;
   }
@@ -578,7 +595,7 @@ const BUSY = new Set(['running', 'blocked_on_permission']);
  * defaults: createDefaultTargets(...) (optional operator fallback targets).
  */
 export function createSessionNotifier({ watch, settings = {}, approvalUrl, serverId, defaults = createDefaultTargets(), clients = createClientDefaults(), statePath,
-  transport = createPinnedWebhookTransport({ timeoutMs: 10000 }), now = Date.now, log = () => {}, parkLogPath } = {}) {
+  transport = createPinnedWebhookTransport({ timeoutMs: 10000 }), now = Date.now, log = () => {}, parkLogPath, resumeStatePath, dropLogPath } = {}) {
   if (typeof watch !== 'function') throw Error('session notifier requires watch');
   const stallDefault = (settings.stall_minutes ?? 10) * MINUTE;
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
@@ -638,7 +655,15 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       configured: Boolean(target), ...(resolved.reason ? { reason: resolved.reason } : {}), ...redactTarget(target),
       stall_minutes: Math.round((t.stall_ms ?? (resolved.stall_minutes ? resolved.stall_minutes * MINUTE : stallDefault)) / MINUTE),
       registered_at: new Date(t.registered_at).toISOString(), expires_at: new Date(t.expires_at).toISOString(),
-      delivered: t.delivered ?? 0, failed: t.failed ?? 0, skipped: t.skipped ?? 0, last_delivery: t.last_delivery ?? null };
+      delivered: t.delivered ?? 0, failed: t.failed ?? 0, skipped: t.skipped ?? 0, last_delivery: t.last_delivery ?? null,
+      undelivered: undeliveredView(t) };
+  }
+  // The last important event (ask, auto-deny, finished, failed) that was given
+  // up on: re-sent (same event_id) after the next successful delivery.
+  function undeliveredView(t) {
+    const u = t?.undelivered;
+    return u ? { event: u.event.type, event_id: u.event.event_id, event_at: u.event.at ?? null, dropped_at: new Date(u.dropped_at).toISOString(),
+      reason: u.reason, ...(u.status ? { status: u.status } : {}), will_resend: 'after the next successful delivery to this target' } : null;
   }
 
   // A target is "settled" after its finished event until new work is seen.
@@ -816,7 +841,16 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     lastTest.set(key, now());
     if (lastTest.size > 1000) lastTest.delete(lastTest.keys().next().value);
     const event = testNotifyEvent({ sessionID, serverId, scope: sessionID ? 'session' : agent !== undefined ? 'agent' : 'client', ...(agent !== undefined ? { agent } : {}), now });
-    return { ...(sessionID ? { session_id: sessionID } : { client_id: clientID, ...(agent !== undefined ? { agent } : {}) }), source, ...await sendTestEvent(resolved.target, event, { transport, now }) };
+    const result = await sendTestEvent(resolved.target, event, { transport, now });
+    // The listener works again: re-send what it missed (next tick).
+    let resent = 0;
+    if (result.ok) for (const [id, t] of targets) {
+      if (!t.undelivered || !(sessionID ? id === sessionID : t.client_default && t.client_id === clientID && t.listener_agent === agent)) continue;
+      push(t, id, { event: t.undelivered.event, attempts: 0, next_at: now(), resend: true }); t.undelivered = undefined; resent++;
+    }
+    if (resent) persist();
+    return { ...(sessionID ? { session_id: sessionID } : { client_id: clientID, ...(agent !== undefined ? { agent } : {}) }), source, ...result,
+      ...(resent ? { undelivered_requeued: resent } : {}) };
   }
 
   // The delegating agent started/continued work (message/resume/steer).
@@ -831,6 +865,29 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   }
 
   const IMPORTANT = new Set(['permission_asked', 'permission_auto_denied', 'finished', 'failed']);
+  const isImportant = event => IMPORTANT.has(String(event?.type ?? '').slice('workrelay.session.'.length));
+  // Drop log: one JSON line per dropped event; no header value, URL path or body.
+  function logDrop(sessionID, t, item, reason, status) {
+    if (!dropLogPath) return;
+    let fd;
+    try {
+      if (!privateDirectory(dropLogPath)) return;
+      try { if (lstatSync(dropLogPath).size > 1048576) renameSync(dropLogPath, dropLogPath + '.1'); } catch { /* missing */ }
+      fd = openSync(dropLogPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+      writeSync(fd, JSON.stringify({ at: new Date(now()).toISOString(), session_id: sessionID, event: item.event.type, event_id: item.event.event_id,
+        important: isImportant(item.event), reason, ...(status ? { status } : {}), attempts: item.attempts ?? 0,
+        url_host: (() => { try { const r = effective(t); return r.target ? new URL(r.target.url).host : null; } catch { return null; } })() }) + '\n');
+    } catch { log('session notify drop not logged'); }
+    finally { if (fd !== undefined) closeSync(fd); }
+  }
+  // Every drop goes through here: counted, logged, and an important event is
+  // kept (the newest one per target) for a later re-send.
+  function dropped(sessionID, t, item, reason, { status, counter = 'failed' } = {}) {
+    t.outbox = (t.outbox ?? []).filter(entry => entry !== item);
+    t[counter] = (t[counter] ?? 0) + 1;
+    if (isImportant(item.event)) t.undelivered = { event: item.event, dropped_at: now(), reason, ...(status ? { status } : {}) };
+    logDrop(sessionID, t, item, reason, status);
+  }
   const readHint = sessionID => ({ tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } });
   function enqueue(t, sessionID, type, fields, { limited }) {
     const at = now();
@@ -847,7 +904,16 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     event.summary = summarize(type, event);
     event.read = readHint(sessionID);
     event = capEvent(event);
-    t.outbox = [...(t.outbox ?? []), { event, attempts: 0, next_at: at }].slice(-20);
+    push(t, sessionID, { event, attempts: 0, next_at: at });
+  }
+  // Bounded outbox (20): evict the oldest unimportant event first; an evicted
+  // important event is kept as undelivered, never lost silently.
+  function push(t, sessionID, item) {
+    t.outbox = [...(t.outbox ?? []), item];
+    while (t.outbox.length > 20) {
+      const victim = t.outbox.find(entry => !isImportant(entry.event)) ?? t.outbox[0];
+      dropped(sessionID, t, victim, 'outbox_full');
+    }
   }
   function flushDeferred(t, sessionID) {
     if (t.deferred && now() - (t.last_limited_at ?? 0) >= minInterval) { const { type, fields } = t.deferred; enqueue(t, sessionID, type, fields, { limited: true }); }
@@ -864,32 +930,41 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const resolved = effective(t);
       if (!resolved.target && INERT.has(resolved.reason)) {
         // Inert target (e.g. placeholder secrets): drop, never queue unbounded.
-        const dropped = t.outbox.filter(entry => entry.next_at <= now());
-        t.outbox = t.outbox.filter(entry => !dropped.includes(entry));
-        t.skipped = (t.skipped ?? 0) + dropped.length;
+        for (const entry of t.outbox.filter(entry => entry.next_at <= now())) dropped(sessionID, t, entry, resolved.reason, { counter: 'skipped' });
         t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok: false, error: resolved.reason };
         return;
       }
       item.attempts++;
+      const important = isImportant(item.event);
+      let status;
       if (!resolved.target) {
         // Transient (secrets file unreadable/invalid): retry with backoff so a
         // fixed file still delivers the ask/completion.
         t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok: false, error: resolved.reason ?? 'not_configured' };
       } else {
         try {
-          const status = await postNotifyEvent(resolved.target, item.event, { transport, now });
+          status = await postNotifyEvent(resolved.target, item.event, { transport, now });
           const ok = status >= 200 && status < 300;
           t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok, status };
-          if (ok || status >= 400 && status < 500 && status !== 429) {
-            t.outbox = t.outbox.filter(entry => entry !== item); t[ok ? 'delivered' : 'failed'] = (t[ok ? 'delivered' : 'failed'] ?? 0) + 1; continue;
+          if (ok) {
+            t.outbox = t.outbox.filter(entry => entry !== item); t.delivered = (t.delivered ?? 0) + 1;
+            if (t.undelivered?.event.event_id === item.event.event_id) t.undelivered = undefined;
+            // The listener is back: re-send the last given-up important event.
+            if (t.undelivered && !t.outbox.some(entry => entry.event.event_id === t.undelivered.event.event_id)) {
+              push(t, sessionID, { event: t.undelivered.event, attempts: 0, next_at: now(), resend: true }); t.undelivered = undefined;
+            }
+            continue;
           }
+          // A rotated or briefly missing listener credential/route (401/403/
+          // 404/408) is retried for important events; other 4xx are final.
+          const retryable = status === 429 || important && [401, 403, 404, 408].includes(status);
+          if (status >= 400 && status < 500 && !retryable) { dropped(sessionID, t, item, `http_${status}`, { status }); continue; }
         } catch (error) {
           t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok: false, error: error?.data?.reason ?? 'network_error' };
         }
       }
-      // Asks and completion retry for ~25 minutes; other events 3 times.
-      const important = IMPORTANT.has(item.event.type.slice('workrelay.session.'.length));
-      if (item.attempts >= (important ? 10 : 3)) { t.outbox = t.outbox.filter(entry => entry !== item); t.failed = (t.failed ?? 0) + 1; }
+      // Asks and completion retry 10 times (~22 minutes); other events 3 times.
+      if (item.attempts >= (important ? 10 : 3)) dropped(sessionID, t, item, 'retries_exhausted', { ...(status ? { status } : {}) });
       else item.next_at = now() + Math.min(30000 * item.attempts, 5 * MINUTE);
     }
   }
@@ -972,7 +1047,15 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       t.signature = signature; t.last_progress_at = at; t.stall_sent = false;
       if (t.deferred?.type === 'stalled') t.deferred = undefined; // progress resumed
     }
+    // A running tool call is activity: its session's update time does not
+    // move during a long call (M3).
+    if (view.tool_running === true) { t.last_progress_at = at; t.stall_sent = false; if (t.deferred?.type === 'stalled') t.deferred = undefined; }
     const busy = BUSY.has(view.aggregate_status) || view.root_active === true || view.running_children > 0 || (view.pending ?? []).length > 0;
+    // Idle on two consecutive observations, or quiet for IDLE_CONFIRM_MS:
+    // a harness result delivery re-wakes the root seconds after a child stops.
+    t.idle_streak = busy ? 0 : (t.idle_streak ?? 0) + 1;
+    const quiet = quietSince(view);
+    const idleConfirmed = t.idle_streak >= 2 || (quiet > 0 && at - quiet >= IDLE_CONFIRM_MS);
     if (busy) {
       // A new run (also one started outside workrelay) re-opens completion.
       if (t.finished_sent) { t.finished_sent = false; t.failed_children = []; }
@@ -981,16 +1064,19 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     // 2) Completion: the tree was busy since registration/arming and is now
     // not. A truncated tree (unknown aggregate) counts when the root is not
     // running and no visible child is running.
-    if (!busy && t.saw_work && !t.finished_sent) {
+    if (!busy && t.saw_work && !t.finished_sent && idleConfirmed) {
       // Interrupted children: once each (a child seen running/finished again
       // since is forgotten, so a later re-interruption is reported again).
       const tree = new Set(Array.isArray(view.tree_session_ids) ? view.tree_session_ids : []);
       const nowInterrupted = new Set(Array.isArray(view.interrupted_children) ? view.interrupted_children : []);
       const reported = new Set((t.interrupted_reported ?? []).filter(id => !tree.has(id) || nowInterrupted.has(id)));
-      const interrupted = interruptedFields(view, { reported, resumed: resumedChildren(settings.resume_state_file, sessionID) });
+      // Interruptions from before this run was armed (or before the previous
+      // finished event) were old news when the run started (M1).
+      const interrupted = interruptedFields(view, { reported, resumed: resumedChildren(settings.resume_state_file ?? resumeStatePath, sessionID),
+        since: t.armed_at ?? t.finished_at });
       for (const id of interrupted.interrupted_child_session_ids ?? []) reported.add(id);
       t.interrupted_reported = [...reported].slice(-200);
-      t.finished_sent = true; t.saw_work = false; t.armed_at = undefined; t.deferred = undefined;
+      t.finished_sent = true; t.saw_work = false; t.armed_at = undefined; t.deferred = undefined; t.finished_at = at;
       enqueue(t, sessionID, view.runtime_status === 'failed' ? 'failed' : 'finished', { ...base, outcome: view.runtime_status, task_outcome: view.task_outcome,
         ...((view.failed_children ?? []).length ? { failed_child_session_ids: view.failed_children.slice(0, 10) } : {}),
         ...interrupted,
@@ -1006,10 +1092,11 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     }
     // 4) Stall: running (not waiting on a human) with no observed progress.
     const stallMs = t.stall_ms ?? stallDefault;
-    if (busy && !(view.pending ?? []).length && !t.stall_sent && at - (t.last_progress_at ?? at) >= stallMs) {
+    if (busy && !(view.pending ?? []).length && view.tool_running !== true && !t.stall_sent && at - (t.last_progress_at ?? at) >= stallMs) {
       t.stall_sent = true;
       enqueue(t, sessionID, 'stalled', { ...base, idle_minutes: Math.floor((at - t.last_progress_at) / MINUTE),
-        guidance: 'No observed progress. Read the session; consider steer or interrupt.' }, { limited: true });
+        tool_running: view.tool_running === false ? false : null,
+        guidance: 'No new output observed. Read the session; consider steer or interrupt.' }, { limited: true });
     }
     flushDeferred(t, sessionID);
   }
@@ -1033,7 +1120,12 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     } finally { running = false; }
   }
   let timer;
-  return { set, clear, get, status, test, attachDefault, armed, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
+  const undelivered = sessionID => undeliveredView(targets.get(sessionID));
+  // Sessions whose listener is this client's (agent's) own default and that
+  // hold an undelivered important event (bounded).
+  const undeliveredFor = (clientID, agent) => [...targets].filter(([, t]) => t.undelivered && t.client_default && t.client_id === clientID && t.listener_agent === agent)
+    .slice(-10).map(([id, t]) => ({ session_id: id, ...undeliveredView(t) }));
+  return { set, clear, get, status, test, attachDefault, armed, undelivered, undeliveredFor, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
     size: () => targets.size,
     start() { if (!timer) { timer = setInterval(() => { void tick().catch(() => {}); }, settings.poll_interval_ms ?? 30000); timer.unref?.(); } },
     stop() { clearInterval(timer); timer = undefined; } };

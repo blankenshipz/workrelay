@@ -180,7 +180,14 @@ function projection(session, active = false, taskOutcome = unreadableOutcome(`${
 }
 
 const sessionMeta = session => ({ directory: typeof session?.location?.directory === 'string' ? session.location.directory : null,
-  updated: Math.max(0, ...[session?.time?.updated, session?.time?.created, session?.time?.idle].filter(value => Number.isSafeInteger(value))) });
+  updated: Math.max(0, ...[session?.time?.updated, session?.time?.created, session?.time?.idle].filter(value => Number.isSafeInteger(value))),
+  idle: Number.isSafeInteger(session?.time?.idle) ? session.time.idle : null });
+
+// True when a page of messages (newest first) holds a tool part that is still
+// running: a long tool call does not move the session's time.updated, so it is
+// activity the update times cannot show.
+export const toolRunningIn = messages => (Array.isArray(messages) ? messages : []).some(message => message?.type === 'assistant' &&
+  Array.isArray(message.content) && message.content.slice(0, 200).some(part => part?.type === 'tool' && part.state?.status === 'running'));
 
 // Short operator-facing preview of one native tool input: the most telling
 // field only, redacted and truncated. Never the tool output.
@@ -405,6 +412,16 @@ export function createManagedReader(expected, readBinding, { loadService = path 
         const failedChildren = tree.children.filter(child => child.status === 'failed').map(child => child.session_id).slice(0, 10);
         const interruptedChildren = tree.children.filter(child => child.status === 'interrupted').map(child => child.session_id).slice(0, 10);
         const outcome = await taskOutcomeFor(session);
+        // Running sessions only (root first, at most 5): is a tool call in
+        // progress? null when a read fails (unknown, not "no").
+        let toolRunning = false;
+        for (const id of [...(rootActive ? [session.id] : []), ...tree.children.filter(child => child.status === 'running').map(child => child.session_id)].slice(0, 5)) {
+          try {
+            const page = (await nativeJSON(`/api/session/${id}/message?` + new URLSearchParams({ limit: '3', order: 'desc' }), 2000000))?.data;
+            if (!Array.isArray(page)) { toolRunning = null; continue; }
+            if (toolRunningIn(page)) { toolRunning = true; break; }
+          } catch { toolRunning = null; }
+        }
         stillBound();
         return { session_id: session.id, title: managedText(session.title, 120).text, directory: session.location.directory,
           project_id: typeof session.projectID === 'string' && session.projectID.length <= 160 ? 'project_' + createHash('sha256').update(session.projectID).digest('hex') : null,
@@ -412,6 +429,10 @@ export function createManagedReader(expected, readBinding, { loadService = path 
           last_activity_at: Math.max(0, ...[...tree.meta.values()].map(item => item.updated)),
           idle_at: Number.isSafeInteger(session.time?.idle) ? session.time.idle : null,
           running_children: fields.children.running_count, failed_children: failedChildren, interrupted_children: interruptedChildren,
+          // When each interrupted child went idle (the interruption), so stale
+          // interruptions from before a target was armed are not re-reported.
+          interrupted_idle_at: Object.fromEntries(interruptedChildren.map(id => [id, tree.meta.get(id)?.idle ?? null])),
+          tool_running: toolRunning,
           // Every session ID in the watched tree (root first, bounded by the
           // walk: depth 3, 25 children) for notifier membership checks.
           tree_session_ids: [session.id, ...tree.children.map(child => child.session_id)],

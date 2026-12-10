@@ -218,6 +218,8 @@ class ResumeAfterRestartTest(unittest.TestCase):
             self.children, self.posts, self.owners, self.fail_posts = children, [], owners or {}, fail_posts
 
         def request(self, method, path, body=None):
+            if method == "GET" and path == "/api/session/active":
+                return {"data": getattr(self, "active", {})}
             if method == "GET" and path.startswith("/api/session/"):
                 sid = path.rsplit("/", 1)[1]
                 return {"data": {"id": sid, "metadata": {"agentComputerBridge": "k-" + sid,
@@ -304,8 +306,9 @@ class ResumeAfterRestartTest(unittest.TestCase):
             newer = resume_interrupted_roots(client, ["ses_root1"], state, restart_id="r3")
             self.assertEqual((newer[0]["status"], newer[0]["interrupted_children"]), ("resumed", ["ses_c4"]))
             self.assertNotIn("ses_c1", client.posts[-1][1]["text"])
-            # The old child ran again and was re-interrupted: resumed again.
-            client.children["ses_root1"][0]["time"] = {"updated": 10}
+            # The old child ran again and was re-interrupted: resumed again
+            # (keyed on time.idle, the interruption itself).
+            client.children["ses_root1"][0]["time"] = {"idle": 10, "updated": 10}
             state_data = json.loads(state.read_text())
             self.assertEqual(state_data["resumed"]["ses_root1"], {"ses_c1": None, "ses_c4": None})
             state_data["resumed"]["ses_root1"]["ses_c1"] = 5
@@ -339,6 +342,8 @@ class ResumeScopeAndManagedTest(unittest.TestCase):
             error = self.fail.get((method, path.split("?")[0] if "?" not in path else path))
             if error is not None:
                 raise error
+            if method == "GET" and path == "/api/session/active":
+                return {"data": {}}
             if method == "GET" and path.startswith("/api/session/"):
                 return {"data": self.sessions.get(path.rsplit("/", 1)[1])}
             if method == "GET":
@@ -397,6 +402,90 @@ class ResumeScopeAndManagedTest(unittest.TestCase):
         self.assertEqual((out[0]["status"], out[0]["denial_code"]), ("admission_denied", "ATTESTATION_FAILED"))
         self.assertEqual(seen, [("ses_m1", self.managed["ses_m1"])])
         self.assertEqual(client.posts, [])
+
+
+
+class ResumeSkipsRunningWorkTest(unittest.TestCase):
+    """0.6.2 (H1): the Dec 7 probe sequence. A child is interrupted, the root
+    re-dispatches it on its own, and a later restart id must not prompt."""
+
+    def setUp(self):
+        self.root, self.child = "ses_root1", "ses_c1"
+        self.session = {"id": self.root, "metadata": {"agentComputerBridge": "k", "agentComputerBridgeOwner": "alice"},
+                        "time": {"idle": 1000}}
+        # 22:41:44 child idle with outcome interrupted.
+        self.child_row = {"id": self.child, "parentID": self.root, "outcome": "interrupted",
+                          "time": {"idle": 2000, "updated": 2000}}
+        self.active, self.posts = {}, []
+        test = self
+
+        class Client:
+            def request(self, method, path, body=None):
+                if method == "GET" and path == "/api/session/active":
+                    return {"data": test.active}
+                if method == "GET" and path == f"/api/session/{test.root}":
+                    return {"data": test.session}
+                if method == "GET":
+                    return {"data": [test.child_row]}
+                test.posts.append((path, body))
+                return {"data": {"id": body["id"]}}
+        self.client = Client()
+
+    def resume(self, state, restart):
+        from workrelay.supervision import resume_interrupted_roots
+        return resume_interrupted_roots(self.client, [self.root], state, restart_id=restart, owner="alice")[0]
+
+    def test_dec7_sequence_second_restart_does_not_prompt(self):
+        from workrelay.cli import resume_exit_code
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "r.json"
+            self.assertEqual(self.resume(state, "0411")["status"], "resumed")
+            self.assertEqual(json.loads(state.read_text())["resumed"][self.root][self.child], 2000, "marker = time.idle")
+            # The root re-dispatches the child on its own: both run; the
+            # child's outcome stays "interrupted" and time.updated moves on.
+            self.session["time"] = {"idle": 10**15}  # resume consumed
+            self.active.update({self.root: {"type": "running"}, self.child: {"type": "running"}})
+            self.child_row["time"] = {"idle": 2000, "updated": 3000}
+            out = self.resume(state, "0411b")
+            self.assertEqual(out["status"], "root_running")
+            # Root idle again, child still running.
+            del self.active[self.root]
+            out = self.resume(state, "0411c")
+            self.assertEqual((out["status"], out["running_children"]), ("children_running", [self.child]))
+            # Child not listed as running (e.g. a stale read) but the same
+            # interruption: the idle-keyed marker still holds.
+            self.active.clear()
+            self.child_row["time"] = {"idle": 2000, "updated": 4000}
+            self.assertEqual(self.resume(state, "0411d")["status"], "already_resumed")
+            self.assertEqual(len(self.posts), 1, "one prompt for one interruption")
+            self.assertEqual(resume_exit_code([{"status": s} for s in ("root_running", "children_running", "resume_pending")]), 0)
+            # A real re-interruption (new idle) is resumed again.
+            self.child_row["time"] = {"idle": 5000, "updated": 5000}
+            self.assertEqual(self.resume(state, "0412")["status"], "resumed")
+            self.assertEqual(len(self.posts), 2)
+
+    def test_unconsumed_resume_message_blocks_another(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "r.json"
+            self.assertEqual(self.resume(state, "a")["status"], "resumed")
+            # The root has not run since (idle predates the send) and a NEW
+            # child was interrupted meanwhile: still nothing sent.
+            self.child_row.update(id="ses_c2", time={"idle": 9000})
+            self.assertEqual(self.resume(state, "b")["status"], "resume_pending")
+            self.session["time"] = {}
+            self.assertEqual(self.resume(state, "c")["status"], "resume_pending")
+            self.session["time"] = {"idle": 10**15}
+            self.assertEqual(self.resume(state, "d")["status"], "resumed")
+            self.assertEqual(len(self.posts), 2)
+
+    def test_active_unreadable_sends_nothing(self):
+        from workrelay.cli import resume_exit_code
+        self.active = None
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.resume(Path(tmp) / "r.json", "a")
+        self.assertEqual(out["status"], "active_failed")
+        self.assertEqual(self.posts, [])
+        self.assertEqual(resume_exit_code([out]), 5)
 
 
 if __name__ == "__main__":
