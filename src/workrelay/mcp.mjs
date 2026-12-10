@@ -305,6 +305,11 @@ export function safeControlFailure(value) {
   if (value?.denial_stage === 'receipt_unverified' && value?.code === 'CONTROL_AUTHORIZATION_OR_VALIDATION_DENIED' && value?.effect === 'not_established' && value?.replay_permitted === false && value?.phase === undefined && CONTROL_DENIAL_CODES.includes(value?.denial_code)) Object.assign(output, {denial_stage:'receipt_unverified',...controlDenialFields({...value,denied_at_ms:null})});
   return output;
 }
+const LEGACY_REASONS = Object.freeze(['session_relocated']);
+// Legacy workrelay_start runs have no progress notifications and are bound to
+// one workspace; agents should use workrelay_server_start where available.
+const PREFER_SERVER_START = Object.freeze({ tool: 'workrelay_server_start', arguments: ['project', 'agent', 'text'],
+  reason: 'workrelay_server_start runs in any allowed project or worktree, returns session_id/status/queued_behind and attaches progress notifications; legacy workrelay_start does neither.' });
 function bridge(config, command, input) {
   return new Promise((done, reject) => {
     const args = ['-m', 'workrelay.cli', '--config', config.bridge_config,
@@ -327,7 +332,9 @@ function bridge(config, command, input) {
       clearTimeout(timer);
       try {
         const value = JSON.parse(code === 0 ? output : error);
-        done(code === 0 ? value : command === 'managed-control' ? safeControlFailure(value) : { error: value.error ?? 'local adapter denied request' });
+        done(code === 0 ? value : command === 'managed-control' ? safeControlFailure(value) : { error: value.error ?? 'local adapter denied request',
+          // Closed legacy reasons only (H2); never free-form CLI text.
+          ...(LEGACY_REASONS.includes(value.reason) ? { reason: value.reason } : {}) });
       } catch { done({ error: 'local adapter unavailable' }); }
     });
     child.stdin.end(command === 'managed-control' ? JSON.stringify(input) : input.text ?? '');
@@ -483,6 +490,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
     register(`workrelay_${name}`, {
       title: `Workrelay ${name}`,
        description: name === 'discover' ? 'First call: show permitted projects, your owned runs and explicitly enrolled read-only sessions. No IDs required. Returns usable action arguments, bounded pages and empty-state guidance; never lists global sessions or agent definitions.' :
+         name === 'start' && managedReader ? 'Legacy single-workspace start (no progress notifications). Prefer workrelay_server_start {project, agent, text}: it works in any allowed project or worktree and attaches notifications. Use this only when told to.' :
          name === 'cancel' ? 'Interrupt only the owned root session; descendants are not canceled.' :
         name === 'result' ? 'Read the owned task lifecycle and evidence, not a verified final answer or transcript.' :
         name === 'enrolled_result' ? 'Read only a locally granted existing session by opaque grant ID; cannot respond, adopt or cancel it.' :
@@ -494,6 +502,8 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
         const output = name === 'profile' ? { owner: config.owner, next_action: { tool: 'workrelay_discover', arguments: {} }, capabilities: ['discover', 'start', 'status', 'result', 'enrolled_result', 'respond', 'cancel'],
           limitation: 'Result is bounded/redacted read-only evidence; descendants remain active on cancel.' } :
           await invoke(config, name, input);
+        if (managedReader && name === 'start' && output && typeof output === 'object') output.prefer = PREFER_SERVER_START;
+        if (output?.reason === 'session_relocated') output.guidance = 'The session moved outside this workspace\'s git worktrees, so this legacy tool cannot reach it. Use workrelay_server_read/workrelay_server_interrupt with its session_id if it is in an allowed project, or ask the operator.';
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output,
           isError: Boolean(output.error) };
       } catch { return { isError: true, content: [{ type: 'text', text: 'local adapter unavailable' }] }; }

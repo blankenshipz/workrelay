@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 import secrets
 
-from .supervision import (SupervisionError, owned_result, enrolled_result,
+from .supervision import (SupervisionError, relocated_to_worktree, relocation_error, owned_result, enrolled_result,
                           enrollment_row, grant_enrollment, revoke_enrollment, _enrolled)
 
 
@@ -347,8 +347,15 @@ def owned_session(client, sid, key, owner, directory):
     if session is None:
         return None
     require(session.get("id") == sid and session.get("metadata", {}).get("agentComputerBridge") == key and
-            session.get("metadata", {}).get("agentComputerBridgeOwner") == owner and
-            session.get("location", {}).get("directory") == str(directory), "session ownership mismatch")
+            session.get("metadata", {}).get("agentComputerBridgeOwner") == owner, "session ownership mismatch")
+    current = session.get("location", {}).get("directory")
+    if current != str(directory):
+        # Fable dec8 tools H2: the session followed its work into another
+        # worktree of the same repository. Anything else stays refused, with
+        # a distinct reason instead of a generic mismatch. Paths never printed.
+        if not relocated_to_worktree(str(directory), current):
+            raise relocation_error()
+        session = {**session, "_relocated": True}
     return session
 
 
@@ -781,6 +788,8 @@ def main(argv=None):
                 print(json.dumps(owned_result(client, row, config["authorized_owner"], directory)))
             elif args.command == "status":
                 result = public(row, session)
+                if session.get("_relocated"):
+                    result["relocated"] = True
                 result["prompt_observed"] = prompt_exists(client, row[1], row[2])
                 if row[5] == "submitting" and result["prompt_observed"] and result["phase"] == "submitting":
                     result["phase"] = "submitted_observed"
@@ -847,11 +856,13 @@ def main(argv=None):
                 reply = client.request("POST", f"/api/session/{row[1]}/interrupt?resume=false")
                 if reply and reply.get("interrupted") is False and removed_queued:
                     db.execute("UPDATE tasks SET phase='canceled_queued' WHERE task_key=?", (key,))
-                    print(json.dumps({"key": key, "session": row[1], "phase": "canceled_queued"}))
+                    print(json.dumps({"key": key, "session": row[1], "phase": "canceled_queued",
+                                      **({"relocated": True} if session.get("_relocated") else {})}))
                     return 0
                 require(reply and reply.get("interrupted") is True, "interrupt not acknowledged; inspect and retry")
                 db.execute("UPDATE tasks SET phase='interrupt_acknowledged' WHERE task_key=?", (key,))
-                print(json.dumps({"key": key, "session": row[1], "phase": "interrupt_acknowledged"}))
+                print(json.dumps({"key": key, "session": row[1], "phase": "interrupt_acknowledged",
+                                  **({"relocated": True} if session.get("_relocated") else {})}))
         return 0
     except (BridgeError, SupervisionError, KeyError, ValueError, sqlite3.Error) as exc:
         # Never print raw provider errors, URLs, tokens, workspace paths or task text.

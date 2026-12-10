@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { createManagedReader } from './managed_server.mjs';
+import { legacyDirectoryOK } from './legacy_location.mjs';
 import { readManagedCapability } from './mcp.mjs';
 
 const rootRoutes = new Set(['/api/plugin', '/api/integration/openai', '/api/provider/openai', '/api/integration/anthropic', '/api/provider/anthropic', '/api/model']);
@@ -222,7 +223,7 @@ async function resumableRoot(config, sid, endpoint, headers, { scoped = false } 
   let session;
   try { session = (await boundedJSON(found))?.data; } catch { throw new GuardServiceError(); }
   if (session?.id !== sid || session.parentID) return false;
-  if (legacyOK) return session.location?.directory === config.directory &&
+  if (legacyOK) return legacyDirectoryOK(config.directory, session.location?.directory) &&
     session.metadata?.agentComputerBridge === legacy[0] && session.metadata?.agentComputerBridgeOwner === legacy[5] ? session : false;
   return session.metadata?.workrelayBinding === managed[0] && session.metadata?.workrelayOperation === managed[1] &&
     (!scoped || managedDirectoryAllowed(config, session)) ? session : false;
@@ -345,7 +346,7 @@ async function allow(input, config, endpoint, headers) {
   if (found.status === 404) return input.method === 'GET' && !tail && input.body === null;
   if (!found.ok) return false;
   const session = (await boundedJSON(found))?.data;
-  if (session?.id !== sid || session?.location?.directory !== config.directory ||
+  if (session?.id !== sid || !legacyDirectoryOK(config.directory, session?.location?.directory) ||
       session?.metadata?.agentComputerBridge !== key ||
       session?.metadata?.agentComputerBridgeOwner !== owner) return false;
   if (!tail) return input.method === 'GET' && input.body === null;

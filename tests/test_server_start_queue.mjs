@@ -66,6 +66,7 @@ async function setup(t, { notify = true, harness = false } = {}) {
   const gateway = createGateway(config, { testIssuer: true,
     invoke: async (_config, _command, input) => {
       invoked.push(input);
+      if (native.legacyReply && input.key) return native.legacyReply(input);
       if (input.action === 'create') {
         const id = created(input.operation_id);
         const prior = receipts.get('c:' + input.operation_id);
@@ -367,4 +368,20 @@ test('start: a replayed call does not re-arm the notifier (L1)', async t => {
   assert.equal(fresh.session_id, first.session_id);
   const rearmed = JSON.parse(await fs.readFile(statePath, 'utf8')).targets[first.session_id];
   assert.ok(rearmed.armed_at > armed.armed_at);
+});
+
+test('legacy workrelay_start steers to workrelay_server_start; session_relocated is forwarded with guidance (H2)', async t => {
+  const { call, native } = await setup(t);
+  native.legacyReply = input => input.text ? { key: input.key, session: 'ses_bridge_' + 'a'.repeat(32), phase: 'running', owner: 'alice' }
+    : { error: "session moved outside this project's worktrees", reason: 'session_relocated' };
+  const { result, tools } = await call('workrelay_start', { key: 'legacy-1', text: 'do it' });
+  assert.equal(result.isError, false);
+  assert.equal(result.structuredContent.prefer.tool, 'workrelay_server_start');
+  assert.deepEqual(result.structuredContent.prefer.arguments, ['project', 'agent', 'text']);
+  assert.match(tools.find(tool => tool.name === 'workrelay_start').description, /Prefer workrelay_server_start/);
+  const status = (await call('workrelay_status', { key: 'legacy-1' })).result;
+  assert.equal(status.isError, true);
+  assert.equal(status.structuredContent.reason, 'session_relocated');
+  assert.match(status.structuredContent.guidance, /workrelay_server_read/);
+  assert.equal(status.structuredContent.prefer, undefined);
 });

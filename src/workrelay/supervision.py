@@ -13,8 +13,10 @@ permission resources/metadata and provider errors are deliberately omitted.
 Redaction is defense in depth, not a guarantee for arbitrary secrets in prose.
 """
 
+import os
 import re
 import secrets
+import subprocess
 import json
 import time
 from pathlib import Path
@@ -41,14 +43,57 @@ def _identity(sid, owner, workspace):
     return workspace
 
 
-def _session(client, sid, workspace):
+def project_worktrees(workspace):
+    """Directories of every git worktree of the repository at `workspace`
+    (main and linked), from `git worktree list --porcelain`. Empty on error."""
+    try:
+        out = subprocess.run(["git", "-C", workspace, "worktree", "list", "--porcelain"],
+                             capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL,
+                             env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/"),
+                                  "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if out.returncode != 0:
+        return set()
+    return {line[len("worktree "):] for line in out.stdout.splitlines() if line.startswith("worktree /")}
+
+
+def relocated_to_worktree(workspace, directory):
+    """True when a legacy session's current directory is another worktree of
+    the ledger workspace's repository (Fable dec8 tools H2). An unrelated
+    directory never qualifies."""
+    if not isinstance(directory, str) or not isinstance(workspace, str) or directory == workspace:
+        return False
+    if not os.path.isabs(directory) or os.path.normpath(directory) != directory:
+        return False
+    try:
+        if os.path.islink(directory) or not os.path.isdir(directory) or os.path.realpath(directory) != directory:
+            return False
+    except OSError:
+        return False
+    trees = project_worktrees(workspace)
+    return workspace in trees and directory in trees
+
+
+def relocation_error(message="session moved outside this project's worktrees"):
+    error = SupervisionError(message)
+    error.transport_reason = "session_relocated"
+    return error
+
+
+def _session(client, sid, workspace, allow_worktree=False):
     envelope = client.request("GET", f"/api/session/{sid}")
     data = envelope.get("data") if isinstance(envelope, dict) else None
     _require(isinstance(data, dict), "session missing or stale")
-    _require(data.get("id") == sid and
-             isinstance(data.get("location"), dict) and
-             data["location"].get("directory") == workspace,
+    _require(data.get("id") == sid and isinstance(data.get("location"), dict),
              "session identity or workspace mismatch")
+    directory = data["location"].get("directory")
+    if directory != workspace:
+        if not allow_worktree:
+            raise SupervisionError("session identity or workspace mismatch")
+        if not relocated_to_worktree(workspace, directory):
+            raise relocation_error()
+        data = {**data, "_relocated": True}
     return data
 
 
@@ -59,7 +104,9 @@ def _owned(client, row, authorized_owner, workspace):
     workspace = _identity(sid, authorized_owner, workspace)
     _require(owner == authorized_owner and directory == workspace,
              "task owner or workspace mismatch")
-    data = _session(client, sid, workspace)
+    # A legacy ledger task may follow its session into another worktree of
+    # the same repository; key/owner metadata and the exact id still bind it.
+    data = _session(client, sid, workspace, allow_worktree=True)
     metadata = data.get("metadata")
     _require(isinstance(metadata, dict) and
              metadata.get("agentComputerBridge") == key and
@@ -170,7 +217,8 @@ def owned_result(client, row, authorized_owner, workspace, **bounds):
     session = _owned(client, row, authorized_owner, workspace)
     result = _observe(client, session, row[5], **bounds)
     _owned(client, row, authorized_owner, workspace)  # detect stale ownership during read
-    return {**result, "key": row[0], "owner": authorized_owner, "access": "owned"}
+    return {**result, "key": row[0], "owner": authorized_owner, "access": "owned",
+            **({"relocated": True} if session.get("_relocated") else {})}
 
 
 def _enrollment_table(db):
