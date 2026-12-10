@@ -34,9 +34,8 @@ def storage_bytes(db):
     total = 0
     wal = 0
     for suffix in ("", "-wal", "-shm"):
-        path = Path(str(base) + suffix)
-        if path.exists() or path.is_symlink():
-            entry = path.lstat()
+        entry = lstat_present(Path(str(base) + suffix))
+        if entry is not None:
             require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
                     not entry.st_mode & 0o077)
             total += entry.st_size
@@ -48,6 +47,19 @@ def storage_bytes(db):
 def require(ok):
     if not ok:
         raise ValueError("private issuer storage unavailable")
+
+
+def lstat_present(path):
+    """lstat, or None when the file does not exist (or vanished meanwhile).
+
+    SQLite deletes -wal/-shm when the last connection closes. Another issuer
+    process can do that between an exists() and an lstat(); that is absence,
+    not a storage failure (it surfaced as a 500 on a concurrent refresh).
+    """
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
 
 
 def connect(directory):
@@ -72,8 +84,8 @@ def connect(directory):
                 not node.st_mode & 0o022)
     path = root / "issuer.sqlite"
     def check_file(file):
-        if file.exists() or file.is_symlink():
-            entry = file.lstat()
+        entry = lstat_present(file)
+        if entry is not None:
             require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
                     not entry.st_mode & 0o077)
     for name in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
@@ -261,6 +273,35 @@ def execute(db, command, now=None):
     return answer
 
 
+TRANSIENT_ATTEMPTS = 3
+
+
+def run(directory, command, attempts=TRANSIENT_ATTEMPTS, sleep=time.sleep):
+    """connect + execute, retrying only transient SQLite contention.
+
+    execute() runs in one IMMEDIATE transaction and rolls back on any error, so
+    a failed attempt changed nothing and retrying it cannot consume a refresh
+    token twice. Policy/validation failures (ValueError) are never retried.
+    """
+    for attempt in range(attempts):
+        db = None
+        try:
+            db = connect(directory)
+            answer = execute(db, command)
+        except (sqlite3.OperationalError, FileNotFoundError):
+            if attempt + 1 == attempts:
+                raise
+            sleep(0.05 * (attempt + 1))
+            continue
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except sqlite3.Error:
+                    pass  # committed already: never retry (would replay a consume)
+        return answer
+
+
 def main():
     try:
         require(len(sys.argv) == 2)
@@ -269,11 +310,7 @@ def main():
         text = raw.decode("utf-8")
         command, end = json.JSONDecoder().raw_decode(text)
         require(end == len(text))  # one complete framed command, no trailing data
-        db = connect(sys.argv[1])
-        try:
-            answer = execute(db, command)
-        finally:
-            db.close()
+        answer = run(sys.argv[1], command)
         print(json.dumps(answer, separators=(",", ":")))
         return 0
     except Exception:
