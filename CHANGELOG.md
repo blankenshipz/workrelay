@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-10
 
 Fixes from the Dec 8 Fable gateway review (H1, M1, M2, L1).
 
