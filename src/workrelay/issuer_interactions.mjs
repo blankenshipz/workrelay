@@ -1,6 +1,6 @@
 // Unmounted local human interaction handler. The caller must mount this BEFORE
 // provider.callback(), enforce its public-origin/proxy boundary, and serve HTTPS.
-import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { openSync, closeSync, readFileSync, readSync, writeFileSync, lstatSync, fstatSync, realpathSync,
   linkSync, unlinkSync, fsyncSync, constants } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -13,10 +13,22 @@ import { CHATGPT_CIMD_ID, renewGrantExpiry } from './issuer_policy.mjs';
 const COOKIE = '__Host-workrelay-flow';
 const WINDOW_MS = 300000;
 const MAX_CSRF = 128;
-// Operator sign-in/decision nonces have their own budget (rows `op_*`), so a
-// flood of OAuth interaction GETs cannot exhaust operator sign-in, nor the reverse.
+// Operator pages (public and loopback, each separately) have their own request
+// admission and nonce budget, apart from OAuth login/consent and each other:
+// - Sign-in form nonces are stateless (HMAC over flow id, expiry and the flow
+//   cookie, key kept in the private database) and one-time via a spent marker
+//   written only by a POST, so an anonymous GET writes nothing, needs no
+//   budget and is not rate limited: a local GET flood cannot lock the
+//   operator out of the sign-in page.
+// - Decision/refresh nonces exist only for a signed-in operator: 64 live rows
+//   per site (`op_*` public, `lo_*` loopback).
+// - A request carrying a live operator session is admitted on that session's
+//   own budget, never the shared per-IP/global one.
 const MAX_OPERATOR_CSRF = 64;
-const OPERATOR_CSRF_ROWS = "uid LIKE 'op\\_%' ESCAPE '\\'";
+const OPERATOR_PREFIX = Object.freeze({ public: 'op_', loopback: 'lo_' });
+const operatorRows = prefix => `uid LIKE '${prefix.replace('_', '\\_')}%' ESCAPE '\\'`;
+const OPERATOR_CSRF_ROWS = `(${operatorRows('op_')} OR ${operatorRows('lo_')})`;
+const SIGNIN_FLOW = /^in_([A-Za-z0-9_-]{32})$/;
 // Loopback operator sign-in is never hard-locked (any local process could keep
 // the operator out). After `free` attempts within 15 minutes each further
 // attempt waits base * 2^n ms (capped) before the password is checked.
@@ -313,39 +325,47 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   db.exec('CREATE TABLE IF NOT EXISTS admission (subject TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL); PRAGMA max_page_count=64');
   db.exec('CREATE TABLE IF NOT EXISTS operator_session (token TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
   db.exec('CREATE TABLE IF NOT EXISTS operator_session_start (token TEXT PRIMARY KEY, started INTEGER NOT NULL)');
+  db.exec('CREATE TABLE IF NOT EXISTS operator_spent (flow TEXT PRIMARY KEY, expires INTEGER NOT NULL)');
+  db.exec('CREATE TABLE IF NOT EXISTS operator_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL)');
+  db.prepare('INSERT OR IGNORE INTO operator_key(id,key) VALUES(1,?)').run(randomBytes(32).toString('base64url'));
+  const signinKey = Buffer.from(db.prepare('SELECT key FROM operator_key WHERE id=1').get().key, 'base64url');
   assertState();
   function bounded() {
     const pages = db.prepare('PRAGMA page_count').get().page_count;
     const pageSize = db.prepare('PRAGMA page_size').get().page_size;
     return pages * pageSize <= MAX_DB_BYTES && privateFile(dbPath).size <= MAX_DB_BYTES;
   }
-  const csrfRows = operator => `SELECT COUNT(*) AS count FROM csrf WHERE ${operator ? '' : 'NOT '}${OPERATOR_CSRF_ROWS}`;
-  const csrfBudget = operator => operator ? MAX_OPERATOR_CSRF : MAX_CSRF;
-  function admit(req, scope = 'oauth') {
+  const oauthRows = `SELECT COUNT(*) AS count FROM csrf WHERE NOT ${OPERATOR_CSRF_ROWS}`;
+  // scope: 'oauth', or an operator site ('public' | 'loopback'), optionally
+  // with the digest of a live operator session (its own budget).
+  function admit(req, scope = 'oauth', session = '') {
     // Never trust caller-controlled X-Forwarded-For. At a loopback TLS proxy
     // every remote caller shares its proxy IP, intentionally failing closed.
-    // OAuth interactions and the operator page have separate request budgets.
-    const operator = scope === 'operator';
+    // OAuth interactions and each operator page have separate request budgets.
+    const operator = scope !== 'oauth';
     const method = req.method === 'GET' ? 'get' : 'post';
-    const prefix = operator ? `op:${method}` : method;
+    const prefix = operator ? `${scope === 'loopback' ? 'lo' : 'op'}:${method}` : method;
     const ip = typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.length <= 128
       ? req.socket.remoteAddress : 'unknown';
-    const subjects = [[`${prefix}:global`, method === 'get' ? 80 : 300],
-      [`${prefix}:ip:${digest(ip)}`, method === 'get' ? 40 : 120]];
+    const subjects = session ? [[`${prefix}:session:${session}`, method === 'get' ? 80 : 120]] :
+      [[`${prefix}:global`, method === 'get' ? 80 : 300], [`${prefix}:ip:${digest(ip)}`, method === 'get' ? 40 : 120]];
     try {
       db.exec('BEGIN IMMEDIATE');
       const now = Date.now();
       db.prepare('DELETE FROM csrf WHERE expires<=? OR used=1').run(now);
       db.prepare('DELETE FROM admission WHERE expires<=?').run(now);
       db.prepare('DELETE FROM attempts WHERE until<=? AND locked<=?').run(now, now);
+      db.prepare('DELETE FROM operator_spent WHERE expires<=?').run(now);
       const rows = subjects.map(([subject]) => db.prepare('SELECT count,expires FROM admission WHERE subject=?').get(subject));
       const pending = subjects.map(([, limit], index) => ({
         count: rows[index]?.expires > now ? rows[index].count + 1 : 1, limit }));
       if (pending.some(({ count, limit }) => count > limit)) { db.exec('COMMIT'); return 429; }
-      if (method === 'get' && db.prepare(csrfRows(operator)).get().count >= csrfBudget(operator)) {
+      if (!operator && method === 'get' && db.prepare(oauthRows).get().count >= MAX_CSRF) {
         db.exec('COMMIT'); return 503;
       }
-      if (db.prepare('SELECT COUNT(*) AS count FROM admission').get().count >= 128 || !bounded()) {
+      // The 128-row admission cap bounds OAuth subjects; operator subjects are
+      // per site, per session or per IP and bounded by the size check alone.
+      if (!operator && db.prepare('SELECT COUNT(*) AS count FROM admission').get().count >= 128 || !bounded()) {
         db.exec('COMMIT'); return 503;
       }
       subjects.forEach(([subject], index) => db.prepare('INSERT INTO admission(subject,count,expires) VALUES(?,?,?) ON CONFLICT(subject) DO UPDATE SET count=excluded.count,expires=excluded.expires')
@@ -432,24 +452,52 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   };
   // One-time CSRF nonce bound to a random flow ID and either the pre-login
   // flow cookie or the authenticated operator session (never the OAuth flow).
-  function issueOperatorCsrf(binding) {
-    const flow = 'op_' + randomBytes(24).toString('base64url'), nonce = randomBytes(32).toString('base64url');
+  const siteKey = site => site?.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie ? 'loopback' : 'public';
+  function issueOperatorCsrf(binding, site) {
+    const prefix = OPERATOR_PREFIX[siteKey(site)];
+    const flow = prefix + randomBytes(24).toString('base64url'), nonce = randomBytes(32).toString('base64url');
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('DELETE FROM csrf WHERE expires<=? OR used=1').run(Date.now());
-      if (db.prepare(csrfRows(true)).get().count >= MAX_OPERATOR_CSRF || !bounded()) { db.exec('COMMIT'); return null; }
+      if (db.prepare(`SELECT COUNT(*) AS count FROM csrf WHERE ${operatorRows(prefix)}`).get().count >= MAX_OPERATOR_CSRF || !bounded()) { db.exec('COMMIT'); return null; }
       db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)').run(flow, digest(JSON.stringify([flow, binding, nonce])), Date.now() + WINDOW_MS);
       db.exec('COMMIT'); return { flow, nonce };
     } catch { try { db.exec('ROLLBACK'); } catch { /* unavailable */ } return null; }
   }
-  function consumeOperatorCsrf(flow, binding, token) {
-    if (!/^op_[A-Za-z0-9_-]{32}$/.test(flow ?? '') || !/^[A-Za-z0-9_-]{43}$/.test(token ?? '')) return false;
+  function consumeOperatorCsrf(flow, binding, token, site) {
+    const prefix = OPERATOR_PREFIX[siteKey(site)];
+    if (typeof flow !== 'string' || !flow.startsWith(prefix) || !/^[A-Za-z0-9_-]{32}$/.test(flow.slice(3)) ||
+        !/^[A-Za-z0-9_-]{43}$/.test(token ?? '')) return false;
     db.exec('BEGIN IMMEDIATE');
     try {
       const row = db.prepare('SELECT bound,expires,used FROM csrf WHERE uid=?').get(flow);
       const valid = row && !row.used && row.expires >= Date.now() && same(row.bound, digest(JSON.stringify([flow, binding, token])));
       if (valid) db.prepare('UPDATE csrf SET used=1 WHERE uid=?').run(flow);
       db.exec('COMMIT'); return Boolean(valid);
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  // Stateless sign-in nonce: flow `in_` + base64url(6-byte expiry ms, 18
+  // random bytes); nonce = HMAC(key, site, flow, flow cookie). No row is
+  // written until a POST spends it.
+  const signinMac = (site, flow, cookie) => createHmac('sha256', signinKey)
+    .update(JSON.stringify(['operator-signin', siteKey(site), flow, cookie])).digest('base64url');
+  function issueSigninCsrf(site, cookie) {
+    const raw = Buffer.alloc(24);
+    raw.writeUIntBE(Date.now() + WINDOW_MS, 0, 6);
+    randomBytes(18).copy(raw, 6);
+    const flow = 'in_' + raw.toString('base64url');
+    return { flow, nonce: signinMac(site, flow, cookie) };
+  }
+  function consumeSigninCsrf(flow, cookie, token, site) {
+    const match = SIGNIN_FLOW.exec(flow ?? '');
+    if (!match || !/^[A-Za-z0-9_-]{43}$/.test(token ?? '') || !cookie) return false;
+    const expires = Buffer.from(match[1], 'base64url').readUIntBE(0, 6), now = Date.now();
+    if (!(expires > now && expires <= now + WINDOW_MS) || !same(signinMac(site, flow, cookie), token)) return false;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!bounded()) { db.exec('COMMIT'); return false; }
+      const fresh = db.prepare('INSERT OR IGNORE INTO operator_spent(flow,expires) VALUES(?,?)').run(digest(flow), expires).changes === 1;
+      db.exec('COMMIT'); return fresh;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   function operatorSession(token) {
@@ -472,7 +520,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   const page = (title, content) => `<!doctype html><html lang="en"><meta charset="utf-8"><title>${escaped(title)}</title><h1>${escaped(title)}</h1>${content}</html>`;
   async function operatorList(res, token, notice = '', site) {
     const liveLink = site?.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie;
-    const csrf = issueOperatorCsrf('operator:' + digest(token));
+    const csrf = issueOperatorCsrf('operator:' + digest(token), site);
     if (!csrf) { send(res, 503); return true; }
     let listing;
     try { listing = await operatorApprovals.list(); } catch { listing = null; }
@@ -502,23 +550,24 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     if (req.method !== 'GET' && req.method !== 'POST') { send(res, 405); return true; }
     if (!operatorApprovals) { send(res, 404); return true; }
     assertState();
-    const admitted = admit(req, 'operator');
-    if (admitted !== 200) { send(res, admitted); return true; }
     if (req.method === 'GET') {
+      // Anonymous sign-in page: no row written, no budget, no rate limit.
       const cookie = randomBytes(32).toString('base64url');
-      const csrf = issueOperatorCsrf('login:' + cookie);
-      if (!csrf) { send(res, 503); return true; }
+      const csrf = issueSigninCsrf(site, cookie);
       res.setHeader('set-cookie', `${site.flowCookie}=${cookie}; ${site.attributes}; Max-Age=300`);
       send(res, 200, page('Workrelay operator sign-in', `<p>Sign in as the local Workrelay operator to review pending agent permission requests.</p><form method="post" action="${OPERATOR_PATH}"><input type="hidden" name="flow" value="${escaped(csrf.flow)}"><input type="hidden" name="csrf" value="${escaped(csrf.nonce)}"><label>Password <input name="password" type="password" required autocomplete="current-password"></label><button type="submit">Sign in</button></form>`));
       return true;
     }
+    const sessionToken = cookieValue(req, site.sessionCookie);
+    const admitted = admit(req, siteKey(site), operatorSession(sessionToken) ? digest(sessionToken) : '');
+    if (admitted !== 200) { send(res, admitted); return true; }
     if (req.headers.origin !== site.origin) { send(res, 403); return true; }
     let fields;
     try { fields = await body(req, ['flow', 'csrf', 'password', 'session_id', 'permission_id', 'decision']); } catch { send(res, 403); return true; }
     if (fields.has('password')) {
       if (['session_id', 'permission_id', 'decision'].some(key => fields.has(key))) { send(res, 403); return true; }
       const cookie = cookieValue(req, site.flowCookie);
-      if (!cookie || !consumeOperatorCsrf(fields.get('flow'), 'login:' + cookie, fields.get('csrf'))) { send(res, 403); return true; }
+      if (!cookie || !consumeSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
       // Loopback: exponential delay, never a hard lock, and its attempts do not
@@ -542,7 +591,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     const refresh = !fields.has('decision') && !fields.has('session_id') && !fields.has('permission_id');
     if (!refresh && (!/^ses[A-Za-z0-9_-]{1,160}$/.test(sessionID ?? '') || !/^per[A-Za-z0-9_-]{1,160}$/.test(permissionID ?? '') ||
         !['once', 'always', 'reject'].includes(decision))) { send(res, 403); return true; }
-    if (!operatorSession(token) || !consumeOperatorCsrf(fields.get('flow'), 'operator:' + digest(token), fields.get('csrf'))) { send(res, 403); return true; }
+    if (!operatorSession(token) || !consumeOperatorCsrf(fields.get('flow'), 'operator:' + digest(token), fields.get('csrf'), site)) { send(res, 403); return true; }
     if (refresh) return operatorList(res, token, '', site);
     let notice;
     const listener = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie ? 'loopback' : 'public';
@@ -592,7 +641,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         try {
           db.exec('BEGIN IMMEDIATE');
           db.prepare('DELETE FROM csrf WHERE expires<=? OR used=1').run(Date.now());
-          if (db.prepare(csrfRows(false)).get().count >= MAX_CSRF || !bounded()) {
+          if (db.prepare(oauthRows).get().count >= MAX_CSRF || !bounded()) {
             db.exec('COMMIT'); send(res, 503); return true;
           }
           db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0) ON CONFLICT(uid) DO UPDATE SET bound=excluded.bound,expires=excluded.expires,used=0')

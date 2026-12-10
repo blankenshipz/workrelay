@@ -299,13 +299,67 @@ test('loopback operator sign-in: exponential delay instead of a hard lock, separ
   const insert = db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)');
   for (let i = 0; i < 128; i++) insert.run(`oauthuid${i}`, 'x', Date.now() + 300000);
   assert.equal((await call(operatorPort)).status, 200, 'operator GET unaffected by a full OAuth CSRF table');
-  // ...and the operator budget is its own: 64 live op_ nonces -> 503.
-  const live = db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").get().n;
-  for (let i = live; i < 64; i++) insert.run(`op_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
-  assert.equal((await call(operatorPort)).status, 503, 'operator budget exhausted');
-  db.prepare("DELETE FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").run();
-  assert.equal((await call(operatorPort)).status, 200);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'oauthuid%'").get().n, 128, 'OAuth rows untouched');
+});
+
+test('fw10 M6: local GET floods and the public page budget cannot lock the loopback operator out', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const gateway = createGateway(validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }),
+  { loopbackSignInDelay: { free: 3, baseMs: 1, maxMs: 1 }, operatorSleep: async () => {} });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  if (!gateway.operatorServer.listening) await new Promise(resolve => gateway.operatorServer.once('listening', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const local = `http://127.0.0.1:${operatorPort}`;
+  const db = new DatabaseSync(join(directory, 'interactions.sqlite'));
+  t.after(() => db.close());
+  const rows = () => db.prepare('SELECT COUNT(*) AS n FROM csrf').get().n + db.prepare('SELECT COUNT(*) AS n FROM admission').get().n;
+  // The operator opens the sign-in form first...
+  const form = await call(operatorPort);
+  assert.equal(form.status, 200);
+  assert.match(tokens(form.text).flow, /^in_/);
+  const flowCookie = [form.headers['set-cookie']].flat()[0].split(';')[0].split('=')[1];
+  // ...then another local process floods GETs (0.7.0: 429 after 40, 503 after 64 nonces).
+  const before = rows();
+  const statuses = [];
+  for (let n = 0; n < 200; n += 20)
+    statuses.push(...(await Promise.all(Array.from({ length: 20 }, () => call(operatorPort)))).map(r => r.status));
+  assert.deepEqual([...new Set(statuses)], [200], 'anonymous sign-in GETs are never refused');
+  assert.equal(rows(), before, 'an anonymous GET writes no nonce or admission row');
+  // The operator's earlier form still works, once.
+  const signin = fields => call(operatorPort, { method: 'POST', body: new URLSearchParams(fields).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: `workrelay-operator-flow=${flowCookie}` } });
+  const ok = await signin({ ...tokens(form.text), password });
+  assert.equal(ok.status, 200);
+  assert.match(ok.text, /Workrelay pending permissions/);
+  assert.equal((await signin({ ...tokens(form.text), password })).status, 403, 'a sign-in nonce is single-use');
+  const forged = { ...tokens(form.text) }; forged.csrf = forged.csrf.slice(0, -1) + (forged.csrf.endsWith('A') ? 'B' : 'A');
+  assert.equal((await signin({ ...forged, password })).status, 403, 'a forged sign-in nonce is refused');
+  const session = [ok.headers['set-cookie']].flat().find(c => c.startsWith('workrelay-operator-session=')).split(';')[0];
+  const page = tokens(ok.text);
+  assert.match(page.flow, /^lo_/, 'loopback decision nonces have their own prefix');
+  // The public page's nonce budget (op_) is full: the loopback page is unaffected.
+  const insert = db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)');
+  for (let i = 0; i < 64; i++) insert.run(`op_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
+  // Exhaust the shared anonymous POST budget from "another process".
+  for (let i = 0; i < 125; i++) await call(operatorPort, { method: 'POST', body: 'flow=x&csrf=y',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local } });
+  assert.equal((await call(operatorPort, { method: 'POST', body: 'flow=x&csrf=y',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local } })).status, 429, 'anonymous POSTs are limited');
+  // The signed-in operator is admitted on the session's own budget.
+  const refreshed = await call(operatorPort, { method: 'POST', body: new URLSearchParams(page).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
+  assert.equal(refreshed.status, 200, 'session-admitted refresh despite the anonymous flood and a full public budget');
+  // Its own budget (64 lo_ rows) is separate and still enforced.
+  const live = db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'lo\\_%' ESCAPE '\\'").get().n;
+  // +1: the nonce this POST spends is freed before the new one is issued.
+  for (let i = live; i < 65; i++) insert.run(`lo_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
+  const full = await call(operatorPort, { method: 'POST', body: new URLSearchParams(tokens(refreshed.text)).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
+  assert.equal(full.status, 503, 'loopback decision budget exhausted');
+  assert.equal((await call(operatorPort)).status, 200, 'sign-in page still served');
 });
 
 test('operator approve/deny decisions are audited to tool-audit.jsonl without secrets (L1)', async t => {
