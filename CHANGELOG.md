@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 - 2026-12-10
 
 Fixes from the Dec 10 Fable review of 0.7.0 (M1-M6 and Lows).
 
