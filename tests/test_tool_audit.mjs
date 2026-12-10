@@ -171,3 +171,12 @@ test('gateway appends one audit line per tool call through the real MCP path; au
     assert.deepEqual(await readdir(shared), []);
   } finally { await new Promise(resolve => issuerServer.close(resolve)); }
 });
+
+test('operator decision entries carry only validated ids and closed values', async t => {
+  const { operatorDecisionEntry } = await import('../src/workrelay/tool_audit.mjs');
+  const now = () => Date.UTC(2026, 11, 10);
+  assert.deepEqual(operatorDecisionEntry({ session_id: 'ses_abc', permission_id: 'per_xyz', decision: 'always', listener: 'loopback', outcome: 'replied', now }),
+    { ts: '2026-12-10T00:00:00.000Z', event: 'operator_decision', session_id: 'ses_abc', permission_id: 'per_xyz', decision: 'always', listener: 'loopback', outcome: 'replied' });
+  const hostile = operatorDecisionEntry({ session_id: 'ses x; rm -rf', permission_id: 'secret-token', decision: 'yes', listener: 'evil', outcome: 'whatever', password: 'p', csrf: 'c', now });
+  assert.deepEqual(hostile, { ts: '2026-12-10T00:00:00.000Z', event: 'operator_decision', session_id: null, permission_id: null, decision: null, listener: null, outcome: 'error' });
+});

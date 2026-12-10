@@ -895,6 +895,7 @@ export function createGateway(rawConfig, options = {}) {
   const operatorApprovals = approvals ? {
     list: () => operatorReader('pending_permissions', { directories: approvalDirectories() }, operatorClaims()),
     reply: input => operatorReader('permission_reply', { ...input, directories: approvalDirectories() }, operatorClaims()),
+    ...(audit ? { recordDecision: details => audit.recordOperatorDecision(details) } : {}),
     // Shared 3s cache so several open live-view tabs cost one native scan.
     ...(localOperatorPort ? { activity: () => {
       if (activityCache && Date.now() - activityCache.at < 3000) return activityCache.promise;

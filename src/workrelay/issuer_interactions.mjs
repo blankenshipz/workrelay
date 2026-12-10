@@ -490,6 +490,14 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     send(res, 200, page('Workrelay pending permissions', `${notice ? `<p><strong>${escaped(notice)}</strong></p>` : ''}${operatorApprovals.activity && liveLink ? '<p><a href="/operator/activity">Live activity view</a></p>' : ''}<p>Requests are untrusted agent-generated text. Command previews are redacted and may be truncated. Each page action is single-use; the operator session expires after five minutes${liveLink ? ' (an open live activity view renews it, up to two hours after sign-in; use its Sign out button when done)' : ''}.</p>${rows}<form method="post" action="${OPERATOR_PATH}">${hidden}<button type="submit">Refresh</button></form>`));
     return true;
   }
+  // L1: every operator approve/deny attempt that reached permission_reply is
+  // audited (ids, decision, listener, closed outcome). Never alters the reply.
+  function auditDecision(sessionID, permissionID, decision, listener, result, failed = false) {
+    try {
+      operatorApprovals?.recordDecision?.({ session_id: sessionID, permission_id: permissionID, decision, listener,
+        outcome: failed ? 'error' : result?.replied ? 'replied' : result?.reason === 'stale_session_stopped' ? 'stale_session_stopped' : 'not_pending' });
+    } catch { /* audit is best effort */ }
+  }
   async function operatorHandle(req, res, site) {
     if (req.method !== 'GET' && req.method !== 'POST') { send(res, 405); return true; }
     if (!operatorApprovals) { send(res, 404); return true; }
@@ -537,12 +545,17 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     if (!operatorSession(token) || !consumeOperatorCsrf(fields.get('flow'), 'operator:' + digest(token), fields.get('csrf'))) { send(res, 403); return true; }
     if (refresh) return operatorList(res, token, '', site);
     let notice;
+    const listener = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie ? 'loopback' : 'public';
     try {
       const result = await operatorApprovals.reply({ session_id: sessionID, permission_id: permissionID, decision });
+      auditDecision(sessionID, permissionID, decision, listener, result);
       notice = result?.replied ? `Recorded "${decision}" for ${permissionID}.` :
         result?.reason === 'stale_session_stopped' ? `${permissionID} belongs to a stopped session; approval would resume nothing, so it was not sent. Dismiss (deny) it instead.` :
         `${permissionID} is no longer pending; nothing was changed.`;
-    } catch { notice = `Could not record a decision for ${permissionID}; it was not approved by this page.`; }
+    } catch {
+      auditDecision(sessionID, permissionID, decision, listener, null, true);
+      notice = `Could not record a decision for ${permissionID}; it was not approved by this page.`;
+    }
     return operatorList(res, token, notice, site);
   }
   async function operatorEntry(req, res, site) {
@@ -733,9 +746,13 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     let notice;
     try {
       const result = await operatorApprovals.reply({ session_id: sessionID, permission_id: permissionID, decision });
+      auditDecision(sessionID, permissionID, decision, 'loopback_activity', result);
       notice = result?.replied ? `Recorded "${decision}" for ${permissionID}.` :
         result?.reason === 'stale_session_stopped' ? `${permissionID} belongs to a stopped session; not sent.` : `${permissionID} is no longer pending; nothing changed.`;
-    } catch { notice = `Could not record a decision for ${permissionID}.`; }
+    } catch {
+      auditDecision(sessionID, permissionID, decision, 'loopback_activity', null, true);
+      notice = `Could not record a decision for ${permissionID}.`;
+    }
     sendJSON(res, 200, { notice });
     return true;
   }

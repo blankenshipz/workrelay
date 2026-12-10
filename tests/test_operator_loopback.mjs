@@ -307,3 +307,38 @@ test('loopback operator sign-in: exponential delay instead of a hard lock, separ
   assert.equal((await call(operatorPort)).status, 200);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'oauthuid%'").get().n, 128, 'OAuth rows untouched');
 });
+
+test('operator approve/deny decisions are audited to tool-audit.jsonl without secrets (L1)', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const gateway = await start(t, validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }));
+  const local = `http://127.0.0.1:${operatorPort}`;
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const page = await call(operatorPort);
+  const flowCookie = [page.headers['set-cookie']].flat()[0].split(';')[0];
+  const form = (fields, cookie) => call(operatorPort, { method: 'POST', body: new URLSearchParams(fields).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie } });
+  const signedIn = await form({ ...tokens(page.text), password }, flowCookie);
+  assert.equal(signedIn.status, 200);
+  const session = [signedIn.headers['set-cookie']].flat().find(c => c.startsWith('workrelay-operator-session=')).split(';')[0];
+  const decided = await form({ ...tokens(signedIn.text), session_id: 'ses_audit1', permission_id: 'per_audit1', decision: 'always' }, session);
+  assert.equal(decided.status, 200);
+  const live = await call(operatorPort, { path: '/operator/activity', headers: { cookie: session } });
+  const csrf = /const csrf = "([a-f0-9]{64})"/.exec(live.text)[1];
+  const reply = await call(operatorPort, { path: '/operator/activity/reply', method: 'POST',
+    body: new URLSearchParams({ csrf, session_id: 'ses_audit2', permission_id: 'per_audit2', decision: 'reject' }).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
+  assert.equal(reply.status, 200);
+  // Rejected before reaching permission_reply (bad CSRF): not a decision, not audited.
+  await form({ flow: 'op_' + 'x'.repeat(32), csrf: 'y'.repeat(43), session_id: 'ses_audit3', permission_id: 'per_audit3', decision: 'once' }, session);
+  const text = await fs.readFile(join(directory, 'tool-audit.jsonl'), 'utf8');
+  const decisions = text.trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event === 'operator_decision');
+  // The fixture has no native server, so replies fail closed: outcome "error".
+  assert.deepEqual(decisions.map(({ ts, ...rest }) => rest), [
+    { event: 'operator_decision', session_id: 'ses_audit1', permission_id: 'per_audit1', decision: 'always', listener: 'loopback', outcome: 'error' },
+    { event: 'operator_decision', session_id: 'ses_audit2', permission_id: 'per_audit2', decision: 'reject', listener: 'loopback_activity', outcome: 'error' },
+  ]);
+  for (const secret of [password, session.split('=')[1], csrf, flowCookie.split('=')[1]]) assert.ok(!text.includes(secret), 'no secret values');
+  assert.equal((await fs.stat(join(directory, 'tool-audit.jsonl'))).mode & 0o777, 0o600);
+});
