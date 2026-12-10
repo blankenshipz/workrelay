@@ -947,7 +947,9 @@ export function createGateway(rawConfig, options = {}) {
     issuerInteraction = createLocalInteractions({ provider: issuerProvider,
       directory: config.issuer_state_dir, origin: config.public_origin,
       clientId: settings.clientId, resource: `${config.public_origin}/mcp`,
-      captureConsent: (req, res) => captureOrigin?.(req, res, 'consent'), operatorApprovals });
+      captureConsent: (req, res) => captureOrigin?.(req, res, 'consent'), operatorApprovals,
+      ...(options.loopbackSignInDelay ? { loopbackSignInDelay: options.loopbackSignInDelay } : {}),
+      ...(options.operatorSleep ? { sleep: options.operatorSleep } : {}) });
   }
   // Chain/grant expiry warning (self-hosted only). Operator channels: the
   // operator_approvals notify command/webhook, and any session_notify default

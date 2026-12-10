@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from 'node:http';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import argon2 from 'argon2';
+import { DatabaseSync } from 'node:sqlite';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
 import { createGateway, validateConfig } from '../src/workrelay/mcp.mjs';
 import { issuerChainExpiry } from '../src/workrelay/oidc_adapter.mjs';
@@ -252,4 +253,57 @@ test('gateway expiry watch without an operator notify target logs only, and real
   // Empty private store: the real metadata query answers, with no active chain.
   assert.deepEqual(await issuerChainExpiry(directory), { refresh_expires: null, grant_expires: null });
   assert.equal(await gateway.expiryWatch.check(), null);
+});
+
+test('loopback operator sign-in: exponential delay instead of a hard lock, separate from the account lock and OAuth CSRF budget', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const slept = [];
+  const gateway = createGateway(validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }),
+  { loopbackSignInDelay: { free: 3, baseMs: 1000, maxMs: 8000 }, operatorSleep: async ms => { slept.push(ms); } });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  if (!gateway.operatorServer.listening) await new Promise(resolve => gateway.operatorServer.once('listening', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const local = `http://127.0.0.1:${operatorPort}`;
+  async function attempt(secret, { port = operatorPort, originHeader = local, cookieName = 'workrelay-operator-flow' } = {}) {
+    const page = await call(port);
+    if (page.status !== 200) return page;
+    const flowCookie = [page.headers['set-cookie']].flat()[0].split(';')[0].split('=')[1];
+    return call(port, { method: 'POST', body: new URLSearchParams({ ...tokens(page.text), password: secret }).toString(),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin: originHeader, cookie: `${cookieName}=${flowCookie}` } });
+  }
+  // Another local process hammers the loopback sign-in with wrong passwords.
+  for (let i = 0; i < 8; i++) assert.equal((await attempt('wrong password from another process')).status, 403, `attempt ${i}`);
+  assert.deepEqual(slept, [1000, 2000, 4000, 8000, 8000], 'first 3 free, then doubling up to the cap');
+  // Never 429: the operator still signs in (after the capped delay).
+  const ok = await attempt(password);
+  assert.equal(ok.status, 200);
+  assert.match(ok.text, /Workrelay pending permissions/);
+  assert.equal(slept.at(-1), 8000);
+  // A successful sign-in clears the loopback counter.
+  slept.length = 0;
+  assert.equal((await attempt('wrong again')).status, 403);
+  assert.deepEqual(slept, []);
+  // Loopback failures did not touch the account lock used by OAuth and the public page.
+  const db = new DatabaseSync(join(directory, 'interactions.sqlite'));
+  t.after(() => db.close());
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE account='person1'").get().n, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE account='person1' AND locked>0").get().n, 0);
+  // (The account hard lock used by OAuth login and the public page is covered
+  // in test_issuer_interactions.mjs; the public page needs public-proxy mode.)
+  assert.equal((await attempt(password)).status, 200, 'loopback sign-in still available');
+
+  // Separate CSRF budgets: OAuth interaction nonces filling their 128 rows do not block operator sign-in.
+  const insert = db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)');
+  for (let i = 0; i < 128; i++) insert.run(`oauthuid${i}`, 'x', Date.now() + 300000);
+  assert.equal((await call(operatorPort)).status, 200, 'operator GET unaffected by a full OAuth CSRF table');
+  // ...and the operator budget is its own: 64 live op_ nonces -> 503.
+  const live = db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").get().n;
+  for (let i = live; i < 64; i++) insert.run(`op_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
+  assert.equal((await call(operatorPort)).status, 503, 'operator budget exhausted');
+  db.prepare("DELETE FROM csrf WHERE uid LIKE 'op\\_%' ESCAPE '\\'").run();
+  assert.equal((await call(operatorPort)).status, 200);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM csrf WHERE uid LIKE 'oauthuid%'").get().n, 128, 'OAuth rows untouched');
 });
