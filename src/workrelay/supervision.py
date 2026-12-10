@@ -354,17 +354,28 @@ def already_resumed(state, root, child):
     return marker is None or current is None or current <= marker
 
 
-def pending_resume(state, root, session):
+# A recorded resume send older than this that the root still has not consumed
+# is treated as lost (e.g. accepted, then a second restart before the root ran):
+# the root is no longer ``resume_pending`` and is resumed again.
+RESUME_PENDING_LIMIT_SECONDS = 900
+
+
+def pending_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
     """True when an earlier resume message to ``root`` has not been consumed
     yet: a recorded send (``sent_at``, local ms before the POST) and no root
     drain has ended since (``time.idle`` older than the send, or absent). Only
-    records with ``sent_at`` (0.6.2+) count; older records cannot be judged."""
+    records with ``sent_at`` (0.6.2+) count; older records cannot be judged.
+    A send older than ``limit_seconds`` (at ``now_ms``, default the current
+    time) no longer counts as pending: the root is resumed again."""
     last = None
     for key, record in state.get("sent", {}).items():
         if (isinstance(key, str) and key.endswith(":" + root) and isinstance(record, dict) and
                 type(record.get("sent_at")) is int):
             last = record["sent_at"] if last is None else max(last, record["sent_at"])
     if last is None:
+        return False
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if now_ms - last > limit_seconds * 1000:
         return False
     idle = _child_idle(session) if isinstance(session, dict) else None
     return idle is None or idle < last
@@ -401,7 +412,8 @@ def resume_message_id(restart_id, root):
 # allowed (control() would refuse it too); nothing is sent.
 # root_running: the root is running now (/api/session/active); a resume would
 # queue behind it and land late. resume_pending: an earlier resume message to
-# this root has not been consumed yet. children_running: every interrupted
+# this root has not been consumed yet (within RESUME_PENDING_LIMIT_SECONDS of
+# the send). children_running: every interrupted
 # child is running again (re-dispatched; its outcome is stale until it idles).
 RESUME_OK = frozenset({"resumed", "already_sent", "already_resumed", "no_interrupted_children", "not_owned",
                        "not_found", "out_of_scope", "root_running", "resume_pending", "children_running"})
@@ -431,7 +443,8 @@ def _root_owned(data, root, owner, managed=None):
 
 
 def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=None, text=RESUME_TEXT,
-                             managed_roots=None, admit=None, in_scope=None):
+                             managed_roots=None, admit=None, in_scope=None,
+                             pending_limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
     """After a restart, send ONE resume message to each root with interrupted children.
 
     Only children that are interrupted now AND were not already resumed (by
@@ -455,7 +468,9 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
     ``/api/session/active`` (read once per root) are never prompted about: a
     running root -> ``root_running``; a running child keeps its stale
     ``interrupted`` outcome but is not named. A probed root with an earlier
-    resume it has not consumed yet -> ``resume_pending``.
+    resume it has not consumed yet -> ``resume_pending``, for at most
+    ``pending_limit_seconds`` after that send; past it the send is treated as
+    lost and the root is resumed again.
     Returns one result per root: resumed | already_sent | already_resumed
     | no_interrupted_children | children_running | root_running | resume_pending
     | not_owned | not_found | out_of_scope | probe_failed | active_failed | list_failed | admission_denied | send_failed
@@ -522,7 +537,8 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
             if _running(active, root):
                 results.append({"session": root, "status": "root_running", **kind})
                 continue
-            if session is not None and pending_resume(state, root, session):
+            if session is not None and pending_resume(state, root, session,
+                                                          limit_seconds=pending_limit_seconds):
                 results.append({"session": root, "status": "resume_pending", **kind})
                 continue
             try:

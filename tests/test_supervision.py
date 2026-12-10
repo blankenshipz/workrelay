@@ -478,6 +478,43 @@ class ResumeSkipsRunningWorkTest(unittest.TestCase):
             self.assertEqual(self.resume(state, "d")["status"], "resumed")
             self.assertEqual(len(self.posts), 2)
 
+    def test_unconsumed_resume_expires_after_limit(self):
+        """M3: an accepted resume the root never ran (e.g. a second restart
+        before it started) stops counting as pending after the limit."""
+        from unittest import mock
+        from workrelay import supervision
+        clock = [1_000_000.0]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(supervision.time, "time", lambda: clock[0]):
+            state = Path(tmp) / "r.json"
+            self.assertEqual(self.resume(state, "a")["status"], "resumed")
+            self.child_row.update(id="ses_c2", time={"idle": 9000})
+            limit = supervision.RESUME_PENDING_LIMIT_SECONDS
+            self.assertEqual(limit, 900)
+            clock[0] += limit  # exactly at the limit: still pending
+            self.assertEqual(self.resume(state, "b")["status"], "resume_pending")
+            clock[0] += 1
+            self.assertEqual(self.resume(state, "c")["status"], "resumed")
+            self.assertEqual(len(self.posts), 2)
+            # The new send is pending again (fresh sent_at), then expires again.
+            self.child_row.update(id="ses_c3", time={"idle": 9500})
+            self.assertEqual(self.resume(state, "d")["status"], "resume_pending")
+            # Overridable limit.
+            from workrelay.supervision import resume_interrupted_roots
+            clock[0] += 61
+            out = resume_interrupted_roots(self.client, [self.root], state, restart_id="e", owner="alice",
+                                           pending_limit_seconds=60)[0]
+            self.assertEqual(out["status"], "resumed")
+            self.assertEqual(len(self.posts), 3)
+
+    def test_pending_resume_limit_unit(self):
+        from workrelay.supervision import pending_resume
+        state = {"sent": {"a:ses_root1": {"sent_at": 5_000_000}}}
+        session = {"time": {"idle": 1000}}
+        self.assertTrue(pending_resume(state, "ses_root1", session, now_ms=5_000_000 + 900_000))
+        self.assertFalse(pending_resume(state, "ses_root1", session, now_ms=5_000_000 + 900_001))
+        self.assertFalse(pending_resume(state, "ses_root1", session, now_ms=5_000_000 + 2000, limit_seconds=1))
+        self.assertFalse(pending_resume(state, "ses_root1", {"time": {"idle": 6_000_000}}, now_ms=5_000_001))
+
     def test_active_unreadable_sends_nothing(self):
         from workrelay.cli import resume_exit_code
         self.active = None
