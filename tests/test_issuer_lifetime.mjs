@@ -120,7 +120,7 @@ test('actual provider: a refreshing chain slides past 14 days and stops at the a
   assert.equal(capped.body.error, 'invalid_grant');
 });
 
-test('expiry watch logs one line and alerts once per expiry, without token values', async () => {
+test('expiry watch logs one line and alerts once per band, without token values', async () => {
   let now = 1_800_000_000_000;
   let answer = { refresh_expires: now / 1000 + 10 * DAY, grant_expires: now / 1000 + 80 * DAY };
   const lines = [], alerts = [];
@@ -135,16 +135,23 @@ test('expiry watch logs one line and alerts once per expiry, without token value
   assert.equal(event.hours_left, 48);
   assert.equal(event.expires_at, new Date(answer.refresh_expires * 1000).toISOString());
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^issuer expiry warning: refresh_chain expires_at=\S+ hours_left=48;/);
+  assert.match(lines[0], /^issuer expiry warning: refresh_chain expires_at=\S+ hours_left=48 band=72h;/);
+  assert.equal(event.band, '72h');
+  assert.equal(event.expired, false);
   assert.equal(alerts.length, 1);
   now += 3600 * 1000;
   assert.equal(await watch.check(), null, 'same expiry is not re-announced');
   assert.equal(lines.length, 1);
-  // A rotation slides the chain out of the window; the grant then dominates.
+  // A rotation slides the chain out of the window but the grant dominates in
+  // the same band: the same chain is not re-announced.
   answer = { refresh_expires: now / 1000 + 14 * DAY, grant_expires: now / 1000 + 50 * 3600 };
+  assert.equal(await watch.check(), null);
+  // The grant reaches the 24 h band: announced once.
+  now += 30 * 3600 * 1000;
   const grantEvent = await watch.check();
   assert.equal(grantEvent.kind, 'grant');
-  assert.equal(grantEvent.hours_left, 50);
+  assert.equal(grantEvent.hours_left, 20);
+  assert.equal(grantEvent.band, '24h');
   assert.equal(lines.length, 2);
   // Healthy again, then nearing again: announced afresh.
   answer = { refresh_expires: now / 1000 + 14 * DAY, grant_expires: now / 1000 + 80 * DAY };
@@ -162,6 +169,56 @@ test('expiry watch logs one line and alerts once per expiry, without token value
   const failing = createExpiryWatch({ query: async () => { throw Error('private issuer storage unavailable'); }, warnSeconds: 3600, log: line => logOnly.push(line) });
   assert.equal(await failing.check(), null);
   assert.equal(logOnly.length, 1);
+});
+
+test('expiry watch tolerates store jitter: one alert per chain and band, then one "expired" (fw10 M2)', async () => {
+  let now = 1_800_000_000_000;
+  const sec = () => Math.floor(now / 1000);
+  const capAt = sec() + 70 * 3600; // a capped chain: head expiry = grant expiry, +-1 s per rotation
+  let answer;
+  const lines = [], alerts = [];
+  const watch = createExpiryWatch({ query: async () => answer, warnSeconds: 72 * 3600, now: () => now,
+    log: line => lines.push(line), alert: event => alerts.push(event) });
+  // Rotating every 5 minutes for the whole window, the store's own clock puts
+  // the head one second either side of the grant; kinds trade places too.
+  for (let tick = 0; sec() < capAt - 60; tick++) {
+    const jitter = tick % 3 === 0 ? 1 : tick % 3 === 1 ? -1 : 0;
+    answer = { refresh_expires: capAt + jitter, grant_expires: capAt, chain: 'aa11' };
+    await watch.check();
+    now += 300 * 1000;
+  }
+  assert.deepEqual(alerts.map(event => event.band), ['72h', '24h', '1h'], 'one alert per band, not per expiry second');
+  assert.equal(lines.length, 3);
+  // The chain expires and the store stops listing it: one "expired" message.
+  now = (capAt + 5) * 1000;
+  answer = { refresh_expires: null, grant_expires: null, chain: null };
+  const expired = await watch.check();
+  assert.equal(expired.expired, true);
+  assert.equal(expired.band, 'expired');
+  assert.equal(expired.hours_left, 0);
+  assert.match(expired.summary, /expired at/);
+  assert.match(lines.at(-1), /^issuer expiry warning: (grant|refresh_chain) expired_at=/);
+  now += 3600 * 1000;
+  assert.equal(await watch.check(), null, 'expired is sent once');
+  assert.equal(alerts.length, 4);
+  // A re-authorized client starts a different, healthy chain: nothing to say;
+  // a later warning on it is new.
+  answer = { refresh_expires: sec() + 14 * DAY, grant_expires: sec() + 90 * DAY, chain: 'bb22' };
+  assert.equal(await watch.check(), null);
+  answer = { refresh_expires: sec() + 2 * 3600, grant_expires: sec() + 90 * DAY, chain: 'bb22' };
+  assert.equal((await watch.check()).band, '24h');
+  // Replacing a warned chain before it expires is not reported as expired.
+  answer = { refresh_expires: sec() + 14 * DAY, grant_expires: sec() + 90 * DAY, chain: 'cc33' };
+  assert.equal(await watch.check(), null);
+  now += 3 * 3600 * 1000;
+  answer = { refresh_expires: null, grant_expires: null, chain: null };
+  assert.equal(await watch.check(), null, 'no expired for a chain we stopped tracking');
+  // A listed chain whose grant is already gone (store reports grant = now) is expired once.
+  const grantGone = createExpiryWatch({ query: async () => ({ refresh_expires: sec() + DAY, grant_expires: sec(), chain: 'dd44' }),
+    warnSeconds: 72 * 3600, now: () => now });
+  assert.equal((await grantGone.check()).band, 'expired');
+  now += 1000;
+  assert.equal(await grantGone.check(), null);
 });
 
 test('operator alert delivers the fixed event over the operator notify command and webhook', async () => {

@@ -76,7 +76,7 @@ class RetentionTest(unittest.TestCase):
     def test_expiry_reports_active_chain_and_grant_without_ids(self):
         now = 1_800_000_000
         self.assertEqual(self.run_cmd(now, model="RefreshToken", action="expiry"),
-                         {"refresh_expires": None, "grant_expires": None})
+                         {"refresh_expires": None, "grant_expires": None, "chain": None})
         self.run_cmd(now, model="Grant", action="upsert", id="g", payload={"accountId": "a"}, expiresIn=90 * DAY)
         self.run_cmd(now, model="Grant", action="upsert", id="old", payload={"accountId": "a"}, expiresIn=20 * DAY)
         self.run_cmd(now, model="RefreshToken", action="upsert", id="stale", payload={"grantId": "old", "iat": now - 100}, expiresIn=2 * DAY)
@@ -84,7 +84,17 @@ class RetentionTest(unittest.TestCase):
         self.run_cmd(now, model="RefreshToken", action="upsert", id="used", payload={"grantId": "g", "iat": now + 5}, expiresIn=14 * DAY)
         self.run_cmd(now + 6, model="RefreshToken", action="consume", id="used")
         answer = self.run_cmd(now + 7, model="RefreshToken", action="expiry")
+        chain = answer.pop("chain")
         self.assertEqual(answer, {"refresh_expires": now + 14 * DAY, "grant_expires": now + 90 * DAY})
+        # Opaque, stable per grant (jitter-proof dedup key), never the grant id.
+        self.assertRegex(chain, r"^[0-9a-f]{16}$")
+        self.run_cmd(now + 8, model="RefreshToken", action="upsert", id="head2", payload={"grantId": "g", "iat": now + 8}, expiresIn=14 * DAY - 1)
+        again = self.run_cmd(now + 9, model="RefreshToken", action="expiry")
+        self.assertEqual(again["chain"], chain)
+        self.assertEqual(again["refresh_expires"], now + 8 + 14 * DAY - 1)
+        self.run_cmd(now + 9, model="RefreshToken", action="upsert", id="other", payload={"grantId": "old", "iat": now + 9}, expiresIn=DAY)
+        self.assertNotEqual(self.run_cmd(now + 9, model="RefreshToken", action="expiry")["chain"], chain)
+        self.run_cmd(now + 9, model="RefreshToken", action="destroy", id="other")
         # Missing grant: chain is unusable now.
         self.run_cmd(now + 8, model="Grant", action="destroy", id="g")
         self.assertEqual(self.run_cmd(now + 9, model="RefreshToken", action="expiry")["grant_expires"], now + 9)

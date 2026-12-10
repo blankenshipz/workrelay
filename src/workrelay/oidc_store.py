@@ -3,6 +3,7 @@
 Only the locally spawned Node issuer may call this stdin JSON IPC. This module
 does not expose OAuth endpoints or create accounts. Never echo records/errors.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -230,9 +231,9 @@ def execute(db, command, now=None):
                             model, identifier))
                 answer = None
         elif action == "expiry":
-            # Metadata only (two epoch seconds), never ids or payload fields:
-            # the most recently issued unconsumed refresh token (the active
-            # chain head) and the stored expiry of its grant.
+            # Metadata only (two epoch seconds and an opaque chain key), never
+            # ids or payload fields: the most recently issued unconsumed
+            # refresh token (the active chain head) and its grant's expiry.
             require(model == "RefreshToken")
             head, head_iat = None, None
             for content, expires in db.execute(
@@ -244,10 +245,13 @@ def execute(db, command, now=None):
                     continue
                 if head is None or iat > head_iat:
                     head, head_iat = (value.get("grantId"), expires), iat
-            answer = {"refresh_expires": None, "grant_expires": None}
+            answer = {"refresh_expires": None, "grant_expires": None, "chain": None}
             if head is not None:
                 answer["refresh_expires"] = head[1]
                 if isinstance(head[0], str) and 0 < len(head[0]) <= 256:
+                    # Opaque dedup key for the expiry watch: a truncated hash
+                    # of the grant id, never the id itself.
+                    answer["chain"] = hashlib.sha256(("workrelay-chain:" + head[0]).encode()).hexdigest()[:16]
                     row = db.execute("SELECT expires FROM records WHERE model='Grant' AND id=? AND (expires IS NULL OR expires>?)",
                                      (head[0], now)).fetchone()
                     # A missing grant means the chain is already unusable.

@@ -38,7 +38,8 @@ function checkedState(stateDir, python) {
 }
 
 // Metadata only: { refresh_expires, grant_expires } epoch seconds (or null) of
-// the active refresh chain head and its grant. Never token ids or payloads.
+// the active refresh chain head and its grant, and `chain`, an opaque 16-hex
+// hash of its grant id (dedup key). Never token ids, grant ids or payloads.
 export function issuerChainExpiry(stateDir, python = '/usr/bin/python3') {
   checkedState(stateDir, python);
   return storeCall(stateDir, python, { model: 'RefreshToken', action: 'expiry' });

@@ -251,7 +251,7 @@ test('gateway expiry watch without an operator notify target logs only, and real
   const gateway = createGateway(validateConfig(baseConfig(directory, mainPort)));
   assert.ok(gateway.expiryWatch);
   // Empty private store: the real metadata query answers, with no active chain.
-  assert.deepEqual(await issuerChainExpiry(directory), { refresh_expires: null, grant_expires: null });
+  assert.deepEqual(await issuerChainExpiry(directory), { refresh_expires: null, grant_expires: null, chain: null });
   assert.equal(await gateway.expiryWatch.check(), null);
 });
 
