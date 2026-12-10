@@ -19,6 +19,7 @@ enables or runs either script for you.
 | `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`) |
 | `WORKRELAY_START_WAIT` | `5` seconds |
 | `WORKRELAY_NODE` | `node` |
+| `WORKRELAY_START_LOCK_WAIT` | `WORKRELAY_START_WAIT` + 10 seconds |
 
 What it checks:
 
@@ -34,6 +35,11 @@ What it checks:
   up to `WORKRELAY_START_WAIT` seconds. If node exits, or stays up without
   listening (it is then stopped), the script exits 4 and removes `gateway.pid`.
   A port already held by some other process is exit 5.
+- **One start at a time.** The pid check, launch and `gateway.pid` write run
+  under `flock(1)` on `<gateway>/start-gateway.lock` (0600; the gateway itself
+  does not inherit it). A concurrent start waits up to
+  `WORKRELAY_START_LOCK_WAIT` seconds (default `WORKRELAY_START_WAIT` + 10) and
+  then reports "already running". No `flock`, or the wait running out, is exit 6.
 - `umask 077`, so a new `gateway.log` is 0600. The script adds timestamped
   `start-gateway:` lines to `gateway.log`.
 
