@@ -537,10 +537,11 @@ test('M1: default resume state path is used; interruptions older than the arming
   const dir = await privateDir(t);
   const stateFile = join(dir, 'resume-after-restart.json');
   const C2 = 'ses_child00000000000000002', C3 = 'ses_child00000000000000003';
-  await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C3]: 1 } } }), { mode: 0o600 });
   const h = notifierWith({ resumeStatePath: () => stateFile });
   h.notifier.set(S, { url: URL_OK });
   const armedAt = h.now();
+  // C3's marker is its idle time when the CLI resumed it (this interruption).
+  await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C3]: armedAt + 600 } } }), { mode: 0o600 });
   h.notifier.armed(S, armedAt);
   run(h.view); h.advance(1000); await h.notifier.tick();
   h.advance(60000);
@@ -610,4 +611,96 @@ test('M4: a full outbox evicts unimportant events first and keeps an evicted imp
   }
   const status = h.notifier.get(S);
   assert.equal(status.undelivered.event, 'workrelay.session.permission_asked'); assert.equal(status.undelivered.reason, 'outbox_full');
+});
+
+
+// Dec 10 fw10 review: M4 (resumed markers compared by idle time), M5 (hung
+// tool call), Low (undelivered re-send age limit).
+test('fw10 M4: a child resumed once and interrupted again later is reported again; older or undated interruptions stay suppressed', async t => {
+  const dir = await privateDir(t);
+  const stateFile = join(dir, 'resume-after-restart.json');
+  const C2 = 'ses_child00000000000000002', C3 = 'ses_child00000000000000003', C4 = 'ses_child00000000000000004';
+  const h = notifierWith({ resumeStatePath: stateFile });
+  h.notifier.set(S, { url: URL_OK });
+  const armedAt = h.now();
+  h.notifier.armed(S, armedAt);
+  // C: resumed at idle armedAt+100, interrupted again at armedAt+900 (newer: report).
+  // C2: marker equals its idle (same interruption: suppress). C3: null marker (suppress).
+  // C4: marker present, idle time unknown (conservative, like the CLI: suppress).
+  await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C]: armedAt + 100, [C2]: armedAt + 700, [C3]: null, [C4]: armedAt + 100 } } }), { mode: 0o600 });
+  run(h.view); h.advance(1000); await h.notifier.tick();
+  h.advance(60000);
+  idle(h.view, h.now() - 30000, { runtime_status: 'interrupted', aggregate_status: 'interrupted', interrupted_children: [C, C2, C3, C4],
+    interrupted_idle_at: { [C]: armedAt + 900, [C2]: armedAt + 700, [C3]: armedAt + 800, [C4]: null } });
+  await h.notifier.tick();
+  const finished = h.sent.find(item => item.event.type === 'workrelay.session.finished').event;
+  assert.deepEqual(finished.interrupted_child_session_ids, [C]);
+});
+
+test('fw10 M5: a hung tool call yields stalled with tool_running true after tool_stall_minutes (default 30), once', async () => {
+  assert.doesNotThrow(() => validateSessionNotifySettings({ enabled: true, tool_stall_minutes: 45, undelivered_max_age_hours: 12 }));
+  for (const bad of [{ tool_stall_minutes: 0 }, { tool_stall_minutes: 1441 }, { tool_stall_minutes: 2.5 }, { undelivered_max_age_hours: 0 }, { undelivered_max_age_hours: 721 }])
+    assert.throws(() => validateSessionNotifySettings({ enabled: true, ...bad }));
+  const h = notifierWith({ settings: { stall_minutes: 10 } });
+  h.notifier.set(S, { url: URL_OK });
+  Object.assign(run(h.view), { last_activity_at: 5, tool_running: true });
+  for (let i = 0; i < 29; i++) { h.advance(60000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 0, 'under 30 minutes a running tool is activity');
+  for (let i = 0; i < 2; i++) { h.advance(60000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].event.type, 'workrelay.session.stalled'); assert.equal(h.sent[0].event.tool_running, true);
+  assert.equal(h.sent[0].event.idle_minutes, 30);
+  assert.match(h.sent[0].event.summary, /while one tool call keeps running \(it may be hung\)/);
+  for (let i = 0; i < 60; i++) { h.advance(60000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 1, 'one tool stall per episode');
+  // Progress re-arms it; a configured limit applies.
+  const g = notifierWith({ settings: { stall_minutes: 10, tool_stall_minutes: 15 } });
+  g.notifier.set(S, { url: URL_OK }); Object.assign(run(g.view), { last_activity_at: 5, tool_running: true });
+  for (let i = 0; i < 16; i++) { g.advance(60000); await g.notifier.tick(); }
+  assert.equal(g.sent.length, 1); assert.equal(g.sent[0].event.tool_running, true);
+  g.view.last_activity_at = 6; g.advance(60000); await g.notifier.tick();
+  for (let i = 0; i < 16; i++) { g.advance(60000); await g.notifier.tick(); }
+  assert.equal(g.sent.length, 2, 'a new episode after progress');
+  // Wait path: same limit.
+  const view = { session_id: S, aggregate_status: 'running', root_active: true, running_children: 0, pending: [], last_activity_at: 1, tool_running: true };
+  assert.equal(detectWaitEvent(view, {}, { now: 29 * 60000 }), null);
+  const stall = detectWaitEvent(view, {}, { now: 31 * 60000 });
+  assert.equal(stall.event, 'stalled'); assert.equal(stall.tool_running, true); assert.equal(stall.idle_minutes, 30);
+  assert.equal(detectWaitEvent(view, {}, { now: 16 * 60000, toolStallMs: 15 * 60000 }).tool_running, true);
+});
+
+test('fw10 Low: a kept undelivered event older than undelivered_max_age_hours is dropped and logged, not re-sent', async t => {
+  const dir = await privateDir(t);
+  const dropLogPath = join(dir, 'drops.jsonl');
+  let mode = 410;
+  const h = notifierWith({ dropLogPath, settings: { undelivered_max_age_hours: 1 }, status: () => mode });
+  h.notifier.set(S, { url: URL_OK });
+  h.view.pending = [{ permission_id: 'per_1', session_id: C, action: 'shell', resource_preview: ['ls'], resources_omitted: 0, directory: '/w' }];
+  h.view.aggregate_status = 'blocked_on_permission';
+  await h.notifier.tick();
+  assert.equal(h.notifier.get(S).undelivered.reason, 'http_410');
+  const askID = h.sent[0].event.event_id;
+  // Within the limit it is still kept; past it, it is dropped with a logged reason.
+  h.advance(30 * 60000); await h.notifier.tick();
+  assert.equal(h.notifier.get(S).undelivered.event_id, askID);
+  h.advance(31 * 60000); await h.notifier.tick();
+  assert.equal(h.notifier.get(S).undelivered, null);
+  const log = (await fs.readFile(dropLogPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(log.map(entry => entry.reason), ['http_410', 'undelivered_expired']);
+  assert.equal(log[1].event_id, askID); assert.equal(log[1].important, true);
+  // The listener comes back: the next event is delivered, the stale ask is not re-sent.
+  mode = 200; h.view.pending = []; h.view.aggregate_status = 'running'; h.view.failed_children = [C];
+  const before = h.sent.length;
+  h.advance(60000); await h.notifier.tick(); await h.notifier.tick();
+  assert.deepEqual(h.sent.slice(before).map(item => item.event.type), ['workrelay.session.child_failed']);
+  // Expiry is also checked at the re-send itself (a test event, default 6 hours).
+  const k = notifierWith({ dropLogPath, status: event => event.type === 'workrelay.test' ? 200 : 410 });
+  k.notifier.set(S, { url: URL_OK });
+  k.view.pending = [{ permission_id: 'per_2', session_id: C, action: 'shell', resource_preview: [], resources_omitted: 0, directory: '/w' }];
+  k.view.aggregate_status = 'blocked_on_permission'; await k.notifier.tick();
+  assert.equal(k.notifier.get(S).undelivered.event, 'workrelay.session.permission_asked');
+  k.advance(6 * 3600000 + 60000);
+  const tested = await k.notifier.test({ session_id: S });
+  assert.equal(tested.ok, true); assert.equal(tested.undelivered_requeued, undefined);
+  assert.equal(k.notifier.get(S).undelivered, null);
 });

@@ -71,7 +71,8 @@ function validateDefaultTarget(entry) {
 
 export function validateSessionNotifySettings(value) {
   if (value === undefined) return;
-  const ints = { stall_minutes: [1, 1440], min_interval_ms: [30000, 3600000], poll_interval_ms: [5000, 600000], max_targets: [1, 1000], ttl_hours: [1, 720] };
+  const ints = { stall_minutes: [1, 1440], tool_stall_minutes: [1, 1440], min_interval_ms: [30000, 3600000], poll_interval_ms: [5000, 600000], max_targets: [1, 1000], ttl_hours: [1, 720],
+    undelivered_max_age_hours: [1, 720] };
   const defaults = value?.default_targets;
   const ok = value && typeof value === 'object' && !Array.isArray(value) && value.enabled === true &&
     Object.keys(value).every(key => ['enabled', 'state_file', 'secrets_file', 'clients_file', 'default_targets', 'permission_park_log', 'resume_state_file', 'drop_log', ...Object.keys(ints)].includes(key)) &&
@@ -461,7 +462,11 @@ export const WAIT_EVENTS = ['finished', 'failed', 'permission_asked', 'child_fai
 // not completion.
 export const IDLE_CONFIRM_MS = 20000;
 const quietSince = view => Math.max(0, ...[view.idle_at, view.last_activity_at].filter(value => Number.isSafeInteger(value) && value > 0));
-export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EVENTS, stallMs = 10 * MINUTE, idleGraceMs = 5000, idleConfirmMs = IDLE_CONFIRM_MS } = {}) {
+// A running tool call is activity, up to toolStallMs (default 30 minutes, never
+// below stallMs): past that a hung tool is reported as stalled with
+// tool_running: true (M5).
+export const TOOL_STALL_MINUTES = 30;
+export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EVENTS, stallMs = 10 * MINUTE, toolStallMs = TOOL_STALL_MINUTES * MINUTE, idleGraceMs = 5000, idleConfirmMs = IDLE_CONFIRM_MS } = {}) {
   const pending = view.pending ?? [];
   const busy = BUSY.has(view.aggregate_status) || view.root_active === true || view.running_children > 0 || pending.length > 0;
   const base = { session_id: view.session_id, title: view.title ?? null, status: view.aggregate_status ?? 'unknown' };
@@ -488,9 +493,11 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
     }
   }
   const lastActivity = Number.isSafeInteger(view.last_activity_at) && view.last_activity_at > 0 ? view.last_activity_at : state.last_progress_at;
-  // A running tool call is activity (its session's update time does not move).
-  if (until.includes('stalled') && busy && !pending.length && view.tool_running !== true && now - lastActivity >= stallMs)
-    return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE), tool_running: view.tool_running === false ? false : null };
+  // A running tool call is activity (its session's update time does not move),
+  // but only up to the longer tool limit: a hung tool still yields stalled.
+  const toolRunning = view.tool_running === true;
+  if (until.includes('stalled') && busy && !pending.length && now - lastActivity >= (toolRunning ? Math.max(toolStallMs, stallMs) : stallMs))
+    return { event: 'stalled', ...base, idle_minutes: Math.floor((now - lastActivity) / MINUTE), tool_running: toolRunning ? true : view.tool_running === false ? false : null };
   return null;
 }
 
@@ -509,18 +516,34 @@ export function interruptedFields(view, { reported = new Set(), resumed = new Se
   const all = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string') : [];
   const idleAt = view?.interrupted_idle_at && typeof view.interrupted_idle_at === 'object' ? view.interrupted_idle_at : {};
   const stale = id => Number.isSafeInteger(since) && Number.isSafeInteger(idleAt[id]) && idleAt[id] < since;
-  const ids = all.filter(id => !reported.has(id) && !resumed.has(id) && !stale(id)).slice(0, 10);
+  // `resumed`: a Set (any marker suppresses) or a Map child -> marker (the
+  // child's time.idle when its resume was sent, or null), compared like the CLI.
+  const wasResumed = id => resumed instanceof Map ? resumed.has(id) && markerCovers(resumed.get(id), idleAt[id]) : resumed.has(id);
+  const ids = all.filter(id => !reported.has(id) && !wasResumed(id) && !stale(id)).slice(0, 10);
   return ids.length ? { interrupted_child_session_ids: ids, resume_operation_id: resumeOperationID(ids), resume_guidance: RESUME_GUIDANCE,
     resume_cli: 'workrelay resume-interrupted --owner <owner> --restart-id <id> --root ' + view.session_id } : {};
 }
-// Children of `root` the resume CLI already resumed (resume-after-restart.json).
+// Same rule as the CLI (supervision.already_resumed) and the guarded transport
+// (transport.mjs alreadyResumed): a marker covers the current interruption
+// unless the child's idle time (view.interrupted_idle_at, its native time.idle)
+// is newer than the marker. Markers hold time.idle at resume (0.6.1 markers
+// hold time.updated, which is >= that idle, so they compare the same way).
+// A null/non-integer marker or a missing/invalid current idle time counts as
+// already resumed (suppressed): the conservative CLI choice, so an
+// interruption the deploy hook may already have resumed is not suggested twice.
+function markerCovers(marker, current) {
+  return !Number.isSafeInteger(marker) || !Number.isSafeInteger(current) || current < 0 || current <= marker;
+}
+// Children of `root` the resume CLI already resumed (resume-after-restart.json):
+// child id -> marker (integer idle time, or null).
 function resumedChildren(path, root) {
   if (typeof path === 'function') { try { path = path(); } catch { path = undefined; } }
-  if (!path) return new Set();
+  if (!path) return new Map();
   try {
     const markers = readPrivateJSON(path, 8_000_000)?.resumed?.[root];
-    return new Set(markers && typeof markers === 'object' && !Array.isArray(markers) ? Object.keys(markers) : []);
-  } catch { return new Set(); }
+    return new Map(markers && typeof markers === 'object' && !Array.isArray(markers) ?
+      Object.entries(markers).map(([id, marker]) => [id, Number.isSafeInteger(marker) ? marker : null]) : []);
+  } catch { return new Map(); }
 }
 
 // Human/agent readable one-line summary. Titles are untrusted session text.
@@ -535,7 +558,8 @@ function summarize(type, fields) {
     case 'finished': return `Session ${name} finished (outcome: ${fields.outcome ?? 'unknown'}). Read the session for the result; runtime completion is not verified task success.`;
     case 'failed': return `Session ${name} failed. Read the session to see what happened.`;
     case 'child_failed': return `Session ${name}: ${fields.child_session_ids.length} child session${fields.child_session_ids.length === 1 ? '' : 's'} failed while the run continues.`;
-    case 'stalled': return `Session ${name}: no new output for ${fields.idle_minutes} minutes${fields.tool_running === false ? ' and no tool call is running' : ' (a tool may be running)'}. Read it; consider steer or interrupt.`;
+    case 'stalled': return `Session ${name}: no new output for ${fields.idle_minutes} minutes${fields.tool_running === false ? ' and no tool call is running' :
+      fields.tool_running === true ? ' while one tool call keeps running (it may be hung)' : ' (a tool may be running)'}. Read it; consider steer or interrupt.`;
     case 'permission_auto_denied': return `Session ${name}: ${fields.denials.length} permission ask${fields.denials.length === 1 ? ' was' : 's were'} automatically REJECTED (${[...new Set(fields.denials.map(d => d.rule ?? d.reason))].join(', ')}). Nothing was approved; read the session.`;
     default: return `Workrelay cannot observe session ${name}.`;
   }
@@ -598,6 +622,10 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   transport = createPinnedWebhookTransport({ timeoutMs: 10000 }), now = Date.now, log = () => {}, parkLogPath, resumeStatePath, dropLogPath } = {}) {
   if (typeof watch !== 'function') throw Error('session notifier requires watch');
   const stallDefault = (settings.stall_minutes ?? 10) * MINUTE;
+  // A running tool call counts as activity only up to this limit (M5).
+  const toolStallDefault = (settings.tool_stall_minutes ?? TOOL_STALL_MINUTES) * MINUTE;
+  // A kept undelivered event older than this is dropped, not re-sent (L).
+  const undeliveredMaxAge = (settings.undelivered_max_age_hours ?? 6) * 60 * MINUTE;
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
   const maxTargets = settings.max_targets ?? 200;
   const ttl = (settings.ttl_hours ?? 72) * 60 * MINUTE;
@@ -846,6 +874,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     let resent = 0;
     if (result.ok) for (const [id, t] of targets) {
       if (!t.undelivered || !(sessionID ? id === sessionID : t.client_default && t.client_id === clientID && t.listener_agent === agent)) continue;
+      if (!liveUndelivered(id, t)) { persist(); continue; }
       push(t, id, { event: t.undelivered.event, attempts: 0, next_at: now(), resend: true }); t.undelivered = undefined; resent++;
     }
     if (resent) persist();
@@ -860,7 +889,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     const t = targets.get(sessionID); if (!t) return;
     // Not yet "saw work": a queued message may not have started. Completion
     // needs an observed busy tree or a root idle transition after `at`.
-    t.saw_work = false; t.armed_at = at; t.finished_sent = false; t.last_progress_at = now(); t.stall_sent = false; t.last_observed_at = 0;
+    t.saw_work = false; t.armed_at = at; t.finished_sent = false; t.last_progress_at = now(); t.output_at = now(); t.stall_sent = false; t.tool_stall_sent = false; t.last_observed_at = 0;
     t.expires_at = Math.max(t.expires_at, now() + ttl); persist();
   }
 
@@ -887,6 +916,18 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     t[counter] = (t[counter] ?? 0) + 1;
     if (isImportant(item.event)) t.undelivered = { event: item.event, dropped_at: now(), reason, ...(status ? { status } : {}) };
     logDrop(sessionID, t, item, reason, status);
+  }
+  // The kept undelivered event, unless it is older than undelivered_max_age_hours
+  // (by event time, else drop time): then it is dropped and logged as
+  // `undelivered_expired`, so a days-old ask is never re-sent as if current.
+  function liveUndelivered(sessionID, t) {
+    const u = t?.undelivered;
+    if (!u) return undefined;
+    const born = Date.parse(u.event?.at ?? '');
+    if (now() - (Number.isFinite(born) ? born : u.dropped_at ?? 0) <= undeliveredMaxAge) return u;
+    t.undelivered = undefined;
+    logDrop(sessionID, t, { event: u.event, attempts: 0 }, 'undelivered_expired');
+    return undefined;
   }
   const readHint = sessionID => ({ tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } });
   function enqueue(t, sessionID, type, fields, { limited }) {
@@ -950,7 +991,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
             t.outbox = t.outbox.filter(entry => entry !== item); t.delivered = (t.delivered ?? 0) + 1;
             if (t.undelivered?.event.event_id === item.event.event_id) t.undelivered = undefined;
             // The listener is back: re-send the last given-up important event.
-            if (t.undelivered && !t.outbox.some(entry => entry.event.event_id === t.undelivered.event.event_id)) {
+            if (liveUndelivered(sessionID, t) && !t.outbox.some(entry => entry.event.event_id === t.undelivered.event.event_id)) {
               push(t, sessionID, { event: t.undelivered.event, attempts: 0, next_at: now(), resend: true }); t.undelivered = undefined;
             }
             continue;
@@ -1044,12 +1085,18 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     // Progress bookkeeping for stall detection.
     const signature = JSON.stringify([view.last_activity_at, view.aggregate_status, view.running_children, (view.pending ?? []).length]);
     if (signature !== t.signature) {
-      t.signature = signature; t.last_progress_at = at; t.stall_sent = false;
+      t.signature = signature; t.last_progress_at = at; t.output_at = at; t.stall_sent = false; t.tool_stall_sent = false;
       if (t.deferred?.type === 'stalled') t.deferred = undefined; // progress resumed
     }
     // A running tool call is activity: its session's update time does not
-    // move during a long call (M3).
-    if (view.tool_running === true) { t.last_progress_at = at; t.stall_sent = false; if (t.deferred?.type === 'stalled') t.deferred = undefined; }
+    // move during a long call (M3). It resets only the normal stall clock;
+    // the tool limit runs from the last real progress or the tool's first
+    // sighting, whichever is later, so a hung tool still yields stalled (M5).
+    if (view.tool_running === true) {
+      t.tool_seen_at ??= at;
+      t.last_progress_at = at; t.stall_sent = false;
+      if (t.deferred?.type === 'stalled' && t.deferred.fields?.tool_running !== true) t.deferred = undefined;
+    } else { t.tool_seen_at = undefined; t.tool_stall_sent = false; }
     const busy = BUSY.has(view.aggregate_status) || view.root_active === true || view.running_children > 0 || (view.pending ?? []).length > 0;
     // Idle on two consecutive observations, or quiet for IDLE_CONFIRM_MS:
     // a harness result delivery re-wakes the root seconds after a child stops.
@@ -1098,6 +1145,14 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
         tool_running: view.tool_running === false ? false : null,
         guidance: 'No new output observed. Read the session; consider steer or interrupt.' }, { limited: true });
     }
+    // 4b) Hung tool: one tool call running past the (longer) tool limit.
+    const toolStallMs = Math.max(toolStallDefault, stallMs);
+    const toolClock = Math.max(t.output_at ?? 0, t.tool_seen_at ?? at);
+    if (busy && !(view.pending ?? []).length && view.tool_running === true && !t.tool_stall_sent && at - toolClock >= toolStallMs) {
+      t.tool_stall_sent = true;
+      enqueue(t, sessionID, 'stalled', { ...base, idle_minutes: Math.floor((at - toolClock) / MINUTE), tool_running: true,
+        guidance: 'A tool call has been running with no new output past the tool stall limit; it may be hung. Read the session; consider steer or interrupt.' }, { limited: true });
+    }
     flushDeferred(t, sessionID);
   }
 
@@ -1111,6 +1166,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const live = [];
       for (const [sessionID, t] of [...targets]) {
         if (t.expires_at <= now()) { targets.delete(sessionID); continue; }
+        liveUndelivered(sessionID, t); // expire a stale kept event even with no delivery
         try { await observe(sessionID, t); } catch { /* never let one target stop the loop */ }
         if (targets.get(sessionID) === t) live.push([sessionID, t]);
       }
