@@ -89,6 +89,37 @@ class GatewayScripts(unittest.TestCase):
         self.assertIn(f'already running pid {self.pid()}', r2.stdout)
         self.assertEqual(oct((self.g / 'gateway.log').stat().st_mode & 0o777), '0o600')
 
+    def test_concurrent_starts_leave_one_gateway_with_pid_file(self):
+        procs = [subprocess.Popen(['bash', str(self.g / 'start-gateway.sh')], env=self.env, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(3)]
+        outs = [p.communicate(timeout=30) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0, 0], outs)
+        stdout = [o for o, _ in outs]
+        self.assertEqual(sum('started pid' in o for o in stdout), 1, stdout)
+        pid = self.pid()
+        self.assertIsNotNone(pid)
+        self.assertEqual(sum(f'already running pid {pid}' in o for o in stdout), 2, stdout)
+        self.assertTrue(listening(self.port))
+        gateways = []
+        for d in os.listdir('/proc'):
+            try:
+                cmd = Path(f'/proc/{d}/cmdline').read_bytes().decode(errors='replace') if d.isdigit() else ''
+            except OSError:
+                continue
+            if 'mcp.mjs\0' + str(self.g / 'mcp.json') in cmd:
+                gateways.append(int(d))
+        self.assertEqual(gateways, [pid])
+        self.assertEqual(oct((self.g / 'start-gateway.lock').stat().st_mode & 0o777), '0o600')
+
+    def test_start_lock_held_is_exit_6(self):
+        import fcntl
+        with open(self.g / 'start-gateway.lock', 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            r = self.start(WORKRELAY_START_LOCK_WAIT='1')
+        self.assertEqual(r.returncode, 6, r.stderr)
+        self.assertIn('start-gateway.lock', r.stderr)
+        self.assertIsNone(self.pid())
+
     def test_recycled_pid_is_not_already_running(self):
         other = subprocess.Popen(['sleep', '30'])
         self.extra.append(other.pid)

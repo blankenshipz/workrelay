@@ -4,15 +4,19 @@
 # Repo template for the per-install <root>/gateway/start-gateway.sh (the live
 # copy is installed by hand; see docs/gateway-supervision.md). All paths come
 # from the environment so one script fits any install:
-#   WORKRELAY_ROOT          install root (default: two levels above this script's dir)
+#   WORKRELAY_ROOT          install root (default: the parent of this script's dir, i.e. <root>/gateway/..)
 #   WORKRELAY_GATEWAY_DIR   gateway dir with mcp.json, gateway.pid, gateway.log (default: $WORKRELAY_ROOT/gateway)
 #   WORKRELAY_SRC           workrelay checkout (default: $WORKRELAY_ROOT/workrelay)
 #   WORKRELAY_STATE_DIR     bridge state dir (default: $WORKRELAY_ROOT/workrelay-state)
 #   WORKRELAY_GATEWAY_PORT  gateway port (default 49380; must match mcp.json "port")
 #   WORKRELAY_START_WAIT    seconds to wait for the port after start (default 5)
 #   WORKRELAY_NODE          node binary (default: node on PATH)
+#   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (default WORKRELAY_START_WAIT + 10)
+# Concurrent starts are serialized by flock(1) on $WORKRELAY_GATEWAY_DIR/start-gateway.lock
+# (pid check, start and pid file write); a second start waits, then sees "already running".
 # Exit: 0 running (started or already running), 3 private-mode preflight failed,
-# 4 node exited or never listened (see gateway.log), 5 port taken by another process.
+# 4 node exited or never listened (see gateway.log), 5 port taken by another process,
+# 6 start lock unavailable (flock(1) missing, or another start held it past the lock wait).
 set -u
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -22,10 +26,12 @@ SRC=${WORKRELAY_SRC:-$ROOT/workrelay}
 STATE=${WORKRELAY_STATE_DIR:-$ROOT/workrelay-state}
 PORT=${WORKRELAY_GATEWAY_PORT:-49380}
 WAIT=${WORKRELAY_START_WAIT:-5}
+LOCK_WAIT=${WORKRELAY_START_LOCK_WAIT:-$((WAIT + 10))}
 NODE=${WORKRELAY_NODE:-node}
 CONFIG=$G/mcp.json
 PIDFILE=$G/gateway.pid
 LOG=$G/gateway.log
+LOCKFILE=$G/start-gateway.lock
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) start-gateway: $*" >> "$LOG" 2>/dev/null; }
@@ -57,6 +63,16 @@ is_gateway() {
 }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
+# Serialize check-pid / start / write-pidfile: two concurrent starts must never
+# leave a live gateway without a pid file. fd 9 is closed for the gateway itself.
+command -v flock >/dev/null 2>&1 || {
+  echo "ERROR: flock(1) not found (util-linux); cannot lock $LOCKFILE" >&2; log "flock missing; not started"; exit 6; }
+exec 9>>"$LOCKFILE" || { echo "ERROR: cannot open $LOCKFILE" >&2; exit 6; }
+if ! flock -w "$LOCK_WAIT" 9; then
+  echo "ERROR: another start-gateway.sh held $LOCKFILE for over ${LOCK_WAIT}s" >&2
+  log "start lock busy after ${LOCK_WAIT}s; not started"; exit 6
+fi
+
 if [ -f "$PIDFILE" ]; then
   old=$(head -c 32 "$PIDFILE" 2>/dev/null | tr -dc 0-9)
   if is_gateway "$old"; then echo "already running pid $old"; exit 0; fi
@@ -70,7 +86,7 @@ fi
 
 cd "$SRC" || { echo "ERROR: missing $SRC" >&2; exit 4; }
 log "starting"
-setsid nohup "$NODE" src/workrelay/mcp.mjs "$CONFIG" >> "$LOG" 2>&1 < /dev/null &
+setsid nohup "$NODE" src/workrelay/mcp.mjs "$CONFIG" >> "$LOG" 2>&1 < /dev/null 9>&- &
 pid=$!
 echo "$pid" > "$PIDFILE"
 for _ in $(seq 1 $((WAIT * 4))); do

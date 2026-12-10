@@ -6,10 +6,16 @@ import shutil
 import subprocess
 import unittest
 import warnings
+import sys
 from pathlib import Path
 
 from workrelay import cli, supervision
-import test_bridge
+
+# test_bridge is a sibling module: make it importable under pytest and under
+# `python -m unittest tests.test_legacy_relocation` from the repo root alike.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_bridge  # noqa: E402
 from test_bridge import FakeClient
 
 REPO = Path(__file__).resolve().parents[1]
