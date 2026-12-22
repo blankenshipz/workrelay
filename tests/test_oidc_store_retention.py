@@ -101,6 +101,31 @@ class RetentionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_cmd(now, model="Grant", action="expiry")
 
+    def test_expiry_chain_key_separates_chains_under_one_grant_and_survives_rotation(self):
+        now = 1_800_000_000
+        self.run_cmd(now, model="Grant", action="upsert", id="g", payload={"accountId": "a"}, expiresIn=90 * DAY)
+
+        def head(identifier, iat, iiat):
+            self.run_cmd(now, model="RefreshToken", action="upsert", id=identifier,
+                         payload={"grantId": "g", "iat": iat, "iiat": iiat}, expiresIn=14 * DAY)
+            return self.run_cmd(now, model="RefreshToken", action="expiry")["chain"]
+        first = head("a1", now, now)
+        self.assertEqual(head("a2", now + 5, now), first, "rotation keeps iiat, so the key")
+        second = head("b1", now + 6, now + 6)
+        self.assertNotEqual(second, first)
+        self.assertEqual(head("a3", now + 7, now), first)
+
+    def test_expiry_is_read_only(self):
+        now = 1_800_000_000
+        self.run_cmd(now, model="RefreshToken", action="upsert", id="old", payload={"grantId": "g", "iat": now}, expiresIn=10)
+        statements = []
+        self.db.set_trace_callback(statements.append)
+        self.assertIsNone(self.run_cmd(now + 60, model="RefreshToken", action="expiry")["refresh_expires"])
+        self.db.set_trace_callback(None)
+        self.assertFalse([s for s in statements if not s.startswith(("SELECT", "PRAGMA", "BEGIN", "ROLLBACK"))], statements)
+        self.assertNotIn("BEGIN IMMEDIATE", statements)
+        self.assertIsNotNone(self.expires("RefreshToken", "old"), "the expired row is left for a writer to purge")
+
 
 if __name__ == "__main__":
     unittest.main()

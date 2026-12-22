@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import sys
 import time
+from urllib.parse import quote
 
 MAX_RECORDS = 4096
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
@@ -28,6 +29,34 @@ WAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
 # leaves ~4000 consumed RefreshToken rows. A replay after this window gets an
 # ordinary invalid_grant (record absent) instead of a family revocation.
 CONSUMED_RETENTION_SECONDS = 3600
+# Whole-command budget (all attempts and SQLite lock waits). Must stay below
+# STORE_KILL_MS in oidc_adapter.mjs (10 s, which also covers interpreter
+# startup), so a contended call ends here as "busy" and is never SIGKILLed
+# in the middle of a retry.
+BUDGET_SECONDS = 8.0
+TRANSIENT_ATTEMPTS = 3
+# Closed failure reasons, the only detail ever written to stderr.
+REASONS = ("dir_not_private", "file_not_private", "busy", "too_large", "invalid")
+
+
+class StoreError(ValueError):
+    """Private storage refusal carrying one closed reason, never record data."""
+
+    def __init__(self, reason="invalid"):
+        super().__init__("private issuer storage unavailable")
+        self.reason = reason if reason in REASONS else "invalid"
+
+
+def failure_reason(error):
+    """Closed reason for any exception; never derived text."""
+    if isinstance(error, StoreError):
+        return error.reason
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)  # Python >= 3.11
+        if code is None:
+            return "busy" if re.search(r"\b(locked|busy)\b", str(error)) else "invalid"
+        return "busy" if code & 0xFF in (5, 6) else "invalid"  # SQLITE_BUSY, SQLITE_LOCKED
+    return "invalid"
 
 
 def storage_bytes(db):
@@ -37,17 +66,21 @@ def storage_bytes(db):
     for suffix in ("", "-wal", "-shm"):
         entry = lstat_present(Path(str(base) + suffix))
         if entry is not None:
-            require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
-                    not entry.st_mode & 0o077)
+            require_private_file(entry)
             total += entry.st_size
             if suffix == "-wal":
                 wal = entry.st_size
     return total, wal
 
 
-def require(ok):
+def require(ok, reason="invalid"):
     if not ok:
-        raise ValueError("private issuer storage unavailable")
+        raise StoreError(reason)
+
+
+def require_private_file(entry):
+    require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
+            not entry.st_mode & 0o077, "file_not_private")
 
 
 def lstat_present(path):
@@ -63,45 +96,90 @@ def lstat_present(path):
         return None
 
 
-def connect(directory):
+def check_file(file):
+    entry = lstat_present(file)
+    if entry is not None:
+        require_private_file(entry)
+    return entry
+
+
+def store_path(directory):
+    """Database path after checking the directory, its ancestors and the files."""
     root = Path(directory).expanduser()
-    require(root.is_absolute() and not root.is_symlink())
+    require(root.is_absolute())
+    require(not root.is_symlink(), "dir_not_private")
     info = root.lstat()
-    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            "dir_not_private")
     # SQLite opens its DB and -wal/-shm files by pathname on this macOS runtime.
     # Refuse every attacker-writable ancestor; only root-owned system symlinks
     # (e.g. macOS /var -> /private/var) may appear in the caller's path.
     for component in (root, *root.parents):
         node = component.lstat()
         if stat.S_ISLNK(node.st_mode):
-            require(node.st_uid == 0)
+            require(node.st_uid == 0, "dir_not_private")
         else:
             require(stat.S_ISDIR(node.st_mode) and node.st_uid in (0, os.getuid()) and
-                    not node.st_mode & 0o022)
+                    not node.st_mode & 0o022, "dir_not_private")
     resolved = root.resolve(strict=True)
     for component in (resolved, *resolved.parents):
         node = component.lstat()
         require(stat.S_ISDIR(node.st_mode) and node.st_uid in (0, os.getuid()) and
-                not node.st_mode & 0o022)
+                not node.st_mode & 0o022, "dir_not_private")
     path = root / "issuer.sqlite"
-    def check_file(file):
-        entry = lstat_present(file)
-        if entry is not None:
-            require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.getuid() and
-                    not entry.st_mode & 0o077)
     for name in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
         check_file(name)
-    old = os.umask(0o077)
+    return path
+
+
+def set_busy_timeout(db, seconds):
+    db.execute(f"PRAGMA busy_timeout={max(1, int(seconds * 1000))}")
+
+
+def connect_readonly(directory, busy_seconds=BUDGET_SECONDS):
+    """Read-only connection for metadata queries, or None when no store exists.
+
+    Never creates the database or schema, and takes no write lock, so it does
+    not queue behind token writes.
+    """
+    path = store_path(directory)
+    if lstat_present(path) is None:
+        return None
+    old = os.umask(0o077)  # SQLite may have to create the -shm index
     try:
-        db = sqlite3.connect(path, timeout=10, isolation_level=None)
+        db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True,
+                             timeout=busy_seconds, isolation_level=None)
+        try:
+            db.execute("SELECT count(*) FROM sqlite_master").fetchone()  # opens -wal/-shm now
+        except BaseException:
+            db.close()
+            raise
     finally:
         os.umask(old)
+    return db
+
+
+def connect(directory, busy_seconds=BUDGET_SECONDS):
+    path = store_path(directory)
+    old = os.umask(0o077)
+    try:
+        db = sqlite3.connect(path, timeout=busy_seconds, isolation_level=None)
+    finally:
+        os.umask(old)
+    try:
+        prepare(db, path)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def prepare(db, path):
     check_file(path)
-    db.execute("PRAGMA busy_timeout=10000")
     db.execute("PRAGMA journal_mode=WAL")
     check_file(Path(str(path) + "-wal"))
     check_file(Path(str(path) + "-shm"))
-    require(storage_bytes(db)[0] <= MAX_SQLITE_BYTES)
+    require(storage_bytes(db)[0] <= MAX_SQLITE_BYTES, "too_large")
     db.execute("""CREATE TABLE IF NOT EXISTS records (
         model TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
         expires INTEGER, uid TEXT, user_code TEXT, PRIMARY KEY(model,id))""")
@@ -109,28 +187,84 @@ def connect(directory):
     db.execute("CREATE INDEX IF NOT EXISTS records_user_code ON records(model,user_code)")
     db.execute("""CREATE TABLE IF NOT EXISTS admission (
         source TEXT PRIMARY KEY, window INTEGER NOT NULL, attempts INTEGER NOT NULL)""")
-    return db
 
 
-def execute(db, command, now=None):
+NO_CHAIN = {"refresh_expires": None, "grant_expires": None, "chain": None}
+
+
+def chain_expiry(db, now):
+    """Expiry metadata of the active refresh chain: a plain read, no purge.
+
+    Metadata only (two epoch seconds and an opaque chain key), never ids or
+    payload fields: the most recently issued unconsumed refresh token (the
+    active chain head) and its grant's expiry.
+    """
+    # This check doubles as the store's health probe: a store past the write
+    # admission limit refuses every token write. The WAL is left out because
+    # the next write checkpoints it.
+    size, wal = storage_bytes(db)
+    require(size - wal <= WRITE_ADMISSION_BYTES, "too_large")
+    answer = dict(NO_CHAIN)
+    db.execute("BEGIN")  # deferred: one consistent snapshot, no write lock
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
+            return answer  # another process is still creating the schema
+        head = None
+        for content, expires in db.execute(
+                """SELECT payload,expires FROM records WHERE model='RefreshToken'
+                AND (expires IS NULL OR expires>?)""", (now,)):
+            value = json.loads(content)
+            iat = value.get("iat")
+            if "consumed" in value or type(iat) is not int:
+                continue
+            if head is None or iat > head[0]:
+                head = (iat, value.get("grantId"), value.get("iiat"), expires)
+        if head is None:
+            return answer
+        _, grant, first_issued, answer["refresh_expires"] = head
+        if isinstance(grant, str) and 0 < len(grant) <= 256:
+            # Opaque dedup key for the expiry watch: a truncated hash, never
+            # the grant id itself. iiat (the chain's first issue, unchanged by
+            # rotation) tells apart two live chains under one grant.
+            key = "workrelay-chain:" + grant + (f":{first_issued}" if type(first_issued) is int else "")
+            answer["chain"] = hashlib.sha256(key.encode()).hexdigest()[:16]
+            row = db.execute("SELECT expires FROM records WHERE model='Grant' AND id=? AND (expires IS NULL OR expires>?)",
+                             (grant, now)).fetchone()
+            # A missing grant means the chain is already unusable.
+            answer["grant_expires"] = row[0] if row else now
+        return answer
+    finally:
+        db.execute("ROLLBACK")  # nothing was written
+
+
+def validate(command):
     require(isinstance(command, dict))
     model, action = command.get("model"), command.get("action")
     require(isinstance(model, str) and re.fullmatch(r"[A-Za-z]{2,80}", model))
     require(action in ("upsert", "find", "findByUid", "findByUserCode", "consume", "destroy", "revokeByGrantId", "admit", "expiry"))
+    require(action != "expiry" or model == "RefreshToken")
+    return model, action
+
+
+def execute(db, command, now=None):
+    model, action = validate(command)
     now = int(time.time()) if now is None else now
+    if action == "expiry":
+        return chain_expiry(db, now)
     size, wal = storage_bytes(db)
     if wal > WAL_CHECKPOINT_BYTES:
+        busy = db.execute("PRAGMA busy_timeout").fetchone()[0]
         db.execute("PRAGMA busy_timeout=100")
         try:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         finally:
-            db.execute("PRAGMA busy_timeout=10000")
+            db.execute(f"PRAGMA busy_timeout={busy}")
         size, _ = storage_bytes(db)
-    require(size <= WRITE_ADMISSION_BYTES)
+    require(size <= WRITE_ADMISSION_BYTES, "too_large")
     db.execute("BEGIN IMMEDIATE")
     quota_denied = False
     try:
-        require(storage_bytes(db)[0] <= WRITE_ADMISSION_BYTES)
+        require(storage_bytes(db)[0] <= WRITE_ADMISSION_BYTES, "too_large")
         # A bounded batch on every request prevents old OAuth artifacts from
         # accumulating forever. The writer lock serializes this and admission
         # across all issuer processes, including after restarts.
@@ -230,32 +364,6 @@ def execute(db, command, now=None):
                             now + CONSUMED_RETENTION_SECONDS, now + CONSUMED_RETENTION_SECONDS,
                             model, identifier))
                 answer = None
-        elif action == "expiry":
-            # Metadata only (two epoch seconds and an opaque chain key), never
-            # ids or payload fields: the most recently issued unconsumed
-            # refresh token (the active chain head) and its grant's expiry.
-            require(model == "RefreshToken")
-            head, head_iat = None, None
-            for content, expires in db.execute(
-                    """SELECT payload,expires FROM records WHERE model='RefreshToken'
-                    AND (expires IS NULL OR expires>?)""", (now,)).fetchall():
-                value = json.loads(content)
-                iat = value.get("iat")
-                if "consumed" in value or type(iat) is not int:
-                    continue
-                if head is None or iat > head_iat:
-                    head, head_iat = (value.get("grantId"), expires), iat
-            answer = {"refresh_expires": None, "grant_expires": None, "chain": None}
-            if head is not None:
-                answer["refresh_expires"] = head[1]
-                if isinstance(head[0], str) and 0 < len(head[0]) <= 256:
-                    # Opaque dedup key for the expiry watch: a truncated hash
-                    # of the grant id, never the id itself.
-                    answer["chain"] = hashlib.sha256(("workrelay-chain:" + head[0]).encode()).hexdigest()[:16]
-                    row = db.execute("SELECT expires FROM records WHERE model='Grant' AND id=? AND (expires IS NULL OR expires>?)",
-                                     (head[0], now)).fetchone()
-                    # A missing grant means the chain is already unusable.
-                    answer["grant_expires"] = row[0] if row else now
         elif action == "destroy":
             db.execute("DELETE FROM records WHERE model=? AND id=?", (model, command.get("id")))
             answer = None
@@ -273,29 +381,35 @@ def execute(db, command, now=None):
         raise
     # Commit the bounded expired-record cleanup even on quota denial; a legacy
     # over-quota database can then recover across repeated requests/restarts.
-    require(not quota_denied)
+    require(not quota_denied, "too_large")
     return answer
 
 
-TRANSIENT_ATTEMPTS = 3
-
-
-def run(directory, command, attempts=TRANSIENT_ATTEMPTS, sleep=time.sleep):
+def run(directory, command, attempts=TRANSIENT_ATTEMPTS, sleep=time.sleep, budget=BUDGET_SECONDS):
     """connect + execute, retrying only transient SQLite contention.
 
     execute() runs in one IMMEDIATE transaction and rolls back on any error, so
     a failed attempt changed nothing and retrying it cannot consume a refresh
     token twice. Policy/validation failures (ValueError) are never retried.
+    All attempts and their lock waits share `budget` seconds.
     """
+    _, action = validate(command)
+    deadline = time.monotonic() + budget
     for attempt in range(attempts):
         db = None
+        attempt_deadline = time.monotonic() + max(0, deadline - time.monotonic()) / (attempts - attempt)
         try:
-            db = connect(directory)
+            wait = attempt_deadline - time.monotonic()
+            db = connect_readonly(directory, wait) if action == "expiry" else connect(directory, wait)
+            if db is None:
+                return dict(NO_CHAIN)
+            set_busy_timeout(db, attempt_deadline - time.monotonic())
             answer = execute(db, command)
         except (sqlite3.OperationalError, FileNotFoundError):
-            if attempt + 1 == attempts:
+            pause = 0.05 * (attempt + 1)
+            if attempt + 1 == attempts or time.monotonic() + pause >= deadline:
                 raise
-            sleep(0.05 * (attempt + 1))
+            sleep(pause)
             continue
         finally:
             if db is not None:
@@ -317,8 +431,9 @@ def main():
         answer = run(sys.argv[1], command)
         print(json.dumps(answer, separators=(",", ":")))
         return 0
-    except Exception:
-        print('{"error":"private issuer storage unavailable"}', file=sys.stderr)
+    except Exception as error:
+        print(json.dumps({"error": "private issuer storage unavailable", "reason": failure_reason(error)},
+                         separators=(",", ":")), file=sys.stderr)
         return 2
 
 
