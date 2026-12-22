@@ -510,6 +510,34 @@ def resume_exit_code(results):
     return 0 if statuses <= RESUME_OK else EXIT_RESUME_INCOMPLETE
 
 
+def attest_local(path, provider=None):
+    """Check the pinned guard files on disk against the private config.
+
+    Reads only the config and the pinned files: no token, no service, no model
+    request. It does not prove the guard is active in OpenCode; that is what
+    `workrelay-attest` checks.
+    """
+    from .attestor import AttestationError, PROVIDER_PACKAGES, verify_local_pins
+    p = Path(path).expanduser().resolve()
+    require(p.is_file() and p.stat().st_uid == os.getuid() and p.stat().st_mode & 0o077 == 0,
+            "private configuration missing, foreign-owned or permissions too broad")
+    config = json.loads(p.read_text())
+    require(isinstance(config, dict), "invalid configuration or local state")
+    if provider is None:
+        model = config.get("model")
+        provider = model.get("providerID") if isinstance(model, dict) else None
+    require(isinstance(provider, str) and provider in PROVIDER_PACKAGES,
+            "model must explicitly use supported OpenAI or Anthropic OAuth; no fallback")
+    try:
+        verify_local_pins(config, provider)
+    except AttestationError as error:
+        print(json.dumps({"error": "local guard pins unverified", "code": "ATTESTATION_FAILED",
+                          "attestation_check_id": error.check_id}), file=sys.stderr)
+        return EXIT_ERROR
+    print(json.dumps({"local_pins": "verified", "provider": provider, "guard_active": "not_checked"}))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Scoped local OpenCode task adapter")
     parser.add_argument("--config", default=os.environ.get("AGENT_COMPUTER_BRIDGE_CONFIG", ""))
@@ -561,6 +589,9 @@ def main(argv=None):
     roots.add_argument("--all-interrupted", action="store_true",
                        help="every root in the private task ledger owned by --owner in the configured workspace, "
                             "plus every root session created through managed control (managed-control.sqlite)")
+    attest = commands.add_parser("attest", help="Check the pinned guard files on disk (exit 0 verified, 2 not); no service or token needed")
+    attest.add_argument("--local", action="store_true", required=True, help="local file pins only; the full route check is workrelay-attest")
+    attest.add_argument("--provider", choices=("openai", "anthropic"), help="default: the configured model's provider")
     args = parser.parse_args(argv)
     db = None
     try:
@@ -569,6 +600,8 @@ def main(argv=None):
             if args.stdin_text:
                 args.text = sys.stdin.read(16002)
         require(bool(args.config), "set --config to a private config file")
+        if args.command == "attest":
+            return attest_local(args.config, args.provider)
         config, token, directory, state = load_config(args.config)
         config["_private_path"] = str(Path(args.config).expanduser().resolve())
         client = InstalledClient(config) if config.get("transport") == "installed-client" else Client(config, token)
