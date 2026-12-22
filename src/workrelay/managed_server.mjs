@@ -394,6 +394,19 @@ export function createManagedReader(expected, readBinding, { loadService = path 
       }
       return harnessTaskOutcome(harnessStateDir, root.location?.directory, root.id);
     };
+    // Running sessions only (root first, at most 5): is a tool call in
+    // progress? null when a read fails (unknown, not "no").
+    const toolRunningFor = async (session, rootActive, tree) => {
+      let toolRunning = false;
+      for (const id of [...(rootActive ? [session.id] : []), ...tree.children.filter(child => child.status === 'running').map(child => child.session_id)].slice(0, 5)) {
+        try {
+          const page = (await nativeJSON(`/api/session/${id}/message?` + new URLSearchParams({ limit: '3', order: 'desc' }), 2000000))?.data;
+          if (!Array.isArray(page)) { toolRunning = null; continue; }
+          if (toolRunningIn(page)) return true;
+        } catch { toolRunning = null; }
+      }
+      return toolRunning;
+    };
     if (action === 'session_watch' || action === 'activity_overview') {
       // Operator-only views (notifier poller and loopback live view). Same
       // separate operatorActions reader as approvals; never an MCP tool.
@@ -412,16 +425,7 @@ export function createManagedReader(expected, readBinding, { loadService = path 
         const failedChildren = tree.children.filter(child => child.status === 'failed').map(child => child.session_id).slice(0, 10);
         const interruptedChildren = tree.children.filter(child => child.status === 'interrupted').map(child => child.session_id).slice(0, 10);
         const outcome = await taskOutcomeFor(session);
-        // Running sessions only (root first, at most 5): is a tool call in
-        // progress? null when a read fails (unknown, not "no").
-        let toolRunning = false;
-        for (const id of [...(rootActive ? [session.id] : []), ...tree.children.filter(child => child.status === 'running').map(child => child.session_id)].slice(0, 5)) {
-          try {
-            const page = (await nativeJSON(`/api/session/${id}/message?` + new URLSearchParams({ limit: '3', order: 'desc' }), 2000000))?.data;
-            if (!Array.isArray(page)) { toolRunning = null; continue; }
-            if (toolRunningIn(page)) { toolRunning = true; break; }
-          } catch { toolRunning = null; }
-        }
+        const toolRunning = await toolRunningFor(session, rootActive, tree);
         stillBound();
         return { session_id: session.id, title: managedText(session.title, 120).text, directory: session.location.directory,
           project_id: typeof session.projectID === 'string' && session.projectID.length <= 160 ? 'project_' + createHash('sha256').update(session.projectID).digest('hex') : null,
@@ -906,12 +910,16 @@ export function createManagedReader(expected, readBinding, { loadService = path 
       const tree = await sessionTree(value.data, active, { maxDepth: 3, maxSessions: 25 });
       const taskOutcome = await taskOutcomeFor(value.data);
       const context = input.include_messages === true ? await read('messages', input, claims, value.data.id, observe) : { omission: 'Request include_messages:true for visible context.' };
+      // Only workrelay_server_wait asks for this (extra message reads, and a
+      // liveness hint that must not change the read revision).
+      const toolRunning = input.tool_activity === true ? await toolRunningFor(value.data, rootActive, tree) : undefined;
       if (JSON.stringify(readBinding()) !== JSON.stringify(binding)) deny();
       return { ...projection(value.data, rootActive, taskOutcome), ...treeFields(value.data, rootActive, tree), server_id: managedServerID(binding), context,
         // Activity marker (newest native update in the walked tree) and root idle time:
         // a new turn changes the read revision, and wait can detect stalls/early idle.
         last_activity_at: Math.max(0, ...[...tree.meta.values()].map(item => item.updated)),
         idle_at: Number.isSafeInteger(value.data.time?.idle) ? value.data.time.idle : null,
+        ...(toolRunning !== undefined ? { tool_running: toolRunning } : {}),
         return_action: { tool: 'workrelay_server_read', arguments: { session_id: input.session_id, include_messages: true, limit: input.limit ?? 10 } },
         progress: { verification: 'unverified', source: 'native_session_metadata_and_requested_visible_text',
           limitation: 'Runtime success/idle and assistant text are not authoritative task checks. Permission/question decisions require the native request and an explicit supported decision action; continuation text never grants approval.' } };

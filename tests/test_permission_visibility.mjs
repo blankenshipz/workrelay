@@ -10,7 +10,7 @@ import argon2 from 'argon2';
 import { createManagedReader, harnessTaskOutcome, HARNESS_UNREADABLE } from '../src/workrelay/managed_server.mjs';
 import { createPermissionNotifier, validateNotifySettings } from '../src/workrelay/permission_notify.mjs';
 import { createLocalInteractions } from '../src/workrelay/issuer_interactions.mjs';
-import { validateConfig } from '../src/workrelay/mcp.mjs';
+import { validateConfig, waitForSessionEvent } from '../src/workrelay/mcp.mjs';
 
 const client = 'https://chatgpt.com/oauth/client.json';
 const router = 'ses_workrelay_router0000000000000001';
@@ -359,6 +359,28 @@ test('operator page requires password, single-use CSRF and origin before any dec
   const res = { statusCode: 0, writeHead(code) { this.statusCode = code; }, end() {}, setHeader() {} };
   assert.equal(await plain({ url: '/operator/permissions', method: 'GET', headers: {}, socket: {} }, res), true);
   assert.equal(res.statusCode, 404);
+});
+
+test('read reports tool_running only when asked (the wait path), so a long tool call is not a stall', async () => {
+  const { state, fetcher } = fixture({ permissions: {} });
+  state.sessions[router].time = { idle: 1, updated: 100 };
+  state.messages = { [builder]: [{ id: 'msg_t', type: 'assistant', time: { created: 100 },
+    content: [{ type: 'tool', name: 'bash', state: { status: 'running', input: { command: 'pytest' } } }] }] };
+  const reader = readerFor(fetcher);
+  const plain = await reader('read', { session_id: router }, claims);
+  assert.equal(Object.hasOwn(plain, 'tool_running'), false);
+  assert.equal(state.calls.some(call => call.includes('/message')), false, 'an ordinary read makes no extra message reads');
+  const readOnce = () => reader('read', { session_id: router, tool_activity: true }, claims);
+  assert.equal((await readOnce()).tool_running, true);
+  const wait = (minutes, toolStallMs) => { let clock = 100 + minutes * 60_000;
+    return waitForSessionEvent(readOnce, { sessionID: router, toolStallMs, now: () => clock, sleep: async ms => { clock += ms; } }); };
+  assert.equal((await wait(20)).status, 'timeout');
+  const hung = await wait(31);
+  assert.equal(hung.event, 'stalled'); assert.equal(hung.tool_running, true);
+  assert.equal((await wait(20, 15 * 60_000)).event, 'stalled');
+  state.messages[builder][0].content[0].state.status = 'completed';
+  const quiet = await wait(20);
+  assert.equal(quiet.event, 'stalled'); assert.equal(quiet.tool_running, false);
 });
 
 test('operator session_watch: tree status, live asks with preview and directory, last activity; operator reader only', async () => {

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.2 - 2026-12-22
+
+Resume, operator sign-in, notifier and gateway recovery fixes. Nothing here can approve an ask.
+
+- **A lost resume is really sent again.** A resume send older than 15 minutes that the idle root never consumed no longer leaves its children marked as resumed, so `resume-interrupted` resumes them again, also under the same restart id (the message ID then includes an attempt number). The guarded transport and the notifier apply the same rule, and the notifier suggests a new `resume_operation_id` for those children.
+- **Junk POSTs cannot use up the operator's sign-in.** On the operator pages a POST without a live session must be a sign-in with the exact `Origin` and a valid unspent nonce; anything else gets 403 before any budget is charged. Valid sign-ins have their own budget per page. Password checks (operator pages and OAuth login) run one at a time with at most 8 waiting; past that the request gets 503.
+- **Notifications survive a gateway outage.** Undelivered `finished`, `failed` and `permission_auto_denied` events are kept for at least 72 hours; `undelivered_max_age_hours` (default 6) now limits only asks unless it is set higher. A target whose lifetime ran out while the gateway was down is checked and delivered to once more before it expires. Events held by an expiring target are written to the drop log as `target_expired`. A target stays with its agent's listener even when the remembered agent name has expired.
+- **`workrelay_server_wait` honours `tool_stall_minutes`.** The wait path never saw whether a tool was running, so any tool call longer than 10 minutes was reported as `stalled`. It now checks, and a running tool counts as activity up to the configured limit (default 30 minutes). `workrelay_server_read` output is unchanged.
+- **Gateway start and supervision.** New opt-in `WORKRELAY_REPAIR_MODES=1` for `start-gateway.sh` removes group/other access from private paths after a restore (own, non-symlink paths only; each repair is logged). The supervisor always sets it. A pid counts as the gateway only when it is a `node` process whose last two arguments are `mcp.mjs` and this config. The default start wait is 15 s (was 5 s). `WORKRELAY_SUPERVISE_ALERT` runs only when the state changes, remembered in `<gateway>/supervise.state`, and a gateway that stops listening gets up to 4 s to save its state before it is killed.
+- **Gateway health.** The private-file check runs every 15 minutes as well as at startup, and also covers parent directories (0700), `gateway.log` and `expiry-watch.json`. Recovery sends one event with `recovered: true` (`workrelay.gateway.health` events now carry `recovered`). With no operator alert channel, one startup line says so. Gateway log lines have UTC timestamps. SIGTERM, SIGINT and uncaught errors save the notifier state and write one `gateway exit:` line without message text.
+- **Issuer expiry watch.** Announced warnings are kept in `<issuer_state_dir>/expiry-watch.json` (0600), so a restart neither repeats one nor misses a chain that expired meanwhile. The expiry query is a plain read with no write lock or cleanup. A failed query is retried once after 5 s, then reported as `expiry_query_failed:<code>`; an unhealthy store is checked every minute. The chain key now includes the chain's first issue time, so two chains under one grant are told apart. Renewing a grant writes one `issuer grant renewed by an authorization:` line.
+- **Issuer store.** All attempts and lock waits of one store command share 8 s, below the gateway's 10 s kill timer. Failures carry a closed reason code only.
+- **`workrelay attest --local [--provider openai|anthropic]`** checks the pinned guard files on disk without a running service or token. It does not show that the guard is active.
+
 ## 0.7.1 - 2026-12-10
 
 Fixes from the Dec 10 Fable review of 0.7.0 (M1-M6 and Lows).

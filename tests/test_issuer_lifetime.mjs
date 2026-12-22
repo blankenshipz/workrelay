@@ -68,9 +68,11 @@ function memoryAdapter(store) {
 }
 
 test('actual provider: a refreshing chain slides past 14 days and stops at the absolute cap', async t => {
-  const realNow = Date.now;
+  // Frozen between steps: a ticking clock could cross a second mid-test and make
+  // the capped lifetimes one second shorter.
+  const realNow = Date.now, start = realNow();
   let offset = 0;
-  Date.now = () => realNow() + offset;
+  Date.now = () => start + offset;
   t.after(() => { Date.now = realNow; });
   const store = new Map();
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'jwk' });

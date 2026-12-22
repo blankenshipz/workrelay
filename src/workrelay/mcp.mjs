@@ -394,7 +394,8 @@ export const waitViewFromRead = read => ({ session_id: read.session_id, title: r
   failed_children: (read.children?.items ?? []).filter(child => child.status === 'failed').map(child => child.session_id),
   pending: read.pending_permissions?.items ?? [], task_outcome: read.task_outcome?.status ?? null, task_detail: read.task_outcome,
   last_activity_at: Number.isSafeInteger(read.last_activity_at) ? read.last_activity_at : null,
-  idle_at: Number.isSafeInteger(read.idle_at) ? read.idle_at : null });
+  idle_at: Number.isSafeInteger(read.idle_at) ? read.idle_at : null,
+  tool_running: typeof read.tool_running === 'boolean' ? read.tool_running : null }); // null: unknown
 export const WAIT_MAX_SECONDS = 50; // the gateway bridge limit is 60 s
 // Poll `readOnce` until an event or the deadline. Never exceeds WAIT_MAX_SECONDS:
 // each read is raced against the remaining budget (a slow tree read returns the
@@ -473,7 +474,7 @@ function createStartStore(file) {
   };
 }
 function mcp(config, invoke, events, managedReader, eventTools, audit, notifier) {
-  const server = new McpServer({ name: 'workrelay', version: '0.7.1' },
+  const server = new McpServer({ name: 'workrelay', version: '0.7.2' },
     { ...(events ? { capabilities: { events: {} } } : {}),
       instructions: managedReader ? 'To start work in one call use workrelay_server_start {project, agent, text}; it returns session_id, status and queued_behind. Otherwise start with workrelay_server_discover({}) for explicitly authorized managed-server access, or workrelay_discover({}) for ordinary scoped work. Only a human operator answers permission asks; message/steer/resume report queued_behind ask|busy so you know your input is waiting. Server tools verify the pinned principal and client on every call. No enrollment is needed for approved server access. Message queues to the existing owner with native approvals and financial admission; interrupt is not rollback and does not cancel descendants. Reuse operation_id and identical inputs after uncertainty; do not blindly replay. When Events are enabled, session.completed/session.failed/session.needs_input accept the returned server_id and optional session_id; omitting session_id monitors the bound server. Events reconcile observed state, not transcript/history; idle is not completion and does not establish that a child completed before its parent became idle. Unsubscribe stops monitoring, not ordinary work.' + (notifier ? NOTIFY_ONBOARDING : '') :
         'Start with workrelay_discover({}) when asked to show available work. It needs no task key or grant ID. Follow returned actions and next_offset. Runs and enrolled sessions are not agent definitions. Never infer access to unlisted sessions.' });
@@ -584,7 +585,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
   }, async (input, ctx) => {
     try {
       const claims = ctx.http?.authInfo?.extra?.managedClaims;
-      const output = await waitForSessionEvent(() => managedReader('read', { session_id: input.session_id }, claims),
+      const output = await waitForSessionEvent(() => managedReader('read', { session_id: input.session_id, tool_activity: true }, claims),
         { sessionID: input.session_id, toolStallMs: config.session_notify?.tool_stall_minutes && config.session_notify.tool_stall_minutes * 60000, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}),
           ...(input.after !== undefined ? { after: typeof input.after === 'number' ? input.after : Date.parse(input.after) } : {}) });
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
