@@ -166,7 +166,7 @@ test('expiry watch logs one line and alerts once per band, without token values'
     now: () => now, log: line => logOnly.push(line) });
   assert.equal((await quiet.check()).hours_left, 1);
   assert.equal(logOnly.length, 1);
-  const failing = createExpiryWatch({ query: async () => { throw Error('private issuer storage unavailable'); }, warnSeconds: 3600, log: line => logOnly.push(line) });
+  const failing = createExpiryWatch({ query: async () => { throw Error('private issuer storage unavailable'); }, warnSeconds: 3600, retryMs: 1, log: line => logOnly.push(line) });
   assert.equal(await failing.check(), null);
   assert.equal(logOnly.length, 1);
 });

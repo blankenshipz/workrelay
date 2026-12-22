@@ -18,9 +18,9 @@ import { auditSettings, createToolAudit } from './tool_audit.mjs';
 import { createManagedEventTools, managedEventToolDefinitions } from './managed_event_tools.mjs';
 import { createManagedEventSource } from './managed_event_source.mjs';
 import { createManagedReader, managedServerID, managedClientID } from './managed_server.mjs';
-import { createIssuerAdapter, issuerChainExpiry } from './oidc_adapter.mjs';
-import { createExpiryWatch } from './issuer_expiry.mjs';
-import { configFailureReason, createHealthReporter, privateFilePreflight } from './gateway_health.mjs';
+import { createIssuerAdapter, issuerChainExpiry, STORE_KILL_MS } from './oidc_adapter.mjs';
+import { createExpiryWatch, EXPIRY_CHECK_INTERVAL_MS, EXPIRY_STATE_FILE } from './issuer_expiry.mjs';
+import { configFailureReason, createHealthReporter, installExitHandlers, reportPreflight } from './gateway_health.mjs';
 import { createUnexposedIssuerPolicy, tokenLifetime, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
 import { createPermissionNotifier, createOperatorAlert, validateNotifySettings } from './permission_notify.mjs';
@@ -876,6 +876,9 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
   return server;
 }
 
+// One gateway.log line, with a UTC timestamp.
+const logLine = message => process.stderr.write(`${new Date().toISOString()} ${message}\n`);
+
 // `<bridge state_dir>/resume-after-restart.json` (written by `workrelay
 // resume-interrupted`), or undefined when the bridge config is unreadable.
 let resumePathCache;
@@ -899,7 +902,7 @@ export function createGateway(rawConfig, options = {}) {
   // Self-check failures (file modes, issuer store, audit writes) are logged and
   // sent to the operator alert channels once per distinct reason (M4).
   let healthAlert = null;
-  const health = createHealthReporter({ log: message => process.stderr.write(message + '\n'), alert: event => healthAlert?.(event),
+  const health = createHealthReporter({ log: logLine, alert: event => healthAlert?.(event),
     ...(options.now ? { now: options.now } : {}) });
   const audit = auditLog ? createToolAudit({ ...auditLog, codes: { denialCodes: CONTROL_DENIAL_CODES, checkIds: ATTESTATION_CHECK_IDS },
     onFailure: reason => health.report('tool_audit', reason), onSuccess: () => health.clear('tool_audit') }) : null;
@@ -956,7 +959,7 @@ export function createGateway(rawConfig, options = {}) {
     approvalUrl: localOperatorPort ? `http://127.0.0.1:${localOperatorPort}/operator/permissions` : undefined,
     watch: sessionID => activityReader('session_watch', { session_id: sessionID, directories: activityDirectories() }, operatorClaims()),
     ...(options.notifyTransport ? { transport: options.notifyTransport } : {}),
-    log: message => process.stderr.write(message + '\n') }) : null;
+    log: logLine }) : null;
   if (config.issuer_mode === 'self-hosted') {
     const settings = privateIssuerFile(config.issuer_state_dir, 'issuer.json');
     const human = privateIssuerFile(config.issuer_state_dir, 'human.json', 4096);
@@ -975,6 +978,8 @@ export function createGateway(rawConfig, options = {}) {
       fetchClientDocument: options.fetchClientDocument,
       preapproveChatGPT: config.issuer_preapprove_chatgpt ?? false,
       tokenLifetime: config.issuer_token_lifetime,
+      onGrantRenewed: ({ previous, expires }) => logLine('issuer grant renewed by an authorization: ' +
+        `expires_at=${new Date(expires * 1000).toISOString()} previous_expires_at=${previous === null ? 'none' : new Date(previous * 1000).toISOString()}`),
       onAuthorizationOutcome: config.issuer_authorization_observation?.enabled === true ? createAuthorizationOutcomeDiagnostic(config.issuer_state_dir) : undefined,
       onTokenError: config.issuer_token_error_observation?.enabled === true ? createTokenErrorDiagnostic(config.issuer_state_dir) : undefined,
       onPreapprovalDenied: config.issuer_preapproval_observation?.enabled === true ?
@@ -1017,18 +1022,19 @@ export function createGateway(rawConfig, options = {}) {
     expiryWatch = createExpiryWatch({ query: options.issuerExpiryQuery ?? (() => issuerChainExpiry(config.issuer_state_dir)),
       warnSeconds: tokenLifetime(config.issuer_token_lifetime ?? {}).warnSeconds,
       ...(options.now ? { now: options.now } : {}), ...(options.expiryIntervalMs ? { intervalMs: options.expiryIntervalMs } : {}),
-      log: message => process.stderr.write(message + '\n'),
-      onQuery: ok => ok ? health.clear('issuer_store') : health.report('issuer_store', 'expiry_query_failed'),
+      log: logLine,
+      statePath: join(config.issuer_state_dir, EXPIRY_STATE_FILE),
+      ...(options.expiryRetryMs !== undefined ? { retryMs: options.expiryRetryMs } : {}),
+      onQuery: (ok, reason) => ok ? health.clear('issuer_store') : health.report('issuer_store', `expiry_query_failed:${reason}`),
       ...(alert ? { alert } : {}) });
   }
-  // Startup preflight (the real entry point passes configPath; tests opt in):
-  // sensitive files must be 0600, ours, regular and singly linked. Reported,
-  // not fatal: each file is still enforced where it is used.
+  // Preflight at startup and every 15 minutes (the real entry point passes
+  // configPath; tests opt in): sensitive files must be 0600, ours, regular and
+  // singly linked, in 0700 directories. Reported, not fatal: each file is still
+  // enforced where it is used.
   const preflight = options.configPath !== undefined || options.privatePreflight === true;
-  if (preflight) {
-    for (const failure of privateFilePreflight(config, { configPath: options.configPath, sessionNotifyPaths }))
-      health.report('private_file', failure.reason, `${failure.key}:${failure.file}`);
-  }
+  const runPreflight = () => reportPreflight(health, config, { configPath: options.configPath, sessionNotifyPaths });
+  if (preflight) runPreflight();
   // Local-admin-only file. Any token hash revocation conservatively disables
   // this sole principal and its subscriptions until an explicit admin re-enable.
   // There is no verified issuer disconnect hook or token-to-subscription map.
@@ -1058,7 +1064,7 @@ export function createGateway(rawConfig, options = {}) {
     const ready = (options.issuerStoreCheck ?? spawnSync)('/usr/bin/python3', ['-m', 'workrelay.oidc_store', config.issuer_state_dir], {
       env: { PATH: '/usr/bin:/bin', PYTHONPATH: resolve(dirname(fileURLToPath(import.meta.url)), '..') },
       input: JSON.stringify({ model: 'Issuer', action: 'find', id: 'startup-readiness' }),
-      encoding: 'utf8', timeout: 3000, maxBuffer: 256,
+      encoding: 'utf8', timeout: STORE_KILL_MS, maxBuffer: 256,
     });
     return !ready.error && ready.status === 0 && ready.stdout.trim() === 'null';
   };
@@ -1635,7 +1641,7 @@ export function createGateway(rawConfig, options = {}) {
       try { await issuerInteraction.operatorLoopback(req, res, `http://${host}`); }
       catch { if (!res.headersSent) failure(res, 403, 'denied'); else res.destroy(); }
     });
-    operatorServer.on('error', () => process.stderr.write('operator loopback listener unavailable\n'));
+    operatorServer.on('error', () => logLine('operator loopback listener unavailable'));
     server.operatorServer = operatorServer;
     server.on('listening', () => {
       // Same lifetime as the gateway; loopback only, never a public address.
@@ -1644,6 +1650,15 @@ export function createGateway(rawConfig, options = {}) {
     server.on('close', () => { operatorServer.close(); operatorServer.closeAllConnections?.(); });
   }
   server.health = health;
+  server.on('listening', () => {
+    if (!alert) logLine('gateway health: no operator alert channel configured (operator_approvals notify command/webhook or an unscoped ' +
+      'session_notify default target); health and expiry alerts are written to gateway.log only');
+  });
+  if (preflight) {
+    const timer = setInterval(() => { try { runPreflight(); } catch { /* tried again next time */ } }, options.healthIntervalMs ?? EXPIRY_CHECK_INTERVAL_MS);
+    timer.unref?.();
+    server.on('close', () => clearInterval(timer));
+  }
   if (expiryWatch) {
     server.expiryWatch = expiryWatch;
     server.on('listening', () => expiryWatch.start());
@@ -1674,10 +1689,12 @@ export function createGateway(rawConfig, options = {}) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const config = readPrivateConfig(process.argv[2]);
-    createGateway(config, { configPath: process.argv[2] }).listen(config.port, '127.0.0.1');
+    const server = createGateway(config, { configPath: process.argv[2] });
+    installExitHandlers(server, { log: logLine });
+    server.listen(config.port, '127.0.0.1');
   } catch {
     let reason = 'gateway_setup_failed';
     try { readPrivateConfig(process.argv[2]); } catch { try { reason = configFailureReason(process.argv[2]); } catch { reason = 'config_unavailable'; } }
-    process.stderr.write(`private MCP configuration unavailable: reason=${reason}\n`); process.exitCode = 2;
+    logLine(`private MCP configuration unavailable: reason=${reason}`); process.exitCode = 2;
   }
 }
