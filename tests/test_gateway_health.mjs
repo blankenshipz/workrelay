@@ -320,6 +320,22 @@ test('expiry state: a healthy chain that was revoked or replaced is never called
   assert.deepEqual(f.alerts, []);
 });
 
+test('expiry watch: a chain announced as expired and then renewed inside the window is warned about again', async () => {
+  const f = await watchFixture(), expires = f.sec + 48 * HOUR;
+  f.answer = { chain: 'aa11', refresh_expires: expires, grant_expires: expires };
+  await f.boot();
+  f.sec = expires + HOUR; // still listed, but past its expiry
+  await f.boot(); await f.boot();
+  assert.deepEqual(f.alerts, ['refresh_chain 72h', 'refresh_chain expired']);
+  f.alerts.length = 0;
+  const renewed = f.sec + 40 * HOUR;
+  f.answer = { chain: 'aa11', refresh_expires: renewed, grant_expires: renewed };
+  await f.boot(); await f.boot();
+  assert.deepEqual(f.alerts, ['refresh_chain 72h'], 'valid again: the current band, once');
+  for (const left of [20 * HOUR, HOUR / 2, 0]) { f.sec = renewed - left; await f.boot(); await f.boot(); }
+  assert.deepEqual(f.alerts, ['refresh_chain 72h', 'refresh_chain 24h', 'refresh_chain 1h', 'refresh_chain expired']);
+});
+
 test('expiry watch: two live chains taking turns as the head alert once each per band', async () => {
   const f = await watchFixture();
   for (let turn = 0; turn < 6; turn++) {

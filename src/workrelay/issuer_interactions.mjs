@@ -28,6 +28,14 @@ const MAX_CSRF = 128;
 //   nonce issued here; anything else gets 403 before any budget is charged, so
 //   junk POSTs cannot use up the operator's sign-in. Valid sign-ins have their
 //   own per-site budget, which also bounds the spent markers.
+// - A password that is never checked (empty or over 256 bytes) is refused
+//   uncharged, and while the account is locked a public sign-in gets 429
+//   without using the budget or its nonce.
+// - Not protected: a client that fetches the form and submits five wrong
+//   passwords locks OAuth login and the public page for 15 minutes. That is
+//   the brute-force limit itself; behind the TLS proxy all callers share one
+//   IP, so it cannot be split per caller. Signed-in operators and the loopback
+//   page are unaffected.
 const MAX_OPERATOR_CSRF = 64;
 const OPERATOR_PREFIX = Object.freeze({ public: 'op_', loopback: 'lo_' });
 const operatorRows = prefix => `uid LIKE '${prefix.replace('_', '\\_')}%' ESCAPE '\\'`;
@@ -445,6 +453,9 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   function clearLoopbackAttempts(accountId) {
     try { db.prepare('DELETE FROM attempts WHERE account=?').run('loopback:' + accountId); } catch { /* best effort */ }
   }
+  // Read-only; reserveAttempt still decides under the write lock.
+  const accountLocked = accountId => db.prepare('SELECT locked FROM attempts WHERE account=?').get(accountId)?.locked > Date.now();
+  const checkablePassword = value => Boolean(value) && Buffer.byteLength(value) <= 256;
   function reserveAttempt(accountId) {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -597,11 +608,18 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     try { fields = await body(req, ['flow', 'csrf', 'password', 'session_id', 'permission_id', 'decision']); } catch { send(res, 403); return true; }
     // Before any charge: such a form would never spend its nonce.
     if (fields.has('password') && ['session_id', 'permission_id', 'decision'].some(key => fields.has(key))) { send(res, 403); return true; }
+    if (fields.has('password') && !checkablePassword(fields.get('password'))) { send(res, 403); return true; }
     const cookie = cookieValue(req, site.flowCookie);
+    // Loopback: exponential delay, never a hard lock, and its attempts do not
+    // count toward the account lock shared by OAuth and the public page.
+    const loopback = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie;
     if (!signedIn) {
       // Only a sign-in with a valid nonce is charged; the rest costs a caller
       // nothing but its own 403.
       if (!fields.has('password') || !checkSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
+      // Sign-ins refused by the lock must not also use up the budget needed
+      // once it ends; the form stays usable.
+      if (!loopback && accountLocked(readHuman().accountId)) { send(res, 429); return true; }
       const admitted = admit(req, siteKey(site));
       if (admitted !== 200) { send(res, admitted); return true; }
     }
@@ -609,15 +627,11 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (!cookie || !consumeSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
-      // Loopback: exponential delay, never a hard lock, and its attempts do not
-      // count toward the account lock shared by OAuth and the public page.
-      const loopback = site.sessionCookie === LOOPBACK_OPERATOR_SITE.sessionCookie;
       if (loopback) {
         const wait = reserveLoopbackAttempt(human.accountId);
         if (wait > 0) await sleep(wait);
       } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
-      const password = fields.get('password');
-      const verified = Boolean(password) && Buffer.byteLength(password) <= 256 && await verifyPassword(human.verifier, password);
+      const verified = await verifyPassword(human.verifier, fields.get('password'));
       if (!verified) { send(res, verified === null ? 503 : 403); return true; }
       if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
@@ -710,11 +724,10 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
           !consume(uid, details, cookie, fields.get('csrf'))) return deny('csrf_session_binding');
       res.setHeader('set-cookie', `${COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
       if (name === 'login') {
-        if (fields.has('decision') || !fields.has('password')) { send(res, 403); return true; }
+        if (fields.has('decision') || !checkablePassword(fields.get('password'))) { send(res, 403); return true; }
         const human = readHuman();
         if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
-        const password = fields.get('password');
-        const verified = Boolean(password) && Buffer.byteLength(password) <= 256 && await verifyPassword(human.verifier, password);
+        const verified = await verifyPassword(human.verifier, fields.get('password'));
         if (!verified) { send(res, verified === null ? 503 : 403); return true; }
         await provider.interactionFinished(req, res, { login: { accountId: human.accountId, remember: false, amr: ['pwd'] } }, { mergeWithLastSubmission: false });
         return true;

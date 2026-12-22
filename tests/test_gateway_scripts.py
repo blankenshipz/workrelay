@@ -16,7 +16,8 @@ FAKE = r"""
 import net from 'node:net';
 const mode = process.env.FAKE_MODE || 'listen';
 if (mode === 'exit') { process.stderr.write('private MCP configuration unavailable\n'); process.exit(2); }
-if (mode === 'deaf') setInterval(() => {}, 1000);
+if (mode === 'stubborn') process.on('SIGTERM', () => {});
+if (mode === 'deaf' || mode === 'stubborn') setInterval(() => {}, 1000);
 else net.createServer(s => s.end()).listen(Number(process.env.FAKE_PORT), '127.0.0.1');
 """
 
@@ -53,7 +54,7 @@ class GatewayScripts(unittest.TestCase):
         shutil.copy(START, self.g / 'start-gateway.sh')
         self.port = free_port()
         self.env = {**os.environ, 'WORKRELAY_ROOT': str(self.root), 'WORKRELAY_GATEWAY_PORT': str(self.port),
-                    'FAKE_PORT': str(self.port), 'WORKRELAY_START_WAIT': '15'}  # polls: only a slow host waits
+                    'FAKE_PORT': str(self.port), 'WORKRELAY_START_WAIT': '45'}  # polls: only a slow host waits
         self.extra = []
 
     def tearDown(self):
@@ -92,7 +93,7 @@ class GatewayScripts(unittest.TestCase):
     def test_concurrent_starts_leave_one_gateway_with_pid_file(self):
         procs = [subprocess.Popen(['bash', str(self.g / 'start-gateway.sh')], env=self.env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(3)]
-        outs = [p.communicate(timeout=30) for p in procs]
+        outs = [p.communicate(timeout=90) for p in procs]
         self.assertEqual([p.returncode for p in procs], [0, 0, 0], outs)
         stdout = [o for o, _ in outs]
         self.assertEqual(sum('started pid' in o for o in stdout), 1, stdout)
@@ -229,6 +230,141 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(r.returncode, 4)
         self.assertIn('did not listen', r.stderr)
         self.assertFalse((self.g / 'gateway.pid').exists())
+
+    def gateways(self):
+        """Every live process naming our config last (wrappers included)."""
+        found = []
+        for d in os.listdir('/proc'):
+            try:
+                cmd = Path(f'/proc/{d}/cmdline').read_bytes() if d.isdigit() else b''
+            except OSError:
+                continue
+            if cmd.endswith(b'mcp.mjs\0' + os.fsencode(self.g / 'mcp.json') + b'\0'):
+                found.append(int(d))
+        return found
+
+    def test_start_timeout_leaves_no_process_behind(self):
+        r = self.start(FAKE_MODE='deaf', WORKRELAY_START_WAIT='1')
+        self.assertEqual(r.returncode, 4)
+        self.assertIn('; stopped', r.stderr)
+        self.assertEqual(self.gateways(), [])
+        # One that ignores SIGTERM is killed before the pid file goes.
+        r = self.start(FAKE_MODE='stubborn', WORKRELAY_START_WAIT='6')  # time to install its handler
+        self.extra += self.gateways()
+        self.assertEqual(r.returncode, 4)
+        self.assertIn('killed (ignored SIGTERM)', r.stderr)
+        self.assertEqual(self.extra, [], 'no orphan gateway')
+        self.assertFalse((self.g / 'gateway.pid').exists())
+        self.assertIn('killed (ignored SIGTERM)', (self.g / 'gateway.log').read_text())
+        self.assertEqual(self.start().returncode, 0, 'the next start is not blocked')
+
+    def wrapper(self, name='node-wrapper', shebang='#!/bin/bash'):
+        path = self.tmp / name
+        path.write_text(f'{shebang}\nnode "$@"\nexit $?\n')  # no exec: the shell stays
+        path.chmod(0o700)
+        return str(path)
+
+    def test_non_exec_node_wrapper_is_recognised_and_stopped_whole(self):
+        for shebang in ('#!/bin/bash', '#!/bin/sh', '#!/usr/bin/env bash'):
+            with self.subTest(shebang=shebang):
+                node = self.wrapper(shebang=shebang)
+                r = self.start(WORKRELAY_NODE=node)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                pid = self.pid()
+                self.extra += self.gateways()
+                self.assertEqual(len(self.gateways()), 2, 'the shell and its node child')
+                self.assertIn(f'already running pid {pid}', self.start(WORKRELAY_NODE=node).stdout)
+                self.assertEqual(self.supervise('--once', WORKRELAY_NODE=node).returncode, 0)
+                self.assertEqual(self.pid(), pid, 'healthy: not restarted')
+                os.killpg(pid, signal.SIGKILL)
+                time.sleep(0.3)
+        # Startup timeout: the node child goes too, not only the shell.
+        for mode in ('deaf', 'stubborn'):
+            r = self.start(WORKRELAY_NODE=self.wrapper(), FAKE_MODE=mode, WORKRELAY_START_WAIT='6')
+            self.extra += self.gateways()
+            self.assertEqual(r.returncode, 4)
+            self.assertEqual(self.gateways(), [], mode)
+
+    def test_wrapper_found_on_path_is_recognised(self):
+        self.wrapper('my-node')
+        env = {'WORKRELAY_NODE': 'my-node', 'PATH': f'{self.tmp}:{os.environ["PATH"]}'}
+        self.assertEqual(self.start(**env).returncode, 0)
+        self.extra += self.gateways()
+        self.assertIn('already running', self.start(**env).stdout)
+
+    def test_supervisor_stops_a_deaf_wrapped_gateway_with_its_child(self):
+        node = self.wrapper()
+        argv = [node, 'src/workrelay/mcp.mjs', str(self.g / 'mcp.json')]
+        old = subprocess.Popen(argv, cwd=self.root / 'workrelay', env={**self.env, 'FAKE_MODE': 'stubborn'}, start_new_session=True)
+        for _ in range(100):
+            if len(self.gateways()) == 2:
+                break
+            time.sleep(0.1)
+        time.sleep(3)  # let node install its SIGTERM handler
+        before = self.gateways()
+        self.extra += before
+        self.assertEqual(len(before), 2)
+        (self.g / 'gateway.pid').write_text(f'{old.pid}\n')
+        r = self.supervise('--once', WORKRELAY_NODE=node)
+        old.wait(timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('reason=not_listening', (self.g / 'supervise.log').read_text())
+        self.extra += self.gateways()
+        self.assertFalse(set(before) & set(self.gateways()))
+        self.assertTrue(listening(self.port))
+
+    def test_shell_running_another_script_is_not_the_gateway(self):
+        # Same trailing arguments, but the script is not our WORKRELAY_NODE.
+        other = subprocess.Popen(['bash', self.wrapper('other-wrapper'), 'src/workrelay/mcp.mjs', str(self.g / 'mcp.json')],
+                                 cwd=self.root / 'workrelay', env={**self.env, 'FAKE_MODE': 'deaf'}, start_new_session=True)
+        # Our wrapper named by something that is not a shell.
+        tail = subprocess.Popen(['tail', '-f', self.wrapper(), 'src/workrelay/mcp.mjs', str(self.g / 'mcp.json')],
+                                cwd=self.root / 'workrelay', stdout=subprocess.DEVNULL, start_new_session=True)
+        self.extra += [other.pid, tail.pid]
+        try:
+            for proc in (other, tail):
+                (self.g / 'gateway.pid').write_text(f'{proc.pid}\n')
+                r = self.start(WORKRELAY_NODE=self.wrapper())
+                self.extra += self.gateways()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('started pid', r.stdout)
+                self.assertIsNone(proc.poll(), 'left alone')
+                os.killpg(self.pid(), signal.SIGKILL)
+                time.sleep(0.3)
+        finally:
+            for proc in (other, tail):
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+    def test_both_scripts_share_the_same_process_checks(self):
+        def functions(path):
+            text = path.read_text()
+            return text[text.index('is_gateway() {'):text.index('listening() {')]
+        self.assertEqual(functions(START), functions(SUPERVISE))
+
+    def test_repair_does_not_go_through_a_symlinked_ancestor(self):
+        dirs, files = self.loosen()
+        alias = self.tmp / 'alias'
+        alias.symlink_to(self.tmp)
+        for root in (f'{alias}/root', f'{alias}/root/', f'{alias}//root'):
+            r = self.start(WORKRELAY_REPAIR_MODES='1', WORKRELAY_ROOT=root)
+            self.assertEqual(r.returncode, 3, 'loose modes are still refused')
+            self.assertIn(f'not repaired: {alias} is a symlink', r.stderr)
+        # A symlinked root itself, also when written with a trailing slash,
+        # and a symlinked gateway directory.
+        link = self.tmp / 'link'
+        link.symlink_to(self.root)
+        for env in ({'WORKRELAY_ROOT': str(link)}, {'WORKRELAY_ROOT': f'{link}/'},
+                    {'WORKRELAY_GATEWAY_DIR': f'{link}/gateway', 'WORKRELAY_ROOT': str(link)}):
+            self.assertEqual(self.start(WORKRELAY_REPAIR_MODES='1', **env).returncode, 3)
+        self.assertEqual({self.mode(d) for d in dirs}, {0o755}, 'nothing behind a link was changed')
+        self.assertEqual({self.mode(f) for f in files}, {0o644})
+        # Private already: a symlinked ancestor alone does not stop a start.
+        self.assertEqual(self.start(WORKRELAY_REPAIR_MODES='1').returncode, 0)
+        os.kill(self.pid(), signal.SIGKILL)
+        time.sleep(0.3)
+        r = self.start(WORKRELAY_REPAIR_MODES='1', WORKRELAY_ROOT=f'{alias}/root')
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
 
     def test_port_taken_by_other_process(self):
         with socket.socket() as s:

@@ -10,11 +10,12 @@
 #   WORKRELAY_STATE_DIR     bridge state dir (default: $WORKRELAY_ROOT/workrelay-state)
 #   WORKRELAY_GATEWAY_PORT  gateway port (default 49380; must match mcp.json "port")
 #   WORKRELAY_START_WAIT    seconds to wait for the port after start (default 15; a cold boot is slow)
-#   WORKRELAY_NODE          node binary (default: node on PATH)
+#   WORKRELAY_NODE          node binary, or a shell script that runs it with the same arguments (default: node on PATH)
 #   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (default WORKRELAY_START_WAIT + 10)
 #   WORKRELAY_REPAIR_MODES  1: before the mode check, remove group/other access (chmod go-rwx) from
 #                           our own private directories and files, logging each path. Tighten only:
-#                           never adds a permission, never chowns, never follows or touches a symlink.
+#                           never adds a permission, never chowns, never touches a symlink or a path behind one
+#                           (root-owned ancestor links such as /var -> /private/var are fine).
 # Concurrent starts are serialized by flock(1) on $WORKRELAY_GATEWAY_DIR/start-gateway.lock
 # (pid check, start and pid file write); a second start waits, then sees "already running".
 # Exit: 0 running (started or already running), 3 private-mode preflight failed,
@@ -42,11 +43,23 @@ log() { echo "$(ts) start-gateway: $*" >> "$LOG" 2>/dev/null; }
 PRIVATE_DIRS=("$ROOT" "$G" "$G/issuer" "$G/secrets" "$G/managed" "$STATE")
 
 # Opt-in repair of the modes a restore resets (WORKRELAY_REPAIR_MODES=1).
+symlinked_ancestor() {  # $1 path: print its first ancestor that is a symlink not owned by root
+  local p=$1
+  [[ "$p" == /* ]] || p=$PWD/$p
+  while :; do
+    while [[ "$p" == */ ]]; do p=${p%/}; done
+    p=${p%/*}
+    [ -n "$p" ] || return 1
+    while [[ "$p" == */ ]]; do p=${p%/}; done  # "link/" would name its target
+    if [ -L "$p" ] && [ "$(stat -c %u "$p" 2>/dev/null)" != 0 ]; then echo "$p"; return 0; fi
+  done
+}
 repair_mode() {  # $1 path: only ours, only if group/other bits are set
-  local m
-  [ ! -L "$1" ] && [ -O "$1" ] || return 0
+  local m link
+  [ ! -L "${1%/}" ] && [ -O "$1" ] || return 0
   m=$(stat -c %a "$1" 2>/dev/null) || return 0
   [ $((8#$m & 8#077)) -ne 0 ] || return 0
+  if link=$(symlinked_ancestor "$1"); then echo "ERROR: mode of $1 not repaired: $link is a symlink" >&2; return 0; fi
   if chmod go-rwx "$1" 2>/dev/null; then repaired+=("$1 (was $m)"); else echo "ERROR: cannot repair mode of $1" >&2; fi
 }
 if [ "${WORKRELAY_REPAIR_MODES:-0}" = 1 ]; then
@@ -77,17 +90,39 @@ done
 [ -f "$CONFIG" ] || { echo "ERROR: missing $CONFIG" >&2; bad=1; }
 if [ $bad -ne 0 ]; then log "preflight failed (private modes); not started"; exit 3; fi
 
-# True only when $1 is a live node process whose last two arguments are
-# mcp.mjs and our config, so a recycled pid is never taken for the gateway.
+# True only when $1 is a live node process (or the $NODE shell wrapper around
+# one; then WRAPPED=1) whose last two arguments are mcp.mjs and our config, so a
+# recycled pid is never taken for the gateway.
 is_gateway() {
   local pid=$1 exe n; local -a argv
+  WRAPPED=0
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   mapfile -d '' -t argv 2>/dev/null < "/proc/$pid/cmdline" || return 1
   n=${#argv[@]}
   [ "$n" -ge 3 ] || return 1
+  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ] || return 1
   exe=${argv[0]##*/}
-  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] || return 1
-  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ]
+  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] && return 0
+  # A shell-script $NODE that runs node as a child instead of exec'ing it stays
+  # as `<shell> [options] <that script> .../mcp.mjs <config>`.
+  [[ "$exe" =~ ^(sh|bash|dash|ash|ksh|zsh)$ ]] && [ "$n" -ge 4 ] || return 1
+  [ "${argv[n-3]}" = "$NODE" ] || [ "${argv[n-3]}" = "$(command -v -- "$NODE" 2>/dev/null)" ] || return 1
+  WRAPPED=1
+}
+# SIGTERM gateway $1, wait up to 4 s (it saves its state), then kill -9. A
+# wrapper does not pass signals on, so then its own process group is stopped
+# (the start script makes it a group leader), node child included.
+stop_gateway() {
+  local pid=$1 target=$1 stat; local -a f
+  if is_gateway "$pid" && [ "$WRAPPED" = 1 ] && stat=$(cat "/proc/$pid/stat" 2>/dev/null); then
+    read -ra f <<< "${stat##*) }"  # state ppid pgrp ...
+    [ "${f[2]:-}" = "$pid" ] && target=-$pid
+  fi
+  kill -- "$target" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8; do kill -0 -- "$target" 2>/dev/null || return 0; sleep 0.5; done
+  kill -9 -- "$target" 2>/dev/null
+  for _ in 1 2 3 4; do kill -0 -- "$target" 2>/dev/null || break; sleep 0.25; done
+  return 1  # had to be forced
 }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
@@ -123,9 +158,10 @@ for _ in $(seq 1 $((WAIT * 4))); do
   if listening; then echo "started pid $pid"; log "started pid $pid port $PORT"; exit 0; fi
 done
 if kill -0 "$pid" 2>/dev/null; then
-  kill "$pid" 2>/dev/null
-  echo "ERROR: gateway pid $pid did not listen on 127.0.0.1:$PORT within ${WAIT}s; stopped it (see $LOG)" >&2
-  log "pid $pid not listening after ${WAIT}s; stopped"
+  # The pid file goes only once the process is gone: never leave an orphan.
+  if stop_gateway "$pid"; then how=stopped; else how="killed (ignored SIGTERM)"; fi
+  echo "ERROR: gateway pid $pid did not listen on 127.0.0.1:$PORT within ${WAIT}s; $how (see $LOG)" >&2
+  log "pid $pid not listening after ${WAIT}s; $how"
 else
   echo "ERROR: gateway exited at startup (see $LOG)" >&2
   log "pid $pid exited at startup"

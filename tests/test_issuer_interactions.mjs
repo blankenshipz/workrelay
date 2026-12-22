@@ -974,3 +974,77 @@ test('private issuer path rejects writable ancestors, symlink sidecars and swapp
   await fs.mkdir(directory, { mode: 0o700 });
   assert.equal((await call()).status, 403, 'replacement directory rejected even though private');
 });
+
+// The sign-in handler on a plain HTTP server with a stub provider: the public
+// operator page and OAuth login share one account lock.
+async function signInFixture(t) {
+  const directory = await fs.mkdtemp(join(tmpdir(), 'workrelay-signin-'));
+  await fs.chmod(directory, 0o700);
+  const password = randomBytes(32).toString('base64url'), issuer = 'https://issuer.example.test';
+  await fs.writeFile(join(directory, 'human.json'), JSON.stringify({ accountId: 'person1',
+    verifier: await argon2.hash(password, { type: argon2.argon2id }) }), { mode: 0o600 });
+  const provider = { interactionDetails: async req => ({ uid: req.url.split('/')[2], params: { client_id: 'approved-client' },
+    session: { uid: 'session' }, prompt: { name: 'login' } }),
+  interactionFinished: async (_req, res) => { res.writeHead(303, { location: '/done' }); res.end(); } };
+  const handler = createLocalInteractions({ provider, directory, origin: issuer, clientId: 'approved-client', resource: issuer + '/mcp',
+    operatorApprovals: { list: async () => ({ items: [] }) } });
+  const server = createHttpServer((req, res) => handler(req, res));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(join(directory, 'interactions.sqlite'));
+  t.after(async () => { db.close(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    await fs.rm(directory, { recursive: true, force: true }); });
+  const call = (path, { method = 'GET', cookie, fields } = {}) => new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port: server.address().port, path, method, headers: { ...(cookie ? { cookie } : {}),
+      ...(method === 'POST' ? { origin: issuer, 'content-type': 'application/x-www-form-urlencoded' } : {}) } }, res => {
+      let text = ''; res.on('data', chunk => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, text, cookies: [res.headers['set-cookie'] ?? []].flat() }));
+    });
+    req.on('error', reject); req.end(fields ? new URLSearchParams(fields).toString() : undefined);
+  });
+  const open = async path => {
+    const page = await call(path);
+    assert.equal(page.status, 200);
+    const value = name => new RegExp(`name="${name}" value="([^"]+)"`).exec(page.text)?.[1];
+    const fields = { ...(value('flow') ? { flow: value('flow') } : {}), csrf: value('csrf') };
+    const cookie = page.cookies[0].split(';')[0];
+    return secret => call(path, { method: 'POST', cookie, fields: { ...fields, password: secret } });
+  };
+  return { db, call, open, password, OPERATOR: '/operator/permissions',
+    failures: () => db.prepare("SELECT count FROM attempts WHERE account='person1'").get()?.count ?? 0,
+    budget: () => db.prepare("SELECT count FROM admission WHERE subject='op:post:signin'").get()?.count ?? 0 };
+}
+
+test('public operator sign-in: passwords that are never checked are not charged, and a normal sign-in works', async t => {
+  const f = await signInFixture(t);
+  const submit = await f.open(f.OPERATOR);
+  for (let i = 0; i < 10; i++) for (const secret of ['', 'x'.repeat(257)]) assert.equal((await submit(secret)).status, 403);
+  assert.deepEqual([f.failures(), f.budget()], [0, 0]);
+  const ok = await submit(f.password);
+  assert.equal(ok.status, 200, 'the same form still signs in');
+  assert.match(ok.text, /Workrelay pending permissions/);
+  assert.equal((await submit(f.password)).status, 403, 'single use');
+  // OAuth login: same rule, and a normal login completes.
+  const before = f.failures();
+  for (let i = 0; i < 6; i++) assert.equal((await (await f.open('/interaction/junk' + i))('')).status, 403);
+  assert.equal(f.failures(), before);
+  assert.equal((await (await f.open('/interaction/login'))(f.password)).status, 303);
+});
+
+test('public operator sign-in: the account lock holds, but refused sign-ins use up neither the budget nor the form', async t => {
+  const f = await signInFixture(t);
+  const signedIn = await (await f.open(f.OPERATOR))(f.password);
+  const session = signedIn.cookies.find(cookie => cookie.startsWith('__Host-workrelay-operator=')).split(';')[0];
+  const page = { flow: /name="flow" value="([^"]+)"/.exec(signedIn.text)[1], csrf: /name="csrf" value="([^"]+)"/.exec(signedIn.text)[1] };
+  // A client that fetches the form first can still lock the account (documented)...
+  for (let i = 0; i < 4; i++) assert.equal((await (await f.open(f.OPERATOR))('wrong password ' + i)).status, 403);
+  assert.equal(f.failures(), 5);
+  const spent = f.budget(), submit = await f.open(f.OPERATOR);
+  // ...but not extend that by filling the page's budget (120) meanwhile.
+  for (let i = 0; i < 130; i++) assert.equal((await submit(i ? 'wrong again' : f.password)).status, 429);
+  assert.deepEqual([f.failures(), f.budget()], [5, spent]);
+  assert.equal((await (await f.open('/interaction/locked'))(f.password)).status, 429, 'the lock is shared with OAuth login');
+  assert.equal((await f.call(f.OPERATOR, { method: 'POST', cookie: session, fields: page })).status, 200, 'a signed-in operator is unaffected');
+  f.db.prepare("UPDATE attempts SET until=1, locked=1 WHERE account='person1'").run(); // 15 minutes later
+  assert.equal((await submit(f.password)).status, 200, 'the waiting form signs in once the lock ends');
+});

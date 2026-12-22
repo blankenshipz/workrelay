@@ -1,11 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+Preparation for 0.7.3: the Low findings of the 0.7.2 pre-deploy review. Nothing here can approve an ask.
+
+- **A start timeout leaves no orphan gateway (L1).** When the gateway does not listen in time, `start-gateway.sh` sends SIGTERM, waits up to 4 s, uses `kill -9` if needed, and only then removes the pid file and exits 4.
+- **Operator sign-in under an account lock (L2).** While the account is locked, a sign-in on the public operator page gets 429 without using the page's sign-in budget or the form's nonce, so refused sign-ins cannot keep the operator out after the lock ends. An empty password or one over 256 bytes, which is never checked, no longer counts as a failed attempt (operator pages and OAuth login). Not changed: a client that fetches the sign-in form and submits five wrong passwords still locks OAuth login and the public page for 15 minutes. Signed-in operators and the loopback page are not affected by that lock. Anonymous GETs stay unlimited on purpose, because a limit there would let anyone block the sign-in page.
+- **A resume cut off by a second restart is not "consumed" (L3).** If the root's last drain ended as `interrupted` after the resume was sent, the send counts as pending for 15 minutes and then as lost, so its children are resumed again. The CLI, the guarded transport and the notifier share the rule. A root interrupted on purpose after a resume can therefore get one more resume message. The docs now state the assumption that OpenCode lists a root waiting on a permission ask as running.
+- **Old kept completions are not re-sent after an outage (L4).** The first tick after a restart checks the age limit (72 hours, or `undelivered_max_age_hours` if that is higher) before it re-queues a kept `finished`, `failed` or `permission_auto_denied` event. An older one is dropped and logged as `undelivered_expired`.
+- **Mode repair stops at symlinked parent directories (L5).** `WORKRELAY_REPAIR_MODES=1` no longer changes a path that has a symlink anywhere above it, unless root owns that link. The skipped path is named on stderr. A trailing slash no longer hides a symlinked root. An install behind such a link whose modes are already private still starts.
+- **`WORKRELAY_NODE` wrappers that do not `exec` node (L5).** Both scripts recognise a shell-script wrapper again, only as `<shell> [options] <the WORKRELAY_NODE script> .../mcp.mjs <this config>`. Stopping such a gateway stops its process group, so the node child does not outlive the shell.
+- **Expiry warnings after an "expired" notice (L6).** A chain announced as expired that becomes valid again inside the warning window is announced again for its current band and each later one.
+
 ## 0.7.2 - 2026-12-22
 
 Resume, operator sign-in, notifier and gateway recovery fixes. Nothing here can approve an ask.
 
 - **A lost resume is really sent again.** A resume send older than 15 minutes that the idle root never consumed no longer leaves its children marked as resumed, so `resume-interrupted` resumes them again, also under the same restart id (the message ID then includes an attempt number). The guarded transport and the notifier apply the same rule, and the notifier suggests a new `resume_operation_id` for those children.
-- **Junk POSTs cannot use up the operator's sign-in.** On the operator pages a POST without a live session must be a sign-in with the exact `Origin` and a valid unspent nonce; anything else gets 403 before any budget is charged. Valid sign-ins have their own budget per page. Password checks (operator pages and OAuth login) run one at a time with at most 8 waiting; past that the request gets 503.
+- **Junk POSTs cannot use up the operator's sign-in.** (Clarified after release: this covers POSTs without a valid nonce. A client that fetches the form first can still use the sign-in budget and trigger the account lock.) On the operator pages a POST without a live session must be a sign-in with the exact `Origin` and a valid unspent nonce; anything else gets 403 before any budget is charged. Valid sign-ins have their own budget per page. Password checks (operator pages and OAuth login) run one at a time with at most 8 waiting; past that the request gets 503.
 - **Notifications survive a gateway outage.** Undelivered `finished`, `failed` and `permission_auto_denied` events are kept for at least 72 hours; `undelivered_max_age_hours` (default 6) now limits only asks unless it is set higher. A target whose lifetime ran out while the gateway was down is checked and delivered to once more before it expires. Events held by an expiring target are written to the drop log as `target_expired`. A target stays with its agent's listener even when the remembered agent name has expired.
 - **`workrelay_server_wait` honours `tool_stall_minutes`.** The wait path never saw whether a tool was running, so any tool call longer than 10 minutes was reported as `stalled`. It now checks, and a running tool counts as activity up to the configured limit (default 30 minutes). `workrelay_server_read` output is unchanged.
 - **Gateway start and supervision.** New opt-in `WORKRELAY_REPAIR_MODES=1` for `start-gateway.sh` removes group/other access from private paths after a restore (own, non-symlink paths only; each repair is logged). The supervisor always sets it. A pid counts as the gateway only when it is a `node` process whose last two arguments are `mcp.mjs` and this config. The default start wait is 15 s (was 5 s). `WORKRELAY_SUPERVISE_ALERT` runs only when the state changes, remembered in `<gateway>/supervise.state`, and a gateway that stops listening gets up to 4 s to save its state before it is killed.
@@ -13,6 +25,11 @@ Resume, operator sign-in, notifier and gateway recovery fixes. Nothing here can 
 - **Issuer expiry watch.** Announced warnings are kept in `<issuer_state_dir>/expiry-watch.json` (0600), so a restart neither repeats one nor misses a chain that expired meanwhile. The expiry query is a plain read with no write lock or cleanup. A failed query is retried once after 5 s, then reported as `expiry_query_failed:<code>`; an unhealthy store is checked every minute. The chain key now includes the chain's first issue time, so two chains under one grant are told apart. Renewing a grant writes one `issuer grant renewed by an authorization:` line.
 - **Issuer store.** All attempts and lock waits of one store command share 8 s, below the gateway's 10 s kill timer. Failures carry a closed reason code only.
 - **`workrelay attest --local [--provider openai|anthropic]`** checks the pinned guard files on disk without a running service or token. It does not show that the guard is active.
+- **Omitted from the original 0.7.2 notes (added after release):**
+  - Every OAuth token lifetime in use is now set explicitly. An access token issued without a resource server lasts 300 s; it was 3600 s, the provider's default. MCP tokens keep their 300 s.
+  - The issuer shows its own plain error page, with only the escaped `error` and `error_description` fields, instead of the provider's default page.
+  - The issuer store check at startup times out after 10 s (was 3 s).
+  - Every target that expires writes a `target_expired` line to the drop log. A target that holds no event writes one line with `event: null`.
 
 ## 0.7.1 - 2026-12-10
 

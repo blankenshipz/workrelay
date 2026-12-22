@@ -133,6 +133,9 @@ export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = ()
     const entry = { band: entries.get(chain)?.band ?? null, kind, expires };
     entries.set(chain, entry);
     if (left > warnSeconds) { entry.band = null; return null; }
+    // Announced as expired but valid again (renewed inside the window): start
+    // over, so the bands still ahead are announced.
+    if (entry.band === 0 && left > 0) entry.band = null;
     // left <= 0: same chain still listed but already unusable (grant gone/expired).
     const band = left <= 0 ? 0 : bands.filter(limit => left <= limit).at(-1);
     if (entry.band !== null && band >= entry.band) return null; // this band (or a more urgent one) already announced

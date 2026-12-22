@@ -37,17 +37,40 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
 alert() { [ -n "$ALERT" ] && "$ALERT" "$1" >/dev/null 2>&1 < /dev/null; return 0; }
 pid_of() { head -c 32 "$G/gateway.pid" 2>/dev/null | tr -dc 0-9; }
-# Same check as start-gateway.sh: true only when $1 is a live node process whose last two arguments are
-# mcp.mjs and our config, so a recycled pid is never taken for the gateway.
+# is_gateway and stop_gateway are the same as in start-gateway.sh. True only
+# when $1 is a live node process (or the $NODE shell wrapper around one; then
+# WRAPPED=1) whose last two arguments are mcp.mjs and our config, so a recycled
+# pid is never taken for the gateway.
 is_gateway() {
   local pid=$1 exe n; local -a argv
+  WRAPPED=0
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   mapfile -d '' -t argv 2>/dev/null < "/proc/$pid/cmdline" || return 1
   n=${#argv[@]}
   [ "$n" -ge 3 ] || return 1
+  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ] || return 1
   exe=${argv[0]##*/}
-  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] || return 1
-  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ]
+  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] && return 0
+  # A shell-script $NODE that runs node as a child instead of exec'ing it stays
+  # as `<shell> [options] <that script> .../mcp.mjs <config>`.
+  [[ "$exe" =~ ^(sh|bash|dash|ash|ksh|zsh)$ ]] && [ "$n" -ge 4 ] || return 1
+  [ "${argv[n-3]}" = "$NODE" ] || [ "${argv[n-3]}" = "$(command -v -- "$NODE" 2>/dev/null)" ] || return 1
+  WRAPPED=1
+}
+# SIGTERM gateway $1, wait up to 4 s (it saves its state), then kill -9. A
+# wrapper does not pass signals on, so then its own process group is stopped
+# (the start script makes it a group leader), node child included.
+stop_gateway() {
+  local pid=$1 target=$1 stat; local -a f
+  if is_gateway "$pid" && [ "$WRAPPED" = 1 ] && stat=$(cat "/proc/$pid/stat" 2>/dev/null); then
+    read -ra f <<< "${stat##*) }"  # state ppid pgrp ...
+    [ "${f[2]:-}" = "$pid" ] && target=-$pid
+  fi
+  kill -- "$target" 2>/dev/null
+  for _ in 1 2 3 4 5 6 7 8; do kill -0 -- "$target" 2>/dev/null || return 0; sleep 0.5; done
+  kill -9 -- "$target" 2>/dev/null
+  for _ in 1 2 3 4; do kill -0 -- "$target" 2>/dev/null || break; sleep 0.25; done
+  return 1  # had to be forced
 }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
@@ -74,10 +97,7 @@ needs_restart() {
   if listening; then deaf=0; return 1; fi
   deaf=$((deaf + 1))
   if [ "$deaf" -lt "${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}" ]; then return 1; fi
-  REASON="not_listening pid=$pid"; kill "$pid" 2>/dev/null
-  # SIGTERM lets the gateway save its state (up to 2 s) before it is forced.
-  for _ in 1 2 3 4 5 6 7 8; do is_gateway "$pid" || break; sleep 0.5; done
-  is_gateway "$pid" && kill -9 "$pid" 2>/dev/null
+  REASON="not_listening pid=$pid"; stop_gateway "$pid"
   deaf=0; return 0
 }
 

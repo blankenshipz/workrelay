@@ -537,29 +537,34 @@ function markerCovers(marker, current) {
   return !Number.isSafeInteger(marker) || !Number.isSafeInteger(current) || current < 0 || current <= marker;
 }
 // A recorded resume send (resume-after-restart.json) is lost when it is the
-// latest one to `root`, older than 15 minutes, and the root (which the caller
-// knows is not running) never consumed it: its native time.idle is absent or
-// older than sent_at. Same rule as the CLI (supervision.lost_resume); the
-// guarded transport uses this function. Returns { children, attempt } or null.
+// latest one to `root`, older than 15 minutes, and the root never consumed it.
+// `drain` is the root's last finished drain, { idle: time.idle, outcome }:
+// consumed means it ended at or after sent_at and was not itself interrupted
+// (a second restart may have cut off the root while it handled the message).
+// The caller must know that the root is not running. That includes a root
+// blocked on a permission ask: OpenCode lists it as running in
+// /api/session/active, which is assumed here, not checked. Same rule as the CLI
+// (supervision._consumed, lost_resume); the guarded transport uses this
+// function. Returns { children, attempt } or null.
 export const RESUME_PENDING_LIMIT_MS = 15 * MINUTE;
 export const resumeAttempt = record => Number.isSafeInteger(record?.attempt) && record.attempt >= 1 ? record.attempt : 1;
-export function lostResume(state, root, rootIdle, now = Date.now()) {
+export function lostResume(state, root, drain, now = Date.now()) {
   if (!state?.sent || typeof state.sent !== 'object') return null;
   let latest = null;
   for (const [key, record] of Object.entries(state.sent))
     if (key.endsWith(':' + root) && Number.isSafeInteger(record?.sent_at) && (!latest || record.sent_at > latest.sent_at)) latest = record;
   if (!latest || now - latest.sent_at <= RESUME_PENDING_LIMIT_MS) return null;
-  if (Number.isSafeInteger(rootIdle) && rootIdle >= latest.sent_at) return null; // consumed
+  if (Number.isSafeInteger(drain?.idle) && drain.idle >= latest.sent_at && drain.outcome !== 'interrupted') return null; // consumed
   return { children: new Set(Array.isArray(latest.children) ? latest.children : []), attempt: resumeAttempt(latest) };
 }
 // Children of `root` the resume CLI already resumed (resume-after-restart.json):
 // `resumed`, child id -> marker (integer idle time, or null), without the
 // children of a lost send; `lost`, that send (or null).
-function resumedChildren(path, root, rootIdle, now) {
+function resumedChildren(path, root, drain, now) {
   if (typeof path === 'function') { try { path = path(); } catch { path = undefined; } }
   if (!path) return { resumed: new Map(), lost: null };
   try {
-    const state = readPrivateJSON(path, 8_000_000), markers = state?.resumed?.[root], lost = lostResume(state, root, rootIdle, now);
+    const state = readPrivateJSON(path, 8_000_000), markers = state?.resumed?.[root], lost = lostResume(state, root, drain, now);
     return { lost, resumed: new Map(markers && typeof markers === 'object' && !Array.isArray(markers) ?
       Object.entries(markers).filter(([id]) => !lost?.children.has(id)).map(([id, marker]) => [id, Number.isSafeInteger(marker) ? marker : null]) : []) };
   } catch { return { resumed: new Map(), lost: null }; }
@@ -1156,7 +1161,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const reported = new Set((t.interrupted_reported ?? []).filter(id => !tree.has(id) || nowInterrupted.has(id)));
       // Interruptions from before this run was armed (or before the previous
       // finished event) were old news when the run started (M1).
-      const interrupted = interruptedFields(view, { reported, ...resumedChildren(settings.resume_state_file ?? resumeStatePath, sessionID, view.idle_at, at),
+      const interrupted = interruptedFields(view, { reported, ...resumedChildren(settings.resume_state_file ?? resumeStatePath, sessionID, { idle: view.idle_at, outcome: view.runtime_status }, at),
         since: t.armed_at ?? t.finished_at });
       for (const id of interrupted.interrupted_child_session_ids ?? []) reported.add(id);
       t.interrupted_reported = [...reported].slice(-200);
@@ -1214,8 +1219,9 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       for (const [sessionID, t] of [...targets]) {
         if (firstTick && restored.has(sessionID) && t.expires_at <= now()) {
           overdue.add(sessionID); t.watch_failures = 0;
-          // A completion given up before the outage gets one more round too.
-          const kept = t.undelivered?.event;
+          // A completion given up before the outage gets one more round too,
+          // unless it is past its age limit (then dropped and logged here).
+          const kept = liveUndelivered(sessionID, t)?.event;
           if (kept && kept.type !== 'workrelay.session.permission_asked') {
             if (!(t.outbox ?? []).some(item => item.event.event_id === kept.event_id)) push(t, sessionID, { event: kept, attempts: 0, next_at: now(), resend: true });
             t.undelivered = undefined;

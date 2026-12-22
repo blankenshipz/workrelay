@@ -508,6 +508,38 @@ class ResumeSkipsRunningWorkTest(unittest.TestCase):
             self.assertEqual(self.resume(state, "b")["status"], "already_sent")
             self.assertEqual(len(self.posts), 2)
 
+    def test_root_cut_off_after_the_send_did_not_consume_it(self):
+        """A second restart that interrupts the root while it handles the resume
+        is not consumption: pending for 15 minutes, then sent again."""
+        from unittest import mock
+        from workrelay import supervision
+        clock = [1_000_000.0]
+        for outcome, later in (("interrupted", "resumed"), ("succeeded", "already_resumed"),
+                               ("failed", "already_resumed"), (None, "already_resumed")):
+            self.posts.clear()
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(supervision.time, "time", lambda: clock[0]):
+                state = Path(tmp) / "r.json"
+                self.session["time"] = {"idle": 1000}
+                self.session.pop("outcome", None)
+                self.assertEqual(self.resume(state, "a")["status"], "resumed")
+                clock[0] += 60
+                self.session.update(time={"idle": int(clock[0] * 1000)}, **({"outcome": outcome} if outcome else {}))
+                self.assertEqual(self.resume(state, "b")["status"],
+                                 "resume_pending" if later == "resumed" else "already_resumed")
+                clock[0] += 900
+                # A root blocked on a permission ask is listed as running.
+                self.active[self.root] = {"type": "running"}
+                self.assertEqual(self.resume(state, "b")["status"], "root_running")
+                self.active.clear()
+                self.assertEqual(self.resume(state, "b")["status"], later)
+                self.assertEqual(len(self.posts), 2 if later == "resumed" else 1)
+                if later == "resumed":  # handled this time: done for good
+                    self.session.update(outcome="succeeded", time={"idle": int(clock[0] * 1000) + 5})
+                    clock[0] += 86400
+                    self.assertEqual(self.resume(state, "c")["status"], "already_resumed")
+                    self.assertEqual(len(self.posts), 2)
+
     def test_lost_resume_same_restart_uses_a_new_message_id(self):
         from unittest import mock
         from workrelay import supervision

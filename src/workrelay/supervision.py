@@ -375,17 +375,24 @@ def _latest_send(state, root):
 
 
 def _consumed(record, session):
-    """A root drain ended at or after this send (native ``time.idle``)."""
+    """The root's last drain ended at or after this send (native ``time.idle``)
+    and was not itself interrupted. ``outcome: interrupted`` means the root was
+    cut off (typically by a second restart), possibly while handling the
+    message, so that is no evidence its children were taken care of. A
+    deliberate interrupt looks the same: the root may then get one more resume
+    message, which asks it to re-check state first."""
     idle = _child_idle(session) if isinstance(session, dict) else None
-    return idle is not None and idle >= record["sent_at"]
+    return idle is not None and idle >= record["sent_at"] and session.get("outcome") != "interrupted"
 
 
 def lost_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
     """The latest send to ``root`` when it is lost, else None: older than
-    ``limit_seconds`` and never consumed (root ``time.idle`` absent or older
-    than ``sent_at``). The caller must have checked that the root is not
-    running. The guarded transport and the notifier apply the same rule
-    (session_notify.mjs lostResume)."""
+    ``limit_seconds`` and never consumed (``_consumed``). The caller must have
+    checked that the root is not running. That check relies on OpenCode listing
+    a root blocked on a permission ask as running in ``/api/session/active``
+    (a tool waits on an ask only inside a running execution); it is assumed,
+    not verified, here. The guarded transport and the notifier apply the same
+    rule (session_notify.mjs lostResume)."""
     record = _latest_send(state, root)
     if record is None or _consumed(record, session):
         return None
@@ -400,8 +407,8 @@ def _attempt(record):
 
 def pending_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
     """True when an earlier resume message to ``root`` has not been consumed
-    yet: a recorded send (``sent_at``, local ms before the POST) and no root
-    drain has ended since (``time.idle`` older than the send, or absent). Only
+    yet (``_consumed``): a recorded send (``sent_at``, local ms before the POST)
+    and no root drain has ended since, other than an interrupted one. Only
     records with ``sent_at`` (0.6.2+) count; older records cannot be judged.
     A send older than ``limit_seconds`` (at ``now_ms``, default the current
     time) no longer counts as pending: the root is resumed again."""

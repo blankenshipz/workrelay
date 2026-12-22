@@ -74,5 +74,12 @@ test('dec22 M1: the guard accepts the re-send of a lost resume, with exactly the
   // Consumed (the root's drain ended after the send): resumed for good.
   session.time = { idle: await record(16) + 1 };
   assert.equal(await send('a', 2), DENIED); assert.equal(await send('b'), DENIED);
+  session.outcome = 'succeeded';
+  assert.equal(await send('b'), DENIED);
   assert.equal(posts.length, 3);
+  // Cut off by another restart after the send: not consumed, same 15-minute limit.
+  session.outcome = 'interrupted';
+  assert.equal(await send('b'), 0); assert.equal(posts.length, 4);
+  session.time = { idle: await record(5) + 1 };
+  assert.equal(await send('b'), DENIED); assert.equal(posts.length, 4);
 });
