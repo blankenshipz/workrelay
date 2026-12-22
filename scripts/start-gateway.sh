@@ -54,7 +54,7 @@ if [ "${WORKRELAY_REPAIR_MODES:-0}" = 1 ]; then
   # Directories first, parents before children: then nobody else can swap a file.
   for d in "${PRIVATE_DIRS[@]}"; do [ -d "$d" ] && repair_mode "$d"; done
   for f in "$G"/*.json "$G"/*.jsonl* "$G"/*.log "$G"/secrets/* "$G"/issuer/* "$G"/managed/* "$STATE"/*; do
-    [ -f "$f" ] && repair_mode "$f"
+    [ -f "$f" ] && [ ! -L "${f%/*}" ] && repair_mode "$f"  # nor files behind a symlinked directory
   done
   for r in ${repaired[@]+"${repaired[@]}"}; do echo "repaired mode: $r"; log "repaired mode: $r"; done
 fi

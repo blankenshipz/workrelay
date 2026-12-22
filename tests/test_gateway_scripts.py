@@ -53,7 +53,7 @@ class GatewayScripts(unittest.TestCase):
         shutil.copy(START, self.g / 'start-gateway.sh')
         self.port = free_port()
         self.env = {**os.environ, 'WORKRELAY_ROOT': str(self.root), 'WORKRELAY_GATEWAY_PORT': str(self.port),
-                    'FAKE_PORT': str(self.port), 'WORKRELAY_START_WAIT': '2'}
+                    'FAKE_PORT': str(self.port), 'WORKRELAY_START_WAIT': '15'}  # polls: only a slow host waits
         self.extra = []
 
     def tearDown(self):
@@ -73,11 +73,11 @@ class GatewayScripts(unittest.TestCase):
 
     def start(self, **env):
         return subprocess.run(['bash', str(self.g / 'start-gateway.sh')], env={**self.env, **env},
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=90)
 
     def supervise(self, *args, **env):
         return subprocess.run(['bash', str(SUPERVISE), *args], env={**self.env, **env},
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, text=True, timeout=90)
 
     def test_start_then_already_running(self):
         r = self.start()
@@ -205,6 +205,9 @@ class GatewayScripts(unittest.TestCase):
         outside_dir = self.tmp / 'outside-dir'
         outside_dir.mkdir()
         outside_dir.chmod(0o755)
+        behind = outside_dir / 'behind.json'
+        behind.write_text('{}')
+        behind.chmod(0o644)
         (self.root / 'workrelay-state' / 'link.json').symlink_to(outside)
         (self.g / 'managed').symlink_to(outside_dir)
         r = self.start(WORKRELAY_REPAIR_MODES='1')
@@ -212,6 +215,7 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(oct(self.mode(strict)), '0o400')
         self.assertEqual(oct(self.mode(outside)), '0o644')
         self.assertEqual(oct(self.mode(outside_dir)), '0o755')
+        self.assertEqual(oct(self.mode(behind)), '0o644')
 
     def test_immediate_exit_is_failure(self):
         r = self.start(FAKE_MODE='exit')

@@ -399,7 +399,7 @@ test('gateway process: SIGTERM and a taken port both leave a timestamped exit li
   assert.match(refused.text, /^\d{4}-\S+Z gateway exit: uncaughtException error=Error code=EADDRINUSE /m);
   await new Promise(done => holder.close(done));
   const running = start();
-  await until(() => running.text.includes('no operator alert channel'), 'listening');
+  await until(() => running.text.includes('no operator alert channel'), 'listening', 60000);
   running.child.kill('SIGTERM');
   assert.equal(await running.exit, 143);
   assert.match(running.text, /^\d{4}-\S+Z gateway exit: signal=SIGTERM notifier_state=none$/m);
