@@ -131,6 +131,88 @@ class GatewayScripts(unittest.TestCase):
         self.assertNotEqual(self.pid(), other.pid)
         self.assertIn('stale pid file', (self.g / 'gateway.log').read_text())
 
+    def test_pid_of_another_command_naming_our_files_is_not_the_gateway(self):
+        # Mentions mcp.mjs and the config, but is not node running them.
+        script = self.root / 'workrelay' / 'src' / 'workrelay' / 'mcp.mjs'
+        other = subprocess.Popen(['tail', '-f', str(script), str(self.g / 'mcp.json')], stdout=subprocess.DEVNULL)
+        self.extra.append(other.pid)
+        (self.g / 'gateway.pid').write_text(f'{other.pid}\n')
+        r = self.start()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('started pid', r.stdout)
+        self.assertIsNone(other.poll(), 'the unrelated process is left alone')
+
+    def test_pid_of_a_gateway_with_another_config_is_not_ours(self):
+        config = self.g / 'mcp.json.other'
+        config.write_text('{}')
+        other = subprocess.Popen(['node', str(self.root / 'workrelay/src/workrelay/mcp.mjs'), str(config)],
+                                 env={**self.env, 'FAKE_MODE': 'deaf'})
+        self.extra.append(other.pid)
+        (self.g / 'gateway.pid').write_text(f'{other.pid}\n')
+        r = self.start()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('started pid', r.stdout)
+
+    def test_default_start_wait_is_15_seconds(self):
+        self.assertIn('WAIT=${WORKRELAY_START_WAIT:-15}', START.read_text())
+
+    def loosen(self):
+        """The modes a restore leaves behind."""
+        issuer = self.g / 'issuer'
+        issuer.mkdir()
+        files = [self.g / 'mcp.json', issuer / 'issuer.json', issuer / 'issuer.sqlite', issuer / 'issuer.sqlite-wal',
+                 self.root / 'workrelay-state' / 'state.json', self.g / 'gateway.log']
+        for f in files:
+            f.write_text(f.read_text() if f.exists() else '{}')
+            f.chmod(0o644)
+        dirs = [self.root, self.g, issuer, self.root / 'workrelay-state']
+        for d in dirs:
+            d.chmod(0o755)
+        return dirs, files
+
+    @staticmethod
+    def mode(path):
+        return path.lstat().st_mode & 0o777
+
+    def test_modes_are_not_repaired_unless_asked(self):
+        dirs, files = self.loosen()
+        r = self.start()
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual({self.mode(d) for d in dirs}, {0o755})
+        self.assertEqual({self.mode(f) for f in files}, {0o644})
+
+    def test_repair_tightens_private_paths_and_logs_each(self):
+        dirs, files = self.loosen()
+        r = self.start(WORKRELAY_REPAIR_MODES='1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = (self.g / 'gateway.log').read_text()
+        for path, mode, old in [(d, 0o700, 755) for d in dirs] + [(f, 0o600, 644) for f in files]:
+            self.assertEqual(oct(self.mode(path)), oct(mode), path)
+            self.assertIn(f'repaired mode: {path} (was {old})', log)
+        # Nothing left to repair: no further lines.
+        self.assertEqual(self.start(WORKRELAY_REPAIR_MODES='1').returncode, 0)
+        self.assertEqual((self.g / 'gateway.log').read_text().count('repaired mode'), log.count('repaired mode'))
+
+    def test_repair_never_loosens_and_never_follows_symlinks(self):
+        secrets = self.g / 'secrets'
+        secrets.mkdir(mode=0o700)
+        strict = secrets / 'strict.json'
+        strict.write_text('{}')
+        strict.chmod(0o400)
+        outside = self.tmp / 'outside.json'
+        outside.write_text('{}')
+        outside.chmod(0o644)
+        outside_dir = self.tmp / 'outside-dir'
+        outside_dir.mkdir()
+        outside_dir.chmod(0o755)
+        (self.root / 'workrelay-state' / 'link.json').symlink_to(outside)
+        (self.g / 'managed').symlink_to(outside_dir)
+        r = self.start(WORKRELAY_REPAIR_MODES='1')
+        self.assertEqual(r.returncode, 3, 'a symlinked private path is still refused')
+        self.assertEqual(oct(self.mode(strict)), '0o400')
+        self.assertEqual(oct(self.mode(outside)), '0o644')
+        self.assertEqual(oct(self.mode(outside_dir)), '0o755')
+
     def test_immediate_exit_is_failure(self):
         r = self.start(FAKE_MODE='exit')
         self.assertEqual(r.returncode, 4)
@@ -195,8 +277,47 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('result=failed exit=4', (self.g / 'supervise.log').read_text())
 
+    def alert_hook(self):
+        alerts = self.tmp / 'alerts.txt'
+        hook = self.tmp / 'alert.sh'
+        hook.write_text(f'#!/bin/sh\necho "$1" >> {alerts}\n')
+        hook.chmod(0o700)
+        return str(hook), lambda: alerts.read_text().splitlines() if alerts.exists() else []
+
+    def test_supervise_repairs_modes_before_starting(self):
+        dirs, _ = self.loosen()
+        r = self.supervise('--once')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(listening(self.port))
+        self.assertEqual({self.mode(d) for d in dirs}, {0o700})
+
+    def test_supervise_alerts_once_per_state_change(self):
+        hook, alerts = self.alert_hook()
+        for _ in range(3):  # separate processes, as from cron
+            self.assertEqual(self.supervise('--once', FAKE_MODE='exit', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 1)
+        self.assertEqual(len(alerts()), 1, alerts())
+        self.assertIn('FAILED', alerts()[0])
+        self.assertEqual((self.g / 'supervise.log').read_text().count('result=failed'), 3, 'every attempt is logged')
+        self.assertEqual(self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertEqual(len(alerts()), 2)
+        self.assertIn('restarted', alerts()[1])
+        self.assertEqual(self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertEqual(len(alerts()), 2, 'healthy: nothing new')
+        # A later failure is news again, and so is a recovery made by someone else.
+        os.kill(self.pid(), signal.SIGKILL)
+        time.sleep(0.3)
+        self.supervise('--once', FAKE_MODE='exit', WORKRELAY_SUPERVISE_ALERT=hook)
+        self.assertEqual(len(alerts()), 3)
+        self.assertEqual(self.start().returncode, 0)
+        for _ in range(2):
+            self.assertEqual(self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertEqual(len(alerts()), 4)
+        self.assertIn('running again', alerts()[3])
+
     def test_supervise_loop_backs_off(self):
+        hook, alerts = self.alert_hook()
         proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'FAKE_MODE': 'exit',
+                                'WORKRELAY_SUPERVISE_ALERT': hook,
                                 'WORKRELAY_SUPERVISE_INTERVAL': '1', 'WORKRELAY_SUPERVISE_BACKOFF_MAX': '2',
                                 'WORKRELAY_START_WAIT': '1'}, start_new_session=True)
         try:
@@ -209,6 +330,7 @@ class GatewayScripts(unittest.TestCase):
         self.assertGreaterEqual(log.count('result=failed'), 2)
         self.assertIn('next attempt in 1s', log)
         self.assertIn('next attempt in 2s', log)
+        self.assertEqual(len(alerts()), 1, 'one alert for the whole outage')
 
 
 if __name__ == '__main__':

@@ -17,9 +17,10 @@ enables or runs either script for you.
 | `WORKRELAY_SRC` | `$WORKRELAY_ROOT/workrelay` |
 | `WORKRELAY_STATE_DIR` | `$WORKRELAY_ROOT/workrelay-state` |
 | `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`) |
-| `WORKRELAY_START_WAIT` | `5` seconds |
+| `WORKRELAY_START_WAIT` | `15` seconds (a cold boot is slow) |
 | `WORKRELAY_NODE` | `node` |
 | `WORKRELAY_START_LOCK_WAIT` | `WORKRELAY_START_WAIT` + 10 seconds |
+| `WORKRELAY_REPAIR_MODES` | unset; `1` repairs private modes first (see below) |
 
 What it checks:
 
@@ -28,9 +29,18 @@ What it checks:
   `gateway/issuer/*.json|*.sqlite`, `gateway/managed/*.json` and
   `<state dir>/*.json` must be 0600 (no group/other bits) and owned by the
   current user. Only names and modes are printed, never contents. Exit 3.
+- **Mode repair (opt-in).** A restore can leave these paths 755/644, and the
+  gateway then does not start. With `WORKRELAY_REPAIR_MODES=1` the script first
+  runs `chmod go-rwx` on those directories, on the files in `issuer`, `secrets`,
+  `managed` and the state dir, and on `gateway/*.json`, `*.jsonl*` and `*.log`.
+  It only touches paths owned by the current user that are not symlinks, only
+  removes permissions, and never changes an owner. Each repaired path is logged
+  to `gateway.log` as `repaired mode: <path> (was <mode>)`. While the modes were
+  open, other local users could read those files: rotate the secrets if that
+  matters on your host.
 - **"already running" means the gateway.** The pid in `gateway.pid` must be a
-  live process whose `/proc/<pid>/cmdline` is `mcp.mjs <gateway>/mcp.json`. A
-  stale or recycled pid is logged and the file replaced.
+  live `node` process whose last two arguments are `src/workrelay/mcp.mjs` and
+  `<gateway>/mcp.json`. A stale or recycled pid is logged and the file replaced.
 - **"started" means listening.** After launch it polls `127.0.0.1:<port>` for
   up to `WORKRELAY_START_WAIT` seconds. If node exits, or stays up without
   listening (it is then stopped), the script exits 4 and removes `gateway.pid`.
@@ -54,8 +64,12 @@ failing the wait doubles up to `WORKRELAY_SUPERVISE_BACKOFF_MAX` (default 600 s)
 Each restart writes one timestamped `restart reason=<not_running|not_listening>
 result=<ok|failed ...>` line to `<gateway>/supervise.log`. Optionally,
 `WORKRELAY_SUPERVISE_ALERT=/path/to/command` is run with a one-line message
-after each restart attempt (for example a script that calls your notify
-webhook; the message has no secrets).
+when the state changes (for example a script that calls your notify webhook; the
+message has no secrets): the gateway was restarted, a restart failed, or the
+gateway is back after failed attempts. Further failed attempts are only logged.
+`<gateway>/supervise.state` keeps this across `--once` runs.
+
+The supervisor always runs the start script with `WORKRELAY_REPAIR_MODES=1`.
 
 `--once` does one check and at most one restart (exit 1 if the restart
 failed); with `--once` a live gateway that is not listening is restarted on the

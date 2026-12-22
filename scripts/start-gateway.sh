@@ -9,9 +9,12 @@
 #   WORKRELAY_SRC           workrelay checkout (default: $WORKRELAY_ROOT/workrelay)
 #   WORKRELAY_STATE_DIR     bridge state dir (default: $WORKRELAY_ROOT/workrelay-state)
 #   WORKRELAY_GATEWAY_PORT  gateway port (default 49380; must match mcp.json "port")
-#   WORKRELAY_START_WAIT    seconds to wait for the port after start (default 5)
+#   WORKRELAY_START_WAIT    seconds to wait for the port after start (default 15; a cold boot is slow)
 #   WORKRELAY_NODE          node binary (default: node on PATH)
 #   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (default WORKRELAY_START_WAIT + 10)
+#   WORKRELAY_REPAIR_MODES  1: before the mode check, remove group/other access (chmod go-rwx) from
+#                           our own private directories and files, logging each path. Tighten only:
+#                           never adds a permission, never chowns, never follows or touches a symlink.
 # Concurrent starts are serialized by flock(1) on $WORKRELAY_GATEWAY_DIR/start-gateway.lock
 # (pid check, start and pid file write); a second start waits, then sees "already running".
 # Exit: 0 running (started or already running), 3 private-mode preflight failed,
@@ -25,7 +28,7 @@ G=${WORKRELAY_GATEWAY_DIR:-$ROOT/gateway}
 SRC=${WORKRELAY_SRC:-$ROOT/workrelay}
 STATE=${WORKRELAY_STATE_DIR:-$ROOT/workrelay-state}
 PORT=${WORKRELAY_GATEWAY_PORT:-49380}
-WAIT=${WORKRELAY_START_WAIT:-5}
+WAIT=${WORKRELAY_START_WAIT:-15}
 LOCK_WAIT=${WORKRELAY_START_LOCK_WAIT:-$((WAIT + 10))}
 NODE=${WORKRELAY_NODE:-node}
 CONFIG=$G/mcp.json
@@ -36,9 +39,29 @@ LOCKFILE=$G/start-gateway.lock
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) start-gateway: $*" >> "$LOG" 2>/dev/null; }
 
+PRIVATE_DIRS=("$ROOT" "$G" "$G/issuer" "$G/secrets" "$G/managed" "$STATE")
+
+# Opt-in repair of the modes a restore resets (WORKRELAY_REPAIR_MODES=1).
+repair_mode() {  # $1 path: only ours, only if group/other bits are set
+  local m
+  [ ! -L "$1" ] && [ -O "$1" ] || return 0
+  m=$(stat -c %a "$1" 2>/dev/null) || return 0
+  [ $((8#$m & 8#077)) -ne 0 ] || return 0
+  if chmod go-rwx "$1" 2>/dev/null; then repaired+=("$1 (was $m)"); else echo "ERROR: cannot repair mode of $1" >&2; fi
+}
+if [ "${WORKRELAY_REPAIR_MODES:-0}" = 1 ]; then
+  repaired=()
+  # Directories first, parents before children: then nobody else can swap a file.
+  for d in "${PRIVATE_DIRS[@]}"; do [ -d "$d" ] && repair_mode "$d"; done
+  for f in "$G"/*.json "$G"/*.jsonl* "$G"/*.log "$G"/secrets/* "$G"/issuer/* "$G"/managed/* "$STATE"/*; do
+    [ -f "$f" ] && repair_mode "$f"
+  done
+  for r in ${repaired[@]+"${repaired[@]}"}; do echo "repaired mode: $r"; log "repaired mode: $r"; done
+fi
+
 # Private-directory check: mcp.mjs refuses to start unless these are 0700.
 bad=0
-for d in "$ROOT" "$G" "$G/issuer" "$G/secrets" "$G/managed" "$STATE"; do
+for d in "${PRIVATE_DIRS[@]}"; do
   [ -e "$d" ] || continue  # optional directories (issuer, managed, secrets) may be absent
   m=$(stat -c %a "$d" 2>/dev/null) || { echo "ERROR: cannot stat $d" >&2; bad=1; continue; }
   [ $((8#$m & 8#077)) -eq 0 ] || { echo "ERROR: $d is mode $m; gateway needs 0700. Fix: chmod 700 $d" >&2; bad=1; }
@@ -54,12 +77,17 @@ done
 [ -f "$CONFIG" ] || { echo "ERROR: missing $CONFIG" >&2; bad=1; }
 if [ $bad -ne 0 ]; then log "preflight failed (private modes); not started"; exit 3; fi
 
-# True only when $1 is a live process running mcp.mjs with our config.
+# True only when $1 is a live node process whose last two arguments are
+# mcp.mjs and our config, so a recycled pid is never taken for the gateway.
 is_gateway() {
-  local pid=$1 cmd
+  local pid=$1 exe n; local -a argv
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
-  [[ "$cmd" == *"src/workrelay/mcp.mjs $CONFIG"* || "$cmd" == *"$SRC/src/workrelay/mcp.mjs $CONFIG"* ]]
+  mapfile -d '' -t argv 2>/dev/null < "/proc/$pid/cmdline" || return 1
+  n=${#argv[@]}
+  [ "$n" -ge 3 ] || return 1
+  exe=${argv[0]##*/}
+  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] || return 1
+  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ]
 }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
