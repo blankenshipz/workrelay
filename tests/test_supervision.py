@@ -478,33 +478,86 @@ class ResumeSkipsRunningWorkTest(unittest.TestCase):
             self.assertEqual(self.resume(state, "d")["status"], "resumed")
             self.assertEqual(len(self.posts), 2)
 
-    def test_unconsumed_resume_expires_after_limit(self):
-        """M3: an accepted resume the root never ran (e.g. a second restart
-        before it started) stops counting as pending after the limit."""
+    def test_lost_resume_of_the_same_child_is_sent_again(self):
+        """M1: an accepted resume the root never ran (e.g. a second restart
+        before it started) is re-sent for the SAME interruption after the limit."""
         from unittest import mock
         from workrelay import supervision
         clock = [1_000_000.0]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(supervision.time, "time", lambda: clock[0]):
             state = Path(tmp) / "r.json"
             self.assertEqual(self.resume(state, "a")["status"], "resumed")
-            self.child_row.update(id="ses_c2", time={"idle": 9000})
             limit = supervision.RESUME_PENDING_LIMIT_SECONDS
             self.assertEqual(limit, 900)
             clock[0] += limit  # exactly at the limit: still pending
+            self.assertEqual(self.resume(state, "a")["status"], "already_sent")
             self.assertEqual(self.resume(state, "b")["status"], "resume_pending")
             clock[0] += 1
-            self.assertEqual(self.resume(state, "c")["status"], "resumed")
+            # A running root is never prompted, and nothing is forgotten.
+            self.active[self.root] = {"type": "running"}
+            self.assertEqual(self.resume(state, "b")["status"], "root_running")
+            self.active.clear()
+            out = self.resume(state, "b")
+            self.assertEqual((out["status"], out["interrupted_children"]), ("resumed", [self.child]))
             self.assertEqual(len(self.posts), 2)
-            # The new send is pending again (fresh sent_at), then expires again.
-            self.child_row.update(id="ses_c3", time={"idle": 9500})
-            self.assertEqual(self.resume(state, "d")["status"], "resume_pending")
-            # Overridable limit.
-            from workrelay.supervision import resume_interrupted_roots
+            self.assertEqual(self.resume(state, "c")["status"], "resume_pending", "the re-send is pending in its turn")
+            # Consumed at last: this interruption is done, whatever the restart id or age.
+            self.session["time"] = {"idle": int(clock[0] * 1000) + 5}
+            clock[0] += 86400
+            self.assertEqual(self.resume(state, "c")["status"], "already_resumed")
+            self.assertEqual(self.resume(state, "b")["status"], "already_sent")
+            self.assertEqual(len(self.posts), 2)
+
+    def test_lost_resume_same_restart_uses_a_new_message_id(self):
+        from unittest import mock
+        from workrelay import supervision
+        from workrelay.supervision import resume_message_id
+        clock = [1_000_000.0]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(supervision.time, "time", lambda: clock[0]):
+            state = Path(tmp) / "r.json"
+            for attempt in (1, 2, 3):
+                self.assertEqual(self.resume(state, "a")["status"], "resumed")
+                self.assertEqual(self.posts[-1][1]["id"], resume_message_id("a", self.root, attempt))
+                self.assertEqual(json.loads(state.read_text())["sent"]["a:" + self.root].get("attempt", 1), attempt)
+                self.assertEqual(self.resume(state, "a")["status"], "already_sent")
+                clock[0] += 901
+            self.assertEqual(len({body["id"] for _, body in self.posts}), 3)
+            # A failed re-send leaves the state alone and retries with the same ID.
+            before, ids, request = state.read_text(), [], self.client.request
+            def failing(method, path, body=None):
+                if method == "POST":
+                    ids.append(body["id"])
+                    raise RuntimeError("timeout")
+                return request(method, path, body)
+            with mock.patch.object(self.client, "request", failing):
+                self.assertEqual([self.resume(state, "a")["status"] for _ in range(2)], ["send_failed"] * 2)
+            self.assertEqual((ids, state.read_text()), ([resume_message_id("a", self.root, 4)] * 2, before))
+
+    def test_lost_resume_ignores_older_sends_naming_the_child(self):
+        """An older consumed send naming the child must not stand in for the
+        lost marker; a 0.6.0 record (no sent_at) still does."""
+        from workrelay.supervision import already_resumed, lost_resume
+        child = {"id": self.child, "time": {"idle": 2000}}
+        old = {"children": [self.child], "sent_at": 1500}
+        state = {"sent": {"a:" + self.root: old, "b:" + self.root: {"children": [self.child], "sent_at": 3000}}, "resumed": {}}
+        self.assertFalse(already_resumed(state, self.root, child))
+        self.assertIs(lost_resume(state, self.root, {"time": {"idle": 1600}}, now_ms=903_001), state["sent"]["b:" + self.root])
+        self.assertIsNone(lost_resume(state, self.root, {"time": {"idle": 1600}}, now_ms=903_000))
+        self.assertIsNone(lost_resume(state, self.root, {"time": {"idle": 3000}}, now_ms=903_001))
+        del old["sent_at"]
+        self.assertTrue(already_resumed(state, self.root, child))
+
+    def test_pending_limit_is_overridable(self):
+        from unittest import mock
+        from workrelay import supervision
+        clock = [1_000_000.0]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(supervision.time, "time", lambda: clock[0]):
+            state = Path(tmp) / "r.json"
+            self.assertEqual(self.resume(state, "a")["status"], "resumed")
             clock[0] += 61
-            out = resume_interrupted_roots(self.client, [self.root], state, restart_id="e", owner="alice",
-                                           pending_limit_seconds=60)[0]
+            out = supervision.resume_interrupted_roots(self.client, [self.root], state, restart_id="b", owner="alice",
+                                                       pending_limit_seconds=60)[0]
             self.assertEqual(out["status"], "resumed")
-            self.assertEqual(len(self.posts), 3)
 
     def test_pending_resume_limit_unit(self):
         from workrelay.supervision import pending_resume

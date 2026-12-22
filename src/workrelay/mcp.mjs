@@ -404,7 +404,7 @@ export const WAIT_MAX_SECONDS = 50; // the gateway bridge limit is 60 s
 // busy, the root must have gone idle after it to count as finished.
 export const WAIT_READ_FAILURES_TOLERATED = 2;
 export async function waitForSessionEvent(readOnce, { sessionID, until = WAIT_EVENTS, timeoutSeconds = WAIT_MAX_SECONDS, intervalMs = 2000,
-  after, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+  toolStallMs, after, now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const limit = Math.min(Math.max(1, timeoutSeconds), WAIT_MAX_SECONDS) * 1000;
   const started = now(), state = { ...(Number.isSafeInteger(after) ? { after } : {}) };
   let failures = 0, lastStatus = 'unknown';
@@ -432,7 +432,7 @@ export async function waitForSessionEvent(readOnce, { sessionID, until = WAIT_EV
     const view = waitViewFromRead(read);
     lastStatus = view.aggregate_status ?? 'unknown';
     state.initial_failed ??= new Set(view.failed_children);
-    const event = detectWaitEvent(view, state, { now: now(), until });
+    const event = detectWaitEvent(view, state, { now: now(), until, toolStallMs });
     if (event) return { ...event, status: 'event', session_status: event.status, waited_seconds: Math.round((now() - started) / 1000),
       next: { tool: 'workrelay_server_read', arguments: { session_id: sessionID, include_messages: true } } };
     if (now() - started + intervalMs > limit) return timeout();
@@ -585,7 +585,7 @@ function mcp(config, invoke, events, managedReader, eventTools, audit, notifier)
     try {
       const claims = ctx.http?.authInfo?.extra?.managedClaims;
       const output = await waitForSessionEvent(() => managedReader('read', { session_id: input.session_id }, claims),
-        { sessionID: input.session_id, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}),
+        { sessionID: input.session_id, toolStallMs: config.session_notify?.tool_stall_minutes && config.session_notify.tool_stall_minutes * 60000, ...(input.until ? { until: input.until } : {}), ...(input.timeout_seconds ? { timeoutSeconds: input.timeout_seconds } : {}),
           ...(input.after !== undefined ? { after: typeof input.after === 'number' ? input.after : Date.parse(input.after) } : {}) });
       return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
     } catch { return { isError: true, content: [{ type: 'text', text: 'Managed server capability unavailable or denied.' }] }; }

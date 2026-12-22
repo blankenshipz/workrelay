@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
-import { createSessionNotifier, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
+import { createSessionNotifier, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
 
 const S = 'ses_root000000000000000001';
 const C = 'ses_child00000000000000001';
@@ -703,4 +703,111 @@ test('fw10 Low: a kept undelivered event older than undelivered_max_age_hours is
   const tested = await k.notifier.test({ session_id: S });
   assert.equal(tested.ok, true); assert.equal(tested.undelivered_requeued, undefined);
   assert.equal(k.notifier.get(S).undelivered, null);
+});
+
+// Dec 22 review: M1 (lost resume), M4 (long outage).
+test('dec22 M1: children of a lost resume are suggested again, with an attempt-numbered operation id', async t => {
+  const dir = await privateDir(t);
+  const stateFile = join(dir, 'resume-after-restart.json');
+  const finish = async ({ age, rootIdle, attempt }) => {
+    const h = notifierWith({ resumeStatePath: stateFile });
+    h.notifier.set(S, { url: URL_OK }); h.notifier.armed(S, h.now());
+    const childIdle = h.now() + 500;
+    run(h.view); h.advance(3600000); await h.notifier.tick(); h.advance(60000);
+    const sentAt = h.now() - age;
+    await fs.writeFile(stateFile, JSON.stringify({ sent: { ['boot:' + S]: { message_id: 'm', children: [C], sent_at: sentAt, ...(attempt ? { attempt } : {}) } },
+      resumed: { [S]: { [C]: childIdle } } }), { mode: 0o600 });
+    idle(h.view, rootIdle === 'consumed' ? sentAt + 1 : sentAt - 1, { runtime_status: 'interrupted', aggregate_status: 'interrupted', interrupted_children: [C], interrupted_idle_at: { [C]: childIdle } });
+    await h.notifier.tick(); h.advance(30000); await h.notifier.tick();
+    return h.sent.find(item => item.event.type === 'workrelay.session.finished').event;
+  };
+  const lost = await finish({ age: 16 * 60000 });
+  assert.deepEqual(lost.interrupted_child_session_ids, [C]);
+  assert.equal(lost.resume_operation_id, resumeOperationID([C], 2)); assert.notEqual(lost.resume_operation_id, resumeOperationID([C]));
+  assert.equal((await finish({ age: 16 * 60000, attempt: 2 })).resume_operation_id, resumeOperationID([C], 3));
+  assert.equal((await finish({ age: 5 * 60000 })).interrupted_child_session_ids, undefined, 'still pending');
+  assert.equal((await finish({ age: 16 * 60000, rootIdle: 'consumed' })).interrupted_child_session_ids, undefined, 'consumed');
+});
+
+// A notifier state file as left behind by a gateway that went down, reloaded `hours` later.
+async function outage(t, { hours, change = {}, view = {}, watch, status = () => 200, settings, clients }) {
+  const dir = await privateDir(t), statePath = join(dir, 'session-notify.json'), dropLogPath = join(dir, 'drops.jsonl');
+  const armed = 10_000_000;
+  let clock = armed + hours * 3600000;
+  const target = { url: URL_OK, notified: [], saw_work: true, outbox: [], armed_at: armed, denials_since: armed, registered_at: armed, expires_at: armed + 72 * 3600000, ...change };
+  await fs.writeFile(statePath, JSON.stringify({ version: 1, targets: { [S]: target }, opt_out: {}, agents: {} }), { mode: 0o600 });
+  const current = { session_id: S, title: 't', directory: '/w', runtime_status: 'succeeded', aggregate_status: 'idle', root_active: false, last_activity_at: 1,
+    idle_at: armed + 3600000, running_children: 0, failed_children: [], pending: [], ...view };
+  const sent = [];
+  const notifier = createSessionNotifier({ settings, clients, statePath, dropLogPath, now: () => clock, watch: async () => { await watch?.(); return structuredClone(current); },
+    transport: async (url, { body }) => { const event = JSON.parse(body), code = status(event); sent.push(event); return { status: code, body: '' }; } });
+  assert.equal(notifier.size(), 1, 'state restored');
+  return { notifier, sent, view: current, advance: ms => { clock += ms; },
+    drops: async () => (await fs.readFile(dropLogPath, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+}
+const kept = (type, at) => ({ event: { type: 'workrelay.session.' + type, event_id: 'evt_kept', session_id: S, at: new Date(at).toISOString() }, dropped_at: at, reason: 'retries_exhausted' });
+
+test('dec22 M4: after an outage past the TTL the first tick still observes and delivers, then expires the target with a drop line', async t => {
+  const h = await outage(t, { hours: 100 });
+  await h.notifier.tick();
+  assert.deepEqual(h.sent.map(event => event.type), ['workrelay.session.finished']);
+  assert.equal(h.notifier.get(S).enabled, false, 'expired after the one round');
+  const drops = await h.drops();
+  assert.equal(drops.length, 1); assert.equal(drops[0].reason, 'target_expired'); assert.equal(drops[0].session_id, S); assert.equal(drops[0].event, null);
+  // A run that is still going keeps its target.
+  const busy = await outage(t, { hours: 100, view: { runtime_status: 'running', aggregate_status: 'running', root_active: true } });
+  await busy.notifier.tick(); await busy.notifier.tick();
+  assert.equal(busy.notifier.get(S).enabled, true); assert.deepEqual(await busy.drops(), []);
+});
+
+test('dec22 M4: an overdue target waits for a readable session and a retried delivery, both bounded', async t => {
+  let down = true, code = 503;
+  const h = await outage(t, { hours: 100, watch: () => { if (down) throw Error('starting'); }, status: () => code });
+  await h.notifier.tick(); h.advance(30000); await h.notifier.tick();
+  assert.equal(h.notifier.get(S).enabled, true, 'the service is still starting');
+  down = false; h.advance(30000); await h.notifier.tick();
+  assert.equal(h.sent.length, 1); assert.equal(h.notifier.get(S).enabled, true, 'delivery failed: retried, not lost');
+  code = 200; h.advance(60000); await h.notifier.tick();
+  assert.equal(h.sent.length, 2); assert.equal(h.sent[1].event_id, h.sent[0].event_id);
+  assert.equal(h.notifier.get(S).enabled, false);
+  // Never readable / never deliverable: it still expires, and the event is logged.
+  const gone = await outage(t, { hours: 100, watch: () => { throw Error('gone'); } });
+  for (let i = 0; i < 10; i++) { await gone.notifier.tick(); gone.advance(30000); }
+  assert.equal(gone.notifier.get(S).enabled, false);
+  const dead = await outage(t, { hours: 100, status: () => 503 });
+  for (let i = 0; i < 12; i++) { await dead.notifier.tick(); dead.advance(300000); }
+  assert.equal(dead.notifier.get(S).enabled, false); assert.equal(dead.sent.length, 10);
+  assert.deepEqual((await dead.drops()).map(drop => [drop.event, drop.reason]),
+    [['workrelay.session.finished', 'retries_exhausted'], ['workrelay.session.finished', 'target_expired']]);
+  // A root that went idle only just now gets its confirming second look.
+  const fresh = await outage(t, { hours: 100, view: { idle_at: 10_000_000 + 100 * 3600000 - 1000 } });
+  await fresh.notifier.tick(); assert.equal(fresh.sent.length, 0); assert.equal(fresh.notifier.get(S).enabled, true);
+  fresh.advance(30000); await fresh.notifier.tick();
+  assert.equal(fresh.sent[0].type, 'workrelay.session.finished'); assert.equal(fresh.notifier.get(S).enabled, false);
+});
+
+test('dec22 M4: only asks expire after 6 hours; finished and failed are kept for 72', async t => {
+  const settledTarget = at => ({ saw_work: false, finished_sent: true, armed_at: undefined, expires_at: at + 400 * 3600000 });
+  const start = 10_000_000;
+  for (const type of ['finished', 'failed']) {
+    const h = await outage(t, { hours: 48, change: { ...settledTarget(start), undelivered: kept(type, start) } });
+    await h.notifier.tick();
+    assert.equal(h.notifier.get(S).undelivered.event, 'workrelay.session.' + type, type + ' kept past 6 hours');
+    Object.assign(h.view, { runtime_status: 'running', aggregate_status: 'running', root_active: true, failed_children: [C] });
+    h.advance(180000); await h.notifier.tick(); await h.notifier.tick();
+    assert.deepEqual(h.sent.map(event => event.type), ['workrelay.session.child_failed', 'workrelay.session.' + type]);
+    const old = await outage(t, { hours: 73, change: { ...settledTarget(start), undelivered: kept(type, start) } });
+    await old.notifier.tick();
+    assert.equal(old.notifier.get(S).undelivered, null); assert.deepEqual((await old.drops()).map(drop => drop.reason), ['undelivered_expired']);
+  }
+  const ask = await outage(t, { hours: 7, change: { ...settledTarget(start), undelivered: kept('permission_asked', start) } });
+  await ask.notifier.tick();
+  assert.equal(ask.notifier.get(S).undelivered, null); assert.deepEqual((await ask.drops()).map(drop => drop.reason), ['undelivered_expired']);
+  // Target past its TTL: a given-up completion is sent once more, a stale ask is not.
+  const last = await outage(t, { hours: 100, change: { ...settledTarget(start), expires_at: start + 72 * 3600000, undelivered: kept('finished', start) } });
+  await last.notifier.tick();
+  assert.deepEqual(last.sent.map(event => event.event_id), ['evt_kept']); assert.equal(last.notifier.get(S).enabled, false);
+  const stale = await outage(t, { hours: 100, change: { ...settledTarget(start), expires_at: start + 72 * 3600000, undelivered: kept('permission_asked', start) } });
+  await stale.notifier.tick();
+  assert.equal(stale.sent.length, 0); assert.deepEqual((await stale.drops()).map(drop => drop.reason), ['undelivered_expired', 'target_expired']);
 });

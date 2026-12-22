@@ -23,7 +23,11 @@ const MAX_CSRF = 128;
 // - Decision/refresh nonces exist only for a signed-in operator: 64 live rows
 //   per site (`op_*` public, `lo_*` loopback).
 // - A request carrying a live operator session is admitted on that session's
-//   own budget, never the shared per-IP/global one.
+//   own budget.
+// - A POST without one must be a sign-in with the exact Origin and an unspent
+//   nonce issued here; anything else gets 403 before any budget is charged, so
+//   junk POSTs cannot use up the operator's sign-in. Valid sign-ins have their
+//   own per-site budget, which also bounds the spent markers.
 const MAX_OPERATOR_CSRF = 64;
 const OPERATOR_PREFIX = Object.freeze({ public: 'op_', loopback: 'lo_' });
 const operatorRows = prefix => `uid LIKE '${prefix.replace('_', '\\_')}%' ESCAPE '\\'`;
@@ -33,6 +37,21 @@ const SIGNIN_FLOW = /^in_([A-Za-z0-9_-]{32})$/;
 // the operator out). After `free` attempts within 15 minutes each further
 // attempt waits base * 2^n ms (capped) before the password is checked.
 export const LOOPBACK_SIGNIN_DELAY = Object.freeze({ free: 3, baseMs: 1000, maxMs: 30000 });
+const SIGNIN_LIMIT = Object.freeze({ public: 120, loopback: 300 }); // per WINDOW_MS
+// Argon2 is memory and CPU heavy: one verification at a time per process, with
+// at most this many waiting; past that the request gets 503.
+export const MAX_VERIFY_WAITING = 8;
+export function createVerifyQueue(verify, maxWaiting = MAX_VERIFY_WAITING) {
+  let tail = Promise.resolve(), pending = 0;
+  // Resolves to the verify result, or null (not run) when the queue is full.
+  return (...args) => {
+    if (pending > maxWaiting) return Promise.resolve(null); // 1 running + maxWaiting
+    pending++;
+    const run = tail.then(() => verify(...args)).finally(() => { pending--; });
+    tail = run.catch(() => {});
+    return run;
+  };
+}
 const MAX_DB_BYTES = 262144;
 const digest = value => createHash('sha256').update(value).digest('hex');
 const escaped = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -303,6 +322,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   if (!provider?.interactionDetails || !provider?.interactionFinished ||
       new URL(origin).origin !== origin || !origin.startsWith('https://') ||
       resource !== `${origin}/mcp` || !clientId) throw Error('invalid interaction configuration');
+  const verifyPassword = createVerifyQueue((verifier, password) => argon2.verify(verifier, password));
   const root = privateDirectory(directory);
   const humanPath = statePath(directory, 'human.json');
   const dbPath = statePath(directory, 'interactions.sqlite');
@@ -336,8 +356,8 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     return pages * pageSize <= MAX_DB_BYTES && privateFile(dbPath).size <= MAX_DB_BYTES;
   }
   const oauthRows = `SELECT COUNT(*) AS count FROM csrf WHERE NOT ${OPERATOR_CSRF_ROWS}`;
-  // scope: 'oauth', or an operator site ('public' | 'loopback'), optionally
-  // with the digest of a live operator session (its own budget).
+  // scope: 'oauth', or an operator site ('public' | 'loopback') with the digest
+  // of a live operator session, or '' for a sign-in whose nonce was verified.
   function admit(req, scope = 'oauth', session = '') {
     // Never trust caller-controlled X-Forwarded-For. At a loopback TLS proxy
     // every remote caller shares its proxy IP, intentionally failing closed.
@@ -348,6 +368,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     const ip = typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.length <= 128
       ? req.socket.remoteAddress : 'unknown';
     const subjects = session ? [[`${prefix}:session:${session}`, method === 'get' ? 80 : 120]] :
+      operator ? [[`${prefix}:signin`, SIGNIN_LIMIT[scope]]] :
       [[`${prefix}:global`, method === 'get' ? 80 : 300], [`${prefix}:ip:${digest(ip)}`, method === 'get' ? 40 : 120]];
     try {
       db.exec('BEGIN IMMEDIATE');
@@ -488,11 +509,18 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
     const flow = 'in_' + raw.toString('base64url');
     return { flow, nonce: signinMac(site, flow, cookie) };
   }
-  function consumeSigninCsrf(flow, cookie, token, site) {
+  // Read-only check of a sign-in nonce: its expiry (ms) when it was issued here
+  // for this site and cookie and is not yet spent, else 0. Writes nothing.
+  function checkSigninCsrf(flow, cookie, token, site) {
     const match = SIGNIN_FLOW.exec(flow ?? '');
-    if (!match || !/^[A-Za-z0-9_-]{43}$/.test(token ?? '') || !cookie) return false;
+    if (!match || !/^[A-Za-z0-9_-]{43}$/.test(token ?? '') || !cookie) return 0;
     const expires = Buffer.from(match[1], 'base64url').readUIntBE(0, 6), now = Date.now();
-    if (!(expires > now && expires <= now + WINDOW_MS) || !same(signinMac(site, flow, cookie), token)) return false;
+    if (!(expires > now && expires <= now + WINDOW_MS) || !same(signinMac(site, flow, cookie), token)) return 0;
+    return db.prepare('SELECT 1 FROM operator_spent WHERE flow=?').get(digest(flow)) ? 0 : expires;
+  }
+  function consumeSigninCsrf(flow, cookie, token, site) {
+    const expires = checkSigninCsrf(flow, cookie, token, site);
+    if (!expires) return false;
     db.exec('BEGIN IMMEDIATE');
     try {
       if (!bounded()) { db.exec('COMMIT'); return false; }
@@ -559,14 +587,25 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       return true;
     }
     const sessionToken = cookieValue(req, site.sessionCookie);
-    const admitted = admit(req, siteKey(site), operatorSession(sessionToken) ? digest(sessionToken) : '');
-    if (admitted !== 200) { send(res, admitted); return true; }
+    const signedIn = operatorSession(sessionToken);
+    if (signedIn) {
+      const admitted = admit(req, siteKey(site), digest(sessionToken));
+      if (admitted !== 200) { send(res, admitted); return true; }
+    }
     if (req.headers.origin !== site.origin) { send(res, 403); return true; }
     let fields;
     try { fields = await body(req, ['flow', 'csrf', 'password', 'session_id', 'permission_id', 'decision']); } catch { send(res, 403); return true; }
+    // Before any charge: such a form would never spend its nonce.
+    if (fields.has('password') && ['session_id', 'permission_id', 'decision'].some(key => fields.has(key))) { send(res, 403); return true; }
+    const cookie = cookieValue(req, site.flowCookie);
+    if (!signedIn) {
+      // Only a sign-in with a valid nonce is charged; the rest costs a caller
+      // nothing but its own 403.
+      if (!fields.has('password') || !checkSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
+      const admitted = admit(req, siteKey(site));
+      if (admitted !== 200) { send(res, admitted); return true; }
+    }
     if (fields.has('password')) {
-      if (['session_id', 'permission_id', 'decision'].some(key => fields.has(key))) { send(res, 403); return true; }
-      const cookie = cookieValue(req, site.flowCookie);
       if (!cookie || !consumeSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
@@ -578,7 +617,8 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         if (wait > 0) await sleep(wait);
       } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
       const password = fields.get('password');
-      if (!password || Buffer.byteLength(password) > 256 || !(await argon2.verify(human.verifier, password))) { send(res, 403); return true; }
+      const verified = Boolean(password) && Buffer.byteLength(password) <= 256 && await verifyPassword(human.verifier, password);
+      if (!verified) { send(res, verified === null ? 503 : 403); return true; }
       if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
       if (!token) { send(res, 503); return true; }
@@ -674,9 +714,8 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         const human = readHuman();
         if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
         const password = fields.get('password');
-        if (!password || Buffer.byteLength(password) > 256 || !(await argon2.verify(human.verifier, password))) {
-          send(res, 403); return true;
-        }
+        const verified = Boolean(password) && Buffer.byteLength(password) <= 256 && await verifyPassword(human.verifier, password);
+        if (!verified) { send(res, verified === null ? 503 : 403); return true; }
         await provider.interactionFinished(req, res, { login: { accountId: human.accountId, remember: false, amr: ['pwd'] } }, { mergeWithLastSubmission: false });
         return true;
       }

@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createManagedReader } from './managed_server.mjs';
 import { legacyDirectoryOK } from './legacy_location.mjs';
 import { readManagedCapability } from './mcp.mjs';
+import { lostResume, resumeAttempt } from './session_notify.mjs';
 
 const rootRoutes = new Set(['/api/plugin', '/api/integration/openai', '/api/provider/openai', '/api/integration/anthropic', '/api/provider/anthropic', '/api/model']);
 const sessionPath = /^\/api\/session\/(ses_bridge_[0-9a-f]{32})(?:\/(prompt|message\/(msg_[0-9a-f]{32})|inbox(?:\/(msg_[0-9a-f]{32}))?|interrupt\?resume=false))?$/;
@@ -123,11 +124,12 @@ async function allowEnrollment(input, config, endpoint, headers) {
 //   GET  /api/session/active                          (running sessions: never resume those)
 //   POST /api/session/<root>/prompt {id,text}         (one resume message)
 // plus the fixed attestation reads (rootRoutes). The prompt ID is derived from
-// (restart_id, root), so a re-sent POST after a timeout is the same message, and
+// (restart_id, root), so a re-sent POST after a timeout is the same message (a
+// lost resume re-sent under the same restart id adds its attempt number), and
 // the text must be the fixed resume template naming only children that the
 // service itself reports as interrupted direct children of that root.
 const RESUME_TEXT_PATTERN = /^Workrelay: the server restarted and interrupted child session\(s\) of this task: (ses[A-Za-z0-9_-]{1,160}(?:, ses[A-Za-z0-9_-]{1,160}){0,9})\. Re-check their state and resume or re-dispatch the interrupted work; do not repeat completed steps\.$/;
-const resumeMessageID = (restartID, sid) => 'msg_' + createHash('sha256').update(`${restartID}\0${sid}`).digest('hex').slice(0, 32);
+const resumeMessageID = (restartID, sid, attempt = 1) => 'msg_' + createHash('sha256').update(`${restartID}\0${sid}` + (attempt > 1 ? `\0${attempt}` : '')).digest('hex').slice(0, 32);
 
 // Owner-only private file (no symlink, this uid, no group/other bits), read
 // through one O_NOFOLLOW descriptor. Missing -> null; unsafe -> throws (exit 2).
@@ -188,7 +190,8 @@ function alreadyResumed(state, root, child) {
   if (markers && typeof markers === 'object' && !Array.isArray(markers) && Object.hasOwn(markers, child.id)) {
     found = true; marker = Number.isSafeInteger(markers[child.id]) ? markers[child.id] : null;
   } else if (state?.sent && typeof state.sent === 'object') {
-    found = Object.entries(state.sent).some(([key, record]) => key.endsWith(':' + root) && Array.isArray(record?.children) && record.children.includes(child.id));
+    // 0.6.0 records only (no sent_at): later sends always wrote markers.
+    found = Object.entries(state.sent).some(([key, record]) => key.endsWith(':' + root) && !Number.isSafeInteger(record?.sent_at) && Array.isArray(record?.children) && record.children.includes(child.id));
   }
   if (!found) return false;
   const current = child.time?.idle;
@@ -292,7 +295,7 @@ async function allowResume(input, config, endpoint, headers) {
   if (!prompt || input.method !== 'POST' || !fields(input.body, ['id', 'text']) || typeof input.body.text !== 'string') return false;
   const sid = prompt[1];
   const named = RESUME_TEXT_PATTERN.exec(input.body.text);
-  if (!named || input.body.id !== resumeMessageID(authority.restart_id, sid)) return false;
+  if (!named || !/^msg_[0-9a-f]{32}$/.test(input.body.id)) return false; // the exact ID is checked below
   const root = await resumableRoot(config, sid, endpoint, headers, { scoped: true });
   if (root === 'missing') throw new Error('resume root missing'); // generic (exit 2): nothing to resume
   if (!root) return false;
@@ -304,9 +307,15 @@ async function allowResume(input, config, endpoint, headers) {
   const active = await activeSessions(endpoint, headers);
   if (active === null || [sid, ...listed].some(id => active[id]?.type === 'running')) return false;
   // One resume per interruption, whatever the restart id: refuse a child the
-  // resume state already records as resumed (H1).
+  // resume state already records as resumed (H1), unless that was the latest
+  // send and it is lost (expired and never consumed by this idle root).
   const state = privateJSON(`${config.state_dir}/resume-after-restart.json`, 8_000_000);
-  return !listed.some(child => alreadyResumed(state, sid, interrupted.get(child)));
+  const lost = lostResume(state, sid, root.time?.idle);
+  // Exactly the ID the CLI computes: the next attempt only for a lost re-send.
+  const sent = state?.sent?.[`${authority.restart_id}:${sid}`];
+  const attempt = sent ? resumeAttempt(sent) + (lost ? 1 : 0) : 1;
+  if (input.body.id !== resumeMessageID(authority.restart_id, sid, attempt)) return false;
+  return !listed.some(child => !lost?.children.has(child) && alreadyResumed(state, sid, interrupted.get(child)));
 }
 
 async function allow(input, config, endpoint, headers) {

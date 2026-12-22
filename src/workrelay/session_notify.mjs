@@ -509,10 +509,12 @@ export function detectWaitEvent(view, state, { now = Date.now(), until = WAIT_EV
 // is derived from the sorted child ids, so two agents (or a retry) acting on
 // the same interruption collapse into one native message.
 export const RESUME_GUIDANCE = 'Child sessions were interrupted (for example by a server restart). Read the session first: the deploy hook (workrelay resume-interrupted) may already have sent a resume message. To continue, call workrelay_server_resume on this session with operation_id set to resume_operation_id; reusing that operation_id never sends twice.';
-export const resumeOperationID = ids => 'resume-' + createHash('sha256').update([...ids].sort().join(',')).digest('hex').slice(0, 24);
+// `attempt` > 1: these children were named by a resume that was lost, so the
+// suggestion must not collapse into an operation used for that earlier send.
+export const resumeOperationID = (ids, attempt = 1) => 'resume-' + createHash('sha256').update([...ids].sort().join(',') + (attempt > 1 ? `\0${attempt}` : '')).digest('hex').slice(0, 24);
 // `since` (epoch ms, the target's armed time): a child whose interruption
 // (idle time, view.interrupted_idle_at) predates it is old news, not reported.
-export function interruptedFields(view, { reported = new Set(), resumed = new Set(), since } = {}) {
+export function interruptedFields(view, { reported = new Set(), resumed = new Set(), lost, since } = {}) {
   const all = Array.isArray(view?.interrupted_children) ? view.interrupted_children.filter(id => typeof id === 'string') : [];
   const idleAt = view?.interrupted_idle_at && typeof view.interrupted_idle_at === 'object' ? view.interrupted_idle_at : {};
   const stale = id => Number.isSafeInteger(since) && Number.isSafeInteger(idleAt[id]) && idleAt[id] < since;
@@ -520,7 +522,7 @@ export function interruptedFields(view, { reported = new Set(), resumed = new Se
   // child's time.idle when its resume was sent, or null), compared like the CLI.
   const wasResumed = id => resumed instanceof Map ? resumed.has(id) && markerCovers(resumed.get(id), idleAt[id]) : resumed.has(id);
   const ids = all.filter(id => !reported.has(id) && !wasResumed(id) && !stale(id)).slice(0, 10);
-  return ids.length ? { interrupted_child_session_ids: ids, resume_operation_id: resumeOperationID(ids), resume_guidance: RESUME_GUIDANCE,
+  return ids.length ? { interrupted_child_session_ids: ids, resume_operation_id: resumeOperationID(ids, lost && ids.some(id => lost.children.has(id)) ? lost.attempt + 1 : 1), resume_guidance: RESUME_GUIDANCE,
     resume_cli: 'workrelay resume-interrupted --owner <owner> --restart-id <id> --root ' + view.session_id } : {};
 }
 // Same rule as the CLI (supervision.already_resumed) and the guarded transport
@@ -534,16 +536,33 @@ export function interruptedFields(view, { reported = new Set(), resumed = new Se
 function markerCovers(marker, current) {
   return !Number.isSafeInteger(marker) || !Number.isSafeInteger(current) || current < 0 || current <= marker;
 }
+// A recorded resume send (resume-after-restart.json) is lost when it is the
+// latest one to `root`, older than 15 minutes, and the root (which the caller
+// knows is not running) never consumed it: its native time.idle is absent or
+// older than sent_at. Same rule as the CLI (supervision.lost_resume); the
+// guarded transport uses this function. Returns { children, attempt } or null.
+export const RESUME_PENDING_LIMIT_MS = 15 * MINUTE;
+export const resumeAttempt = record => Number.isSafeInteger(record?.attempt) && record.attempt >= 1 ? record.attempt : 1;
+export function lostResume(state, root, rootIdle, now = Date.now()) {
+  if (!state?.sent || typeof state.sent !== 'object') return null;
+  let latest = null;
+  for (const [key, record] of Object.entries(state.sent))
+    if (key.endsWith(':' + root) && Number.isSafeInteger(record?.sent_at) && (!latest || record.sent_at > latest.sent_at)) latest = record;
+  if (!latest || now - latest.sent_at <= RESUME_PENDING_LIMIT_MS) return null;
+  if (Number.isSafeInteger(rootIdle) && rootIdle >= latest.sent_at) return null; // consumed
+  return { children: new Set(Array.isArray(latest.children) ? latest.children : []), attempt: resumeAttempt(latest) };
+}
 // Children of `root` the resume CLI already resumed (resume-after-restart.json):
-// child id -> marker (integer idle time, or null).
-function resumedChildren(path, root) {
+// `resumed`, child id -> marker (integer idle time, or null), without the
+// children of a lost send; `lost`, that send (or null).
+function resumedChildren(path, root, rootIdle, now) {
   if (typeof path === 'function') { try { path = path(); } catch { path = undefined; } }
-  if (!path) return new Map();
+  if (!path) return { resumed: new Map(), lost: null };
   try {
-    const markers = readPrivateJSON(path, 8_000_000)?.resumed?.[root];
-    return new Map(markers && typeof markers === 'object' && !Array.isArray(markers) ?
-      Object.entries(markers).map(([id, marker]) => [id, Number.isSafeInteger(marker) ? marker : null]) : []);
-  } catch { return new Map(); }
+    const state = readPrivateJSON(path, 8_000_000), markers = state?.resumed?.[root], lost = lostResume(state, root, rootIdle, now);
+    return { lost, resumed: new Map(markers && typeof markers === 'object' && !Array.isArray(markers) ?
+      Object.entries(markers).filter(([id]) => !lost?.children.has(id)).map(([id, marker]) => [id, Number.isSafeInteger(marker) ? marker : null]) : []) };
+  } catch { return { resumed: new Map(), lost: null }; }
 }
 
 // Human/agent readable one-line summary. Titles are untrusted session text.
@@ -611,6 +630,10 @@ export async function sendTestEvent(target, event, { transport, now = Date.now }
 }
 
 const BUSY = new Set(['running', 'blocked_on_permission']);
+const COMPLETION_MAX_AGE_MS = 72 * 60 * MINUTE;
+// Failed session reads tolerated before an overdue restored target expires
+// anyway (the service may still be starting after the same outage).
+const OVERDUE_WATCH_FAILURES = 10;
 
 /**
  * createSessionNotifier({ watch, settings, approvalUrl, serverId, defaults, clients })
@@ -624,8 +647,11 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const stallDefault = (settings.stall_minutes ?? 10) * MINUTE;
   // A running tool call counts as activity only up to this limit (M5).
   const toolStallDefault = (settings.tool_stall_minutes ?? TOOL_STALL_MINUTES) * MINUTE;
-  // A kept undelivered event older than this is dropped, not re-sent (L).
-  const undeliveredMaxAge = (settings.undelivered_max_age_hours ?? 6) * 60 * MINUTE;
+  // A kept undelivered event older than this is dropped, not re-sent (L). The
+  // configured limit is for asks, which go stale; a completion stays true, so
+  // it (and an auto-deny) is kept at least 72 hours.
+  const askMaxAge = (settings.undelivered_max_age_hours ?? 6) * 60 * MINUTE;
+  const undeliveredMaxAge = event => event?.type === 'workrelay.session.permission_asked' ? askMaxAge : Math.max(askMaxAge, COMPLETION_MAX_AGE_MS);
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
   const maxTargets = settings.max_targets ?? 200;
   const ttl = (settings.ttl_hours ?? 72) * 60 * MINUTE;
@@ -903,7 +929,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       if (!privateDirectory(dropLogPath)) return;
       try { if (lstatSync(dropLogPath).size > 1048576) renameSync(dropLogPath, dropLogPath + '.1'); } catch { /* missing */ }
       fd = openSync(dropLogPath, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-      writeSync(fd, JSON.stringify({ at: new Date(now()).toISOString(), session_id: sessionID, event: item.event.type, event_id: item.event.event_id,
+      writeSync(fd, JSON.stringify({ at: new Date(now()).toISOString(), session_id: sessionID, event: item.event.type ?? null, event_id: item.event.event_id ?? null,
         important: isImportant(item.event), reason, ...(status ? { status } : {}), attempts: item.attempts ?? 0,
         url_host: (() => { try { const r = effective(t); return r.target ? new URL(r.target.url).host : null; } catch { return null; } })() }) + '\n');
     } catch { log('session notify drop not logged'); }
@@ -917,14 +943,23 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (isImportant(item.event)) t.undelivered = { event: item.event, dropped_at: now(), reason, ...(status ? { status } : {}) };
     logDrop(sessionID, t, item, reason, status);
   }
-  // The kept undelivered event, unless it is older than undelivered_max_age_hours
-  // (by event time, else drop time): then it is dropped and logged as
+  // A target past its TTL: every event it still holds is logged as dropped
+  // (`target_expired`), or one line without an event when it holds none.
+  function expire(sessionID, t) {
+    targets.delete(sessionID);
+    const items = [...(t.outbox ?? []), ...(t.undelivered && !(t.outbox ?? []).some(item => item.event.event_id === t.undelivered.event.event_id) ? [{ event: t.undelivered.event }] : [])];
+    if (t.deferred) items.push({ event: { type: `workrelay.session.${t.deferred.type}` } });
+    for (const item of items.length ? items : [{ event: {} }]) logDrop(sessionID, t, item, 'target_expired');
+  }
+  // The kept undelivered event, unless it is older than its limit (asks:
+  // undelivered_max_age_hours, others at least 72 hours; by event time, else
+  // drop time): then it is dropped and logged as
   // `undelivered_expired`, so a days-old ask is never re-sent as if current.
   function liveUndelivered(sessionID, t) {
     const u = t?.undelivered;
     if (!u) return undefined;
     const born = Date.parse(u.event?.at ?? '');
-    if (now() - (Number.isFinite(born) ? born : u.dropped_at ?? 0) <= undeliveredMaxAge) return u;
+    if (now() - (Number.isFinite(born) ? born : u.dropped_at ?? 0) <= undeliveredMaxAge(u.event)) return u;
     t.undelivered = undefined;
     logDrop(sessionID, t, { event: u.event, attempts: 0 }, 'undelivered_expired');
     return undefined;
@@ -1029,7 +1064,9 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       // config: a newly registered client listener takes over, a removed one
       // falls back to the gateway default, and narrowed, renamed or removed
       // gateway entries re-match or detach instead of lingering.
-      const own = clients.lookup(t.client_id, agentOf(sessionID, t.client_id));
+      // (The remembered agent name may have expired during an outage: the
+      // target then still belongs to the agent listener it was attached to.)
+      const own = clients.lookup(t.client_id, agentOf(sessionID, t.client_id) ?? t.listener_agent);
       const stallOf = entry => entry.stall_minutes ? entry.stall_minutes * MINUTE : undefined;
       if (own.state === 'present') { if (!sameListener(t, t.client_id, own) || stallOf(own.entry) !== t.stall_ms) applyClient(t, t.client_id, own); }
       // A gateway-default target persisted before client ids were recorded
@@ -1119,7 +1156,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const reported = new Set((t.interrupted_reported ?? []).filter(id => !tree.has(id) || nowInterrupted.has(id)));
       // Interruptions from before this run was armed (or before the previous
       // finished event) were old news when the run started (M1).
-      const interrupted = interruptedFields(view, { reported, resumed: resumedChildren(settings.resume_state_file ?? resumeStatePath, sessionID),
+      const interrupted = interruptedFields(view, { reported, ...resumedChildren(settings.resume_state_file ?? resumeStatePath, sessionID, view.idle_at, at),
         since: t.armed_at ?? t.finished_at });
       for (const id of interrupted.interrupted_child_session_ids ?? []) reported.add(id);
       t.interrupted_reported = [...reported].slice(-200);
@@ -1156,6 +1193,16 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     flushDeferred(t, sessionID);
   }
 
+  // Targets restored from the state file that are already past their TTL on the
+  // first tick: the gateway was down, so their last events were never seen.
+  // Each is observed and delivered to once before it expires. It stays while
+  // the session cannot be read yet (bounded), a just-seen idle still needs its
+  // confirming look, or a delivery is being retried (bounded by the outbox
+  // retry limits).
+  const restored = new Set(targets.keys()), overdue = new Set();
+  let firstTick = true;
+  const overdueDone = t => (t.watch_failures ?? 0) >= OVERDUE_WATCH_FAILURES ||
+    !t.watch_failures && !(t.outbox ?? []).length && !(t.saw_work && t.idle_streak === 1);
   let running = false;
   async function tick() {
     if (running) return; running = true;
@@ -1165,13 +1212,28 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       for (const [id, a] of [...sessionAgents]) if (a.until <= now()) sessionAgents.delete(id);
       const live = [];
       for (const [sessionID, t] of [...targets]) {
-        if (t.expires_at <= now()) { targets.delete(sessionID); continue; }
+        if (firstTick && restored.has(sessionID) && t.expires_at <= now()) {
+          overdue.add(sessionID); t.watch_failures = 0;
+          // A completion given up before the outage gets one more round too.
+          const kept = t.undelivered?.event;
+          if (kept && kept.type !== 'workrelay.session.permission_asked') {
+            if (!(t.outbox ?? []).some(item => item.event.event_id === kept.event_id)) push(t, sessionID, { event: kept, attempts: 0, next_at: now(), resend: true });
+            t.undelivered = undefined;
+          }
+        }
+        if (t.expires_at <= now() && !overdue.has(sessionID)) { expire(sessionID, t); continue; }
         liveUndelivered(sessionID, t); // expire a stale kept event even with no delivery
         try { await observe(sessionID, t); } catch { /* never let one target stop the loop */ }
         if (targets.get(sessionID) === t) live.push([sessionID, t]);
       }
       // One slow receiver must not delay another session's events.
       await Promise.allSettled(live.map(([sessionID, t]) => deliver(sessionID, t)));
+      firstTick = false;
+      for (const sessionID of [...overdue]) {
+        const t = targets.get(sessionID);
+        if (!t || t.expires_at > now()) overdue.delete(sessionID); // gone, or busy/re-armed again
+        else if (overdueDone(t)) { overdue.delete(sessionID); expire(sessionID, t); }
+      }
       if (JSON.stringify([[...targets], [...optedOut], [...sessionAgents]]) !== before) persist();
     } finally { running = false; }
   }
