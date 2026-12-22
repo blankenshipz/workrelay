@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## 0.7.3 - 2026-12-22
 
-Preparation for 0.7.3: the Low findings of the 0.7.2 pre-deploy review. Nothing here can approve an ask.
+Fixes for the Low findings of the 0.7.2 pre-deploy review. Nothing here can approve an ask.
 
 - **A start timeout leaves no orphan gateway (L1).** When the gateway does not listen in time, `start-gateway.sh` sends SIGTERM, waits up to 4 s, uses `kill -9` if needed, and only then removes the pid file and exits 4.
 - **Operator sign-in under an account lock (L2).** While the account is locked, a sign-in on the public operator page gets 429 without using the page's sign-in budget or the form's nonce, so refused sign-ins cannot keep the operator out after the lock ends. An empty password or one over 256 bytes, which is never checked, no longer counts as a failed attempt (operator pages and OAuth login). Not changed: a client that fetches the sign-in form and submits five wrong passwords still locks OAuth login and the public page for 15 minutes. Signed-in operators and the loopback page are not affected by that lock. Anonymous GETs stay unlimited on purpose, because a limit there would let anyone block the sign-in page.
