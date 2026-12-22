@@ -238,6 +238,16 @@ test('wait: stalled is reachable from the read activity marker', async () => {
   assert.ok(out.idle_minutes >= 10);
 });
 
+test('wait: tool_stall_minutes sets the hung-tool limit of the wait path', async () => {
+  const at = 20 * 60_000;
+  const busy = { session_id: 'ses_a', aggregate_status: 'running', runtime_status: 'running', last_activity_at: 1, tool_running: true,
+    children: { running_count: 1, items: [] }, pending_permissions: { items: [] } };
+  const wait = async toolStallMs => { let clock = at; return waitForSessionEvent(async () => busy, { sessionID: 'ses_a', toolStallMs, now: () => clock, sleep: async ms => { clock += ms; } }); };
+  assert.equal((await wait(undefined)).status, 'timeout', 'default 30 minutes');
+  const out = await wait(15 * 60_000);
+  assert.equal(out.event, 'stalled'); assert.equal(out.tool_running, true);
+});
+
 test('wait: a slow read returns the timeout result inside the budget; read errors are tolerated twice', async () => {
   const started = Date.now();
   const slow = await waitForSessionEvent(() => new Promise(() => {}), { sessionID: 'ses_a', timeoutSeconds: 1 });

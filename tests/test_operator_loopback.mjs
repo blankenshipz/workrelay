@@ -8,6 +8,7 @@ import argon2 from 'argon2';
 import { DatabaseSync } from 'node:sqlite';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
 import { createGateway, validateConfig } from '../src/workrelay/mcp.mjs';
+import { createVerifyQueue } from '../src/workrelay/issuer_interactions.mjs';
 import { issuerChainExpiry } from '../src/workrelay/oidc_adapter.mjs';
 import { validateNotifySettings } from '../src/workrelay/permission_notify.mjs';
 import { CHATGPT_CIMD_ID, CHATGPT_CIMD_REDIRECT } from '../src/workrelay/issuer_policy.mjs';
@@ -343,11 +344,11 @@ test('fw10 M6: local GET floods and the public page budget cannot lock the loopb
   // The public page's nonce budget (op_) is full: the loopback page is unaffected.
   const insert = db.prepare('INSERT INTO csrf(uid,bound,expires,used) VALUES(?,?,?,0)');
   for (let i = 0; i < 64; i++) insert.run(`op_${String(i).padStart(32, 'x')}`, 'x', Date.now() + 300000);
-  // Exhaust the shared anonymous POST budget from "another process".
-  for (let i = 0; i < 125; i++) await call(operatorPort, { method: 'POST', body: 'flow=x&csrf=y',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local } });
-  assert.equal((await call(operatorPort, { method: 'POST', body: 'flow=x&csrf=y',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local } })).status, 429, 'anonymous POSTs are limited');
+  // The sign-in budget is used up by "another process".
+  db.prepare('INSERT OR REPLACE INTO admission(subject,count,expires) VALUES(?,?,?)').run('lo:post:signin', 300, Date.now() + 300000);
+  const late = await call(operatorPort);
+  assert.equal((await call(operatorPort, { method: 'POST', body: new URLSearchParams({ ...tokens(late.text), password }).toString(),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: [late.headers['set-cookie']].flat()[0].split(';')[0] } })).status, 429, 'valid sign-ins are limited');
   // The signed-in operator is admitted on the session's own budget.
   const refreshed = await call(operatorPort, { method: 'POST', body: new URLSearchParams(page).toString(),
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
@@ -360,6 +361,61 @@ test('fw10 M6: local GET floods and the public page budget cannot lock the loopb
     headers: { 'content-type': 'application/x-www-form-urlencoded', origin: local, cookie: session } });
   assert.equal(full.status, 503, 'loopback decision budget exhausted');
   assert.equal((await call(operatorPort)).status, 200, 'sign-in page still served');
+});
+
+test('dec22 M2: junk POSTs get 403 without charging the sign-in budget; the operator still signs in', async t => {
+  const directory = await issuerState(t);
+  const [mainPort, operatorPort] = [await freePort(), await freePort()];
+  const gateway = createGateway(validateConfig({ ...baseConfig(directory, mainPort),
+    operator_approvals: { enabled: true, directories: ['/work/dd'], local_listen: { port: operatorPort } } }), { operatorSleep: async () => {} });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  if (!gateway.operatorServer.listening) await new Promise(resolve => gateway.operatorServer.once('listening', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  const tokens = text => ({ flow: /name="flow" value="([^"]+)"/.exec(text)?.[1], csrf: /name="csrf" value="([^"]+)"/.exec(text)?.[1] });
+  const local = `http://127.0.0.1:${operatorPort}`;
+  const db = new DatabaseSync(join(directory, 'interactions.sqlite'));
+  t.after(() => db.close());
+  const count = table => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+  const post = (fields, { origin: from = local, cookie = '' } = {}) => call(operatorPort, { method: 'POST',
+    body: new URLSearchParams(fields).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', origin: from, ...(cookie ? { cookie } : {}) } });
+  const open = async () => { const page = await call(operatorPort); return { fields: tokens(page.text), cookie: [page.headers['set-cookie']].flat()[0].split(';')[0] }; };
+  const form = await open(), other = await open();
+  const forged = { ...form.fields, csrf: 'A'.repeat(43) };
+  // Each kind alone exceeds every budget (0.7.1: 429 for the operator after 120).
+  const junk = [
+    () => post({ ...form.fields, password }, { origin: 'https://evil.test', cookie: form.cookie }), // wrong Origin, valid nonce
+    () => post({ flow: 'x', csrf: 'y' }), // no nonce, no password
+    () => post({ ...forged, password }, { cookie: form.cookie }), // forged nonce
+    () => post({ ...form.fields, password }, { cookie: other.cookie }), // another flow's cookie
+    () => post({ ...form.fields, password, decision: 'once' }, { cookie: form.cookie }), // valid nonce, never spent
+    () => post({ ...forged, password }, { cookie: `workrelay-operator-session=${'A'.repeat(43)}` }), // bogus session
+    () => post({ ...form.fields, password: 'x'.repeat(4096) }, { cookie: form.cookie }), // over 2 KB
+  ];
+  for (const send of junk) {
+    const statuses = [];
+    for (let n = 0; n < 310; n += 31) statuses.push(...(await Promise.all(Array.from({ length: 31 }, send))).map(r => r.status));
+    assert.deepEqual([...new Set(statuses)], [403], String(send));
+  }
+  assert.equal(count('admission'), 0, 'junk is never charged');
+  assert.equal(count('operator_spent'), 0); assert.equal(count('attempts'), 0, 'no password was checked');
+  assert.equal((await post({ ...form.fields, password }, { cookie: form.cookie })).status, 200, 'the operator signs in');
+  assert.deepEqual(db.prepare('SELECT subject,count FROM admission').all().map(row => ({ ...row })), [{ subject: 'lo:post:signin', count: 1 }]);
+  // Replays of the spent form are junk too.
+  for (let i = 0; i < 5; i++) assert.equal((await post({ ...form.fields, password }, { cookie: form.cookie })).status, 403);
+  assert.equal(db.prepare("SELECT count FROM admission WHERE subject='lo:post:signin'").get().count, 1);
+});
+
+test('dec22 M2: password verification runs one at a time with a bounded queue', async () => {
+  let running = 0, peak = 0; const release = [];
+  const verify = createVerifyQueue(async value => { running++; peak = Math.max(peak, running); await new Promise(done => release.push(done)); running--;
+    if (value === 'throw') throw Error('bad verifier'); return value === 'right'; }, 2);
+  const results = ['wrong', 'throw', 'right', 'right'].map(value => verify(value).catch(() => 'threw'));
+  assert.equal(await results[3], null, 'one running and two waiting: the fourth is refused, not queued');
+  for (let i = 0; i < 3; i++) { while (!release.length) await new Promise(setImmediate); release.shift()(); await results[i]; }
+  assert.deepEqual(await Promise.all(results), [false, 'threw', true, null]);
+  assert.equal(peak, 1);
+  const next = verify('right'); while (!release.length) await new Promise(setImmediate); release.shift()();
+  assert.equal(await next, true, 'the queue drains');
 });
 
 test('operator approve/deny decisions are audited to tool-audit.jsonl without secrets (L1)', async t => {

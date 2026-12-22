@@ -329,7 +329,9 @@ def resumed_marker(state, root, child):
     ``time.idle`` -- the interruption itself -- when its resume was sent, or
     None). 0.6.1 markers hold ``time.updated``, which is >= that interruption's
     idle, so they compare the same way. 0.6.0 state files only have ``sent``
-    records; a child named there counts as resumed (marker None).
+    records (without ``sent_at``); a child named there counts as resumed
+    (marker None). A record with ``sent_at`` (0.6.2+) always wrote markers, so
+    it never stands in for one that was dropped with a lost send.
     The guarded transport applies the same rule to the same file."""
     markers = state.get("resumed", {}).get(root)
     if isinstance(markers, dict) and child in markers:
@@ -337,6 +339,7 @@ def resumed_marker(state, root, child):
         return True, value if type(value) is int else None
     for key, record in state.get("sent", {}).items():
         if (isinstance(key, str) and key.endswith(":" + root) and isinstance(record, dict) and
+                type(record.get("sent_at")) is not int and
                 isinstance(record.get("children"), list) and child in record["children"]):
             return True, None
     return False, None
@@ -356,8 +359,43 @@ def already_resumed(state, root, child):
 
 # A recorded resume send older than this that the root still has not consumed
 # is treated as lost (e.g. accepted, then a second restart before the root ran):
-# the root is no longer ``resume_pending`` and is resumed again.
+# the root is no longer ``resume_pending``, the children that send named no
+# longer count as resumed (``lost_resume``), and the root is resumed again.
 RESUME_PENDING_LIMIT_SECONDS = 900
+
+
+def _latest_send(state, root):
+    """The newest ``sent`` record to ``root`` that has ``sent_at`` (0.6.2+)."""
+    latest = None
+    for key, record in state.get("sent", {}).items():
+        if (isinstance(key, str) and key.endswith(":" + root) and isinstance(record, dict) and
+                type(record.get("sent_at")) is int and (latest is None or record["sent_at"] > latest["sent_at"])):
+            latest = record
+    return latest
+
+
+def _consumed(record, session):
+    """A root drain ended at or after this send (native ``time.idle``)."""
+    idle = _child_idle(session) if isinstance(session, dict) else None
+    return idle is not None and idle >= record["sent_at"]
+
+
+def lost_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
+    """The latest send to ``root`` when it is lost, else None: older than
+    ``limit_seconds`` and never consumed (root ``time.idle`` absent or older
+    than ``sent_at``). The caller must have checked that the root is not
+    running. The guarded transport and the notifier apply the same rule
+    (session_notify.mjs lostResume)."""
+    record = _latest_send(state, root)
+    if record is None or _consumed(record, session):
+        return None
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    return record if now_ms - record["sent_at"] > limit_seconds * 1000 else None
+
+
+def _attempt(record):
+    value = record.get("attempt") if isinstance(record, dict) else None
+    return value if type(value) is int and value >= 1 else 1
 
 
 def pending_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
@@ -367,18 +405,11 @@ def pending_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PE
     records with ``sent_at`` (0.6.2+) count; older records cannot be judged.
     A send older than ``limit_seconds`` (at ``now_ms``, default the current
     time) no longer counts as pending: the root is resumed again."""
-    last = None
-    for key, record in state.get("sent", {}).items():
-        if (isinstance(key, str) and key.endswith(":" + root) and isinstance(record, dict) and
-                type(record.get("sent_at")) is int):
-            last = record["sent_at"] if last is None else max(last, record["sent_at"])
-    if last is None:
+    record = _latest_send(state, root)
+    if record is None:
         return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    if now_ms - last > limit_seconds * 1000:
-        return False
-    idle = _child_idle(session) if isinstance(session, dict) else None
-    return idle is None or idle < last
+    return now_ms - record["sent_at"] <= limit_seconds * 1000 and not _consumed(record, session)
 
 
 def _running(active, sid):
@@ -396,12 +427,15 @@ def _save_resume_state(path, state):
     os.replace(tmp, path)
 
 
-def resume_message_id(restart_id, root):
-    """Deterministic per (restart, root): a POST re-sent after a timeout is the
-    same native message, never a second resume. The guarded transport
-    recomputes and requires exactly this ID."""
+def resume_message_id(restart_id, root, attempt=1):
+    """Deterministic per (restart, root, attempt): a POST re-sent after a
+    timeout is the same native message, never a second resume. ``attempt``
+    grows only when the same restart re-sends a lost resume (which must be a
+    new native message). The guarded transport recomputes and requires exactly
+    this ID."""
     import hashlib
-    return "msg_" + hashlib.sha256(f"{restart_id}\0{root}".encode()).hexdigest()[:32]
+    suffix = f"\0{attempt}" if attempt > 1 else ""
+    return "msg_" + hashlib.sha256(f"{restart_id}\0{root}{suffix}".encode()).hexdigest()[:32]
 
 
 # Per-root statuses. OK statuses need no follow-up; the others make the CLI
@@ -470,7 +504,10 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
     ``interrupted`` outcome but is not named. A probed root with an earlier
     resume it has not consumed yet -> ``resume_pending``, for at most
     ``pending_limit_seconds`` after that send; past it the send is treated as
-    lost and the root is resumed again.
+    lost (``lost_resume``): the children it named count as not resumed and the
+    root is resumed again, also under the same restart id (then with the next
+    attempt number in the message ID). Without a probed session (no ``owner``,
+    unmanaged) consumption cannot be judged and a sent root stays sent.
     Returns one result per root: resumed | already_sent | already_resumed
     | no_interrupted_children | children_running | root_running | resume_pending
     | not_owned | not_found | out_of_scope | probe_failed | active_failed | list_failed | admission_denied | send_failed
@@ -494,7 +531,9 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
             key = f"{restart_id}:{root}"
             managed = managed_roots.get(root)
             kind = {"kind": "managed" if managed is not None else "legacy"}
-            if key in state["sent"]:
+            latest = _latest_send(state, root)
+            expired = latest is not None and int(time.time() * 1000) - latest["sent_at"] > pending_limit_seconds * 1000
+            if key in state["sent"] and not (expired and (owner is not None or managed is not None)):
                 results.append({"session": root, "status": "already_sent", **kind})
                 continue
             session = None
@@ -541,6 +580,14 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                                                           limit_seconds=pending_limit_seconds):
                 results.append({"session": root, "status": "resume_pending", **kind})
                 continue
+            lost = (lost_resume(state, root, session, limit_seconds=pending_limit_seconds)
+                    if session is not None else None)
+            if key in state["sent"] and lost is None:
+                results.append({"session": root, "status": "already_sent", **kind})
+                continue
+            # A lost send resumed nobody: the children it named are judged
+            # without its markers. The file only changes once a re-send succeeds.
+            lost_children = set(lost["children"]) if lost and isinstance(lost.get("children"), list) else set()
             try:
                 page = client.request("GET", "/api/session?" + urlencode({"parentID": root, "limit": 50, "order": "desc"}))
                 data = page.get("data") if isinstance(page, dict) else None
@@ -555,7 +602,7 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                         child["id"] not in interrupted and child["id"] not in previously and child["id"] not in running):
                     if _running(active, child["id"]):
                         running.append(child["id"])
-                    elif already_resumed(state, root, child):
+                    elif child["id"] not in lost_children and already_resumed(state, root, child):
                         previously.append(child["id"])
                     else:
                         interrupted.append(child["id"])
@@ -580,7 +627,8 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                     results.append({"session": root, "status": status, "interrupted_children": interrupted, **kind,
                                     **({"denial_code": code} if isinstance(code, str) else {})})
                     continue
-            mid = resume_message_id(restart_id, root)
+            attempt = _attempt(state["sent"][key]) + 1 if key in state["sent"] else 1
+            mid = resume_message_id(restart_id, root, attempt)
             sent_at = int(time.time() * 1000)
             try:
                 client.request("POST", f"/api/session/{root}/prompt",
@@ -591,8 +639,11 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
                 results.append({"session": root, "status": _failure_status(exc, "send_failed"),
                                 "interrupted_children": interrupted, **kind})
                 continue
-            state["sent"][key] = {"message_id": mid, "children": interrupted, "sent_at": sent_at}
+            state["sent"][key] = {"message_id": mid, "children": interrupted, "sent_at": sent_at,
+                                  **({"attempt": attempt} if attempt > 1 else {})}
             markers = state["resumed"].setdefault(root, {})
+            for child in lost_children:
+                markers.pop(child, None)
             for child in interrupted:
                 markers[child] = idle_at[child]
             _save_resume_state(state_path, state)

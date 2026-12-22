@@ -1148,6 +1148,31 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual({row["status"] for row in json.loads(out)}, {"already_resumed"})
         self.assertEqual(len(f["posts"]), 3)
 
+    def test_lost_resume_is_resent_through_real_transport(self):
+        """M1: accepted but never consumed -> re-sent after 15 minutes, under
+        the same restart id (new attempt ID) and a new one; the CLI and the
+        guard agree on every message ID."""
+        f = self._installed_resume_fixture()
+        from workrelay.supervision import resume_message_id
+        legacy = f["legacy"]
+        f["children"][legacy][0]["time"] = {"idle": 1_000_000_000_000}
+        f["consume"][0] = False
+        path = self.config.parent / "state" / "resume-after-restart.json"
+        run = lambda boot: json.loads(self.run_bridge("resume-interrupted", "--owner", f["owner"], "--restart-id", boot, "--root", legacy)[1])[0]["status"]
+
+        def age(boot):
+            state = json.loads(path.read_text())
+            state["sent"][f"{boot}:{legacy}"]["sent_at"] -= 16 * 60 * 1000
+            path.write_text(json.dumps(state))
+        self.assertEqual([run("d1"), run("d2")], ["resumed", "resume_pending"])
+        age("d1")
+        self.assertEqual([run("d1"), run("d1")], ["resumed", "already_sent"])
+        age("d1")
+        f["consume"][0] = True
+        self.assertEqual([run("d2"), run("d3")], ["resumed", "already_resumed"])
+        self.assertEqual([body["id"] for _, body in f["posts"]],
+                         [resume_message_id("d1", legacy), resume_message_id("d1", legacy, 2), resume_message_id("d2", legacy)])
+
     def test_resume_dec7_sequence_through_real_transport(self):
         """0.6.2 (H1): child interrupted -> resume sent -> the root re-dispatches
         the child (running again, outcome still interrupted, time.updated
