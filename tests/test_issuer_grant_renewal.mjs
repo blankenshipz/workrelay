@@ -45,8 +45,12 @@ test('re-authorization with a live browser session and no consent form renews an
     verifier: await argon2.hash(password, { type: argon2.argon2id }) }), { mode: 0o600 });
   const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'jwk' });
   const store = new Map();
+  const notices = [], renewals = [], info = console.info;
+  console.info = (...args) => { notices.push(args.join(' ')); };
+  t.after(() => { console.info = info; });
   const provider = createUnexposedIssuerPolicy({ origin, principal, jwks: { keys: [{ ...key, kid: 'renew', alg: 'RS256', use: 'sig' }] },
     cookieKeys: [randomBytes(32).toString('base64url')], clientId, redirectUris: [redirect], adapter: memoryAdapter(store),
+    onGrantRenewed: renewal => renewals.push(renewal),
     findAccount: async (_ctx, id) => ({ accountId: id, claims: async () => ({ sub: id }) }) });
   provider.on('server_error', () => {});
   const life = provider.workrelayTokenLifetime;
@@ -107,6 +111,7 @@ test('re-authorization with a live browser session and no consent form renews an
   const first = await authorize();
   assert.equal(first.forms, 2, 'first authorization: sign-in and consent forms');
   assert.equal(grantRows().length, 1);
+  assert.deepEqual(renewals, [], 'a grant the human just consented to is not a silent renewal');
   const grantId = grantRows()[0][0].slice('Grant:'.length);
   // A grant saved by 0.6.x: 14-day expiry.
   const legacy = await provider.Grant.find(grantId);
@@ -122,6 +127,9 @@ test('re-authorization with a live browser session and no consent form renews an
   const renewed = await provider.Grant.find(grantId);
   assert.ok(renewed.exp >= now + life.absoluteSeconds - 5, 'grant renewed to the full grant TTL');
   assert.ok(store.get(`Grant:${grantId}`).expiresIn >= life.absoluteSeconds - 5);
+  assert.equal(renewals.length, 1, 'one report per silent renewal');
+  assert.equal(renewals[0].previous, legacy.exp);
+  assert.equal(renewals[0].expires, renewed.exp);
   // The chain started by this authorization gets the full sliding window, not
   // the 4 days left on the old grant.
   const ttls = liveRefreshTTL();
@@ -130,4 +138,12 @@ test('re-authorization with a live browser session and no consent form renews an
   offset += DAY * 1000;
   await authorize();
   assert.ok((await provider.Grant.find(grantId)).exp >= renewed.exp);
+  assert.equal(renewals.length, 2);
+  // An unusable request ends on our own error page.
+  const failed = await request('/auth?' + new URLSearchParams({ response_type: 'code', client_id: '<b>nobody</b>', redirect_uri: redirect }));
+  assert.equal(failed.status, 400);
+  assert.match(failed.text, /<h1>Sign-in error<\/h1><p>error: invalid_/);
+  assert.doesNotMatch(failed.text, /<b>nobody/);
+  assert.match(failed.headers['content-security-policy'], /default-src 'none'/);
+  assert.deepEqual(notices.filter(line => line.includes('NOTICE')), [], 'no provider default is in use');
 });

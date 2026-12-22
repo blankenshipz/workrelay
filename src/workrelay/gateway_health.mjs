@@ -6,7 +6,8 @@ import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
-export const FILE_REASONS = Object.freeze(['missing', 'symlink', 'not_regular_file', 'wrong_owner', 'group_or_other_access', 'hardlinked', 'unreadable']);
+export const FILE_REASONS = Object.freeze(['missing', 'symlink', 'not_regular_file', 'wrong_owner', 'group_or_other_access', 'hardlinked', 'unreadable',
+  'dir_symlink', 'dir_not_directory', 'dir_wrong_owner', 'dir_group_or_other_access', 'dir_unreadable']);
 export const HEALTH_CHECKS = Object.freeze(['private_file', 'issuer_store', 'tool_audit']);
 
 // Closed reason for one file that must be 0600-or-stricter, ours, regular,
@@ -23,12 +24,27 @@ export function privateFileReason(path, { optional = false } = {}) {
   return null;
 }
 
+// Closed reason for a directory that must be 0700-or-stricter, ours and real.
+// null when fine or absent (a missing required file is reported by itself).
+export function privateDirReason(path) {
+  let info;
+  try { info = lstatSync(path); }
+  catch (error) { return ['ENOENT', 'ENOTDIR'].includes(error?.code) ? null : 'dir_unreadable'; }
+  if (info.isSymbolicLink()) return 'dir_symlink';
+  if (!info.isDirectory()) return 'dir_not_directory';
+  if (info.uid !== process.getuid()) return 'dir_wrong_owner';
+  if (info.mode & 0o077) return 'dir_group_or_other_access';
+  return null;
+}
+
 // Every sensitive file the config names (present ones; required ones flagged
 // when missing). Returns [{key, file, reason}] where file is a basename.
 export function sensitiveFiles(config, { configPath, sessionNotifyPaths } = {}) {
   const files = [];
   const add = (key, path, optional = true) => { if (typeof path === 'string' && path.startsWith('/')) files.push({ key, path, optional }); };
   add('config', configPath, false);
+  // start-gateway.sh sends our stdout/stderr here, next to mcp.json.
+  if (typeof configPath === 'string') add('gateway_log', join(dirname(configPath), 'gateway.log'));
   add('bridge_config', config.bridge_config, false);
   add('managed_supervisor_file', config.managed_supervisor_file, false);
   add('revocation_file', config.revocation_file, false);
@@ -44,15 +60,25 @@ export function sensitiveFiles(config, { configPath, sessionNotifyPaths } = {}) 
     add('issuer_state_dir', join(config.issuer_state_dir, 'human.json'), false);
     let names = [];
     try { names = readdirSync(config.issuer_state_dir); } catch { /* reported via issuer.json */ }
-    for (const name of names.sort()) if (/\.(sqlite|sqlite3|db)(-wal|-shm)?$/.test(name) || name === 'tokens.json')
+    for (const name of names.sort()) if (/\.(sqlite|sqlite3|db)(-wal|-shm)?$/.test(name) || ['tokens.json', 'expiry-watch.json'].includes(name))
       add('issuer_state_dir', join(config.issuer_state_dir, name));
   }
   return files;
 }
 
+// Parent directories first (each once, under the first key that names it, as
+// `<dir>/`): most private readers refuse a file in a non-private directory, and
+// a restore typically resets directory modes.
 export function privateFilePreflight(config, options = {}) {
-  const failures = [];
-  for (const { key, path, optional } of sensitiveFiles(config, options)) {
+  const failures = [], directories = new Set(), files = sensitiveFiles(config, options);
+  for (const { key, path } of files) {
+    const directory = dirname(path);
+    if (directories.has(directory)) continue;
+    directories.add(directory);
+    const reason = privateDirReason(directory);
+    if (reason) failures.push({ key, file: basename(directory) + '/', reason });
+  }
+  for (const { key, path, optional } of files) {
     const reason = privateFileReason(path, { optional });
     if (reason) failures.push({ key, file: basename(path), reason });
   }
@@ -71,32 +97,94 @@ export function configFailureReason(path) {
   return 'config_invalid_or_ancestor_unsafe';
 }
 
+// Reports the current preflight failures and clears the ones that are fixed.
+export function reportPreflight(health, config, options = {}) {
+  const failures = privateFilePreflight(config, options);
+  const subjects = new Set(failures.map(failure => `${failure.key}:${failure.file}`));
+  for (const { check, subject } of health.active()) if (check === 'private_file' && !subjects.has(subject)) health.clear(check, subject);
+  for (const failure of failures) health.report('private_file', failure.reason, `${failure.key}:${failure.file}`);
+  return failures;
+}
+
 // One gateway.log line and at most one operator alert per distinct
-// (check, subject, reason) until the check recovers (clear()).
+// (check, subject, reason) until the check recovers; clear() logs and sends
+// one recovery alert for a check that had failed.
 export function createHealthReporter({ log = () => {}, alert, now = Date.now } = {}) {
-  const active = new Map();
+  const active = new Map(); // key -> reasons reported since it last worked, latest last
+  function send(check, reason, subject, fields) {
+    const event = { type: 'workrelay.gateway.health', schema_version: 2, event_id: 'evt_' + randomBytes(12).toString('hex'), source: 'workrelay',
+      at: new Date(now()).toISOString(), check, reason, ...(subject ? { subject } : {}), ...fields };
+    try { alert?.(event); } catch { /* ignored */ }
+  }
   return {
     report(check, reason, subject = '') {
       if (!HEALTH_CHECKS.includes(check)) return false;
       const key = `${check}\0${subject}`;
-      if (active.get(key) === reason) return false;
-      active.set(key, reason);
+      const reasons = active.get(key) ?? new Set();
+      const known = reasons.delete(reason);
+      reasons.add(reason);
+      active.set(key, reasons);
+      if (known) return false;
       const what = subject ? ` ${subject}` : '';
       try { log(`gateway health: check=${check}${what} reason=${reason}`); } catch { /* ignored */ }
-      const event = { type: 'workrelay.gateway.health', schema_version: 2, event_id: 'evt_' + randomBytes(12).toString('hex'), source: 'workrelay',
-        at: new Date(now()).toISOString(), check, reason, ...(subject ? { subject } : {}),
+      send(check, reason, subject, { recovered: false,
         summary: `Workrelay gateway self-check failed: ${check}${what} (${reason}).`,
-        guidance: 'An operator must fix this on the gateway host (file modes 0600/0700, owner, issuer store); see gateway.log. Agents cannot fix it.' };
-      try { alert?.(event); } catch { /* ignored */ }
+        guidance: 'An operator must fix this on the gateway host (file modes 0600/0700, owner, issuer store); see gateway.log. Agents cannot fix it.' });
       return true;
     },
     clear(check, subject = '') {
       const key = `${check}\0${subject}`;
-      if (!active.has(key)) return false;
+      const reasons = active.get(key);
+      if (!reasons) return false;
       active.delete(key);
-      try { log(`gateway health: check=${check}${subject ? ` ${subject}` : ''} recovered`); } catch { /* ignored */ }
+      const what = subject ? ` ${subject}` : '';
+      try { log(`gateway health: check=${check}${what} recovered`); } catch { /* ignored */ }
+      const reason = [...reasons].at(-1);
+      send(check, reason, subject, { recovered: true,
+        summary: `Workrelay gateway self-check recovered: ${check}${what} (was ${reason}).`,
+        guidance: 'No action needed.' });
       return true;
     },
-    active: () => [...active.entries()].map(([key, reason]) => { const [check, subject] = key.split('\0'); return { check, subject, reason }; }),
+    active: () => [...active.entries()].map(([key, reasons]) => { const [check, subject] = key.split('\0'); return { check, subject, reason: [...reasons].at(-1) }; }),
   };
+}
+
+// Saves the notifier's in-memory state. A notifier without its own flush() has
+// rememberAgent(), which saves the whole state even when, as here, it is given
+// nothing to remember. An empty notifier is skipped: there is nothing to lose.
+async function flushNotifier(notifier) {
+  if (!notifier) return 'none';
+  if (typeof notifier.flush === 'function') await notifier.flush();
+  else if (typeof notifier.rememberAgent === 'function' && notifier.size?.() > 0) notifier.rememberAgent();
+  else return 'nothing_to_save';
+  return 'flushed';
+}
+// Where an uncaught error came from: up to five `file:line` pairs, no message
+// text (it can quote request data) and no directories.
+function errorOrigin(error) {
+  const closed = (value, pattern, fallback) => typeof value === 'string' && pattern.test(value) ? value : fallback;
+  const code = closed(error?.code, /^[A-Z][A-Z0-9_]{1,40}$/, 'none');
+  const name = closed(error?.name, /^[A-Za-z]{1,40}$/, 'unknown');
+  const frames = typeof error?.stack !== 'string' ? [] : error.stack.split('\n').filter(line => /^\s+at /.test(line)).slice(0, 5)
+    .map(line => line.match(/([\w.-]+:\d+):\d+\)?$/)?.[1]).filter(Boolean);
+  return `error=${name} code=${code} at=${frames.join(',') || 'unknown'}`;
+}
+// Entry point only: SIGTERM/SIGINT and uncaught errors save the notifier state
+// (bounded wait) and write one exit line, instead of dying without a trace.
+export function installExitHandlers(server, { proc = process, log = () => {}, flushMs = 2000 } = {}) {
+  let exiting = false;
+  async function finish(status, cause) {
+    if (exiting) return;
+    exiting = true;
+    try { server.expiryWatch?.stop(); } catch { /* ignored */ }
+    let timer;
+    const state = await Promise.race([flushNotifier(server.sessionNotifier).catch(() => 'failed'),
+      new Promise(done => { timer = setTimeout(() => done('timeout'), flushMs); })]);
+    clearTimeout(timer);
+    try { log(`gateway exit: ${cause} notifier_state=${state}`); } catch { /* ignored */ }
+    proc.exit(status);
+  }
+  proc.on('SIGTERM', () => finish(143, 'signal=SIGTERM'));
+  proc.on('SIGINT', () => finish(130, 'signal=SIGINT'));
+  proc.on('uncaughtException', (error, origin) => finish(1, `${origin === 'unhandledRejection' ? origin : 'uncaughtException'} ${errorOrigin(error)}`));
 }

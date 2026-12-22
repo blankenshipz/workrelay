@@ -6,10 +6,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+# Sibling import: pytest adds this directory itself, `python -m unittest tests.<name>` does not.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workrelay import oidc_store  # noqa: E402
 from test_oidc_store_retention import private_root  # noqa: E402
 
@@ -93,6 +97,77 @@ class ConcurrencyTest(unittest.TestCase):
             consumes = [value for _, value in results[:6]]
             self.assertEqual(consumes.count(None), 1, consumes)
             self.assertEqual([v for v in consumes if v is not None], [{"error": "refresh_token_unavailable"}] * 5)
+
+    def reason(self, command):
+        process, data = store(self.root, command)
+        out, err = process.communicate(data, timeout=30)
+        self.assertEqual((process.returncode, out), (2, b""))
+        error = json.loads(err)
+        self.assertEqual(sorted(error), ["error", "reason"])
+        return error["reason"]
+
+    EXPIRY = {"model": "RefreshToken", "action": "expiry"}
+
+    def test_expiry_answers_while_a_writer_holds_the_lock(self):
+        self.call({"model": "RefreshToken", "action": "upsert", "id": "rt", "payload": {"grantId": "g", "iat": 1}, "expiresIn": 3600})
+        writer = oidc_store.connect(str(self.root))
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            began = time.monotonic()
+            code, out = self.call(self.EXPIRY)
+            self.assertEqual(code, 0)
+            self.assertIsNotNone(json.loads(out)["refresh_expires"])
+            self.assertLess(time.monotonic() - began, 3)
+        finally:
+            writer.close()
+
+    def test_expiry_does_not_create_a_store(self):
+        code, out = self.call(self.EXPIRY)
+        self.assertEqual((code, json.loads(out)), (0, {"refresh_expires": None, "grant_expires": None, "chain": None}))
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_failures_have_a_closed_reason(self):
+        find = {"model": "Grant", "action": "find", "id": "g"}
+        self.assertEqual(self.call(find)[0], 0)
+        database = self.root / "issuer.sqlite"
+        os.chmod(self.root, 0o755)
+        self.assertEqual(self.reason(self.EXPIRY), "dir_not_private")
+        self.assertEqual(self.reason(find), "dir_not_private")
+        os.chmod(self.root, 0o700)
+        os.chmod(database, 0o644)
+        self.assertEqual(self.reason(self.EXPIRY), "file_not_private")
+        os.chmod(database, 0o600)
+        self.assertEqual(self.reason({"model": "Grant", "action": "no-such-action"}), "invalid")
+        with open(database, "r+b") as handle:  # sparse: past the write admission limit
+            handle.truncate(oidc_store.WRITE_ADMISSION_BYTES + 4096)
+        self.assertEqual(self.reason(self.EXPIRY), "too_large")
+        self.assertEqual(self.reason(find), "too_large")
+        database.write_bytes(b"not a database, and longer than one header " * 100)
+        self.assertEqual(self.reason(self.EXPIRY), "invalid")
+
+    def test_lock_contention_ends_as_busy_inside_the_budget(self):
+        writer = oidc_store.connect(str(self.root))
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            began = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                oidc_store.run(str(self.root), {"model": "Grant", "action": "find", "id": "g"}, budget=0.9)
+            self.assertLess(time.monotonic() - began, 2)
+            self.assertGreater(time.monotonic() - began, 0.5)
+            self.assertEqual(oidc_store.failure_reason(caught.exception), "busy")
+        finally:
+            writer.close()
+
+    def test_store_budget_is_below_the_node_kill_timer(self):
+        adapter = (Path(SRC) / "workrelay" / "oidc_adapter.mjs").read_text()
+        kill_ms = int(adapter.split("STORE_KILL_MS = ")[1].split(";")[0])
+        self.assertLessEqual(oidc_store.BUDGET_SECONDS * 1000 + 1500, kill_ms)
+
+    def test_module_loads_by_name_under_unittest(self):
+        repo = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-c", "import tests.test_oidc_store_concurrency"], cwd=str(repo),
+                                env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

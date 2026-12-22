@@ -240,7 +240,7 @@ test('gateway expiry watch: one gateway.log line and one operator alert when the
   assert.equal(event.type, 'workrelay.oauth.expiring');
   assert.equal(event.kind, 'refresh_chain');
   assert.equal(event.hours_left, 30);
-  assert.equal(logged.filter(line => line.startsWith('issuer expiry warning:')).length, 1);
+  assert.equal(logged.filter(line => /^\d{4}-\d\d-\d\dT[\d:.]+Z issuer expiry warning:/.test(line)).length, 1);
   assert.equal(await gateway.expiryWatch.check(), null, 'announced once per expiry');
   assert.equal(spawned.length, 1);
 });

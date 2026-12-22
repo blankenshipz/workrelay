@@ -7,7 +7,12 @@
 # more interval, then stopped and restarted. Every restart is logged to
 # $WORKRELAY_GATEWAY_DIR/supervise.log (timestamped, no config contents).
 # Optional WORKRELAY_SUPERVISE_ALERT: a command run (no shell) with the event
-# text as its single argument after each restart attempt.
+# text as its single argument when the state changes: the gateway was restarted,
+# a restart failed (once, not for every further failed attempt), or it is back
+# after failed attempts. The state is kept in $WORKRELAY_GATEWAY_DIR/supervise.state
+# so --once from cron does not repeat an alert either.
+# start-gateway.sh is run with WORKRELAY_REPAIR_MODES=1 (tighten-only repair of
+# private modes, e.g. after a restore).
 #   gateway-supervise.sh           run forever (systemd user unit / nohup)
 #   gateway-supervise.sh --once    one check (cron); exit 0 healthy or restarted, 1 restart failed
 # Environment as for start-gateway.sh. Not enabled anywhere automatically.
@@ -19,24 +24,45 @@ G=${WORKRELAY_GATEWAY_DIR:-$ROOT/gateway}
 SRC=${WORKRELAY_SRC:-$ROOT/workrelay}
 PORT=${WORKRELAY_GATEWAY_PORT:-49380}
 START=${WORKRELAY_START_SCRIPT:-$G/start-gateway.sh}
+NODE=${WORKRELAY_NODE:-node}
 INTERVAL=${WORKRELAY_SUPERVISE_INTERVAL:-60}
 BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
+STATE_FILE=$G/supervise.state
 export WORKRELAY_ROOT=$ROOT WORKRELAY_GATEWAY_DIR=$G WORKRELAY_SRC=$SRC WORKRELAY_GATEWAY_PORT=$PORT
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
 alert() { [ -n "$ALERT" ] && "$ALERT" "$1" >/dev/null 2>&1 < /dev/null; return 0; }
 pid_of() { head -c 32 "$G/gateway.pid" 2>/dev/null | tr -dc 0-9; }
+# Same check as start-gateway.sh: true only when $1 is a live node process whose last two arguments are
+# mcp.mjs and our config, so a recycled pid is never taken for the gateway.
 is_gateway() {
-  local pid=$1 cmd
+  local pid=$1 exe n; local -a argv
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-  cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || return 1
-  [[ "$cmd" == *"src/workrelay/mcp.mjs $CONFIG"* ]]
+  mapfile -d '' -t argv 2>/dev/null < "/proc/$pid/cmdline" || return 1
+  n=${#argv[@]}
+  [ "$n" -ge 3 ] || return 1
+  exe=${argv[0]##*/}
+  [[ "$exe" == node || "$exe" == nodejs || "$exe" == "${NODE##*/}" ]] || return 1
+  [[ "${argv[n-2]}" == src/workrelay/mcp.mjs || "${argv[n-2]}" == */src/workrelay/mcp.mjs ]] && [ "${argv[n-1]}" = "$CONFIG" ]
 }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
+
+failing=0
+[ "$(head -c 16 "$STATE_FILE" 2>/dev/null)" = failed ] && failing=1
+set_failing() {  # $1 0|1; kept in memory too, in case the file cannot be written
+  [ "$failing" = "$1" ] && return 0
+  failing=$1
+  if [ "$1" = 1 ]; then echo failed > "$STATE_FILE"; else rm -f "$STATE_FILE"; fi 2>/dev/null
+  return 0
+}
+healthy() {  # up without a restart by us; news only after failed attempts
+  [ "$failing" = 1 ] || return 0
+  set_failing 0; log "gateway is running again"; alert "workrelay gateway is running again"
+}
 
 deaf=0
 REASON=
@@ -48,22 +74,29 @@ needs_restart() {
   if listening; then deaf=0; return 1; fi
   deaf=$((deaf + 1))
   if [ "$deaf" -lt "${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}" ]; then return 1; fi
-  REASON="not_listening pid=$pid"; kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; deaf=0; return 0
+  REASON="not_listening pid=$pid"; kill "$pid" 2>/dev/null
+  # SIGTERM lets the gateway save its state (up to 2 s) before it is forced.
+  for _ in 1 2 3 4 5 6 7 8; do is_gateway "$pid" || break; sleep 0.5; done
+  is_gateway "$pid" && kill -9 "$pid" 2>/dev/null
+  deaf=0; return 0
 }
 
 restart() {  # $1 reason
   local out rc
-  out=$("$START" 2>&1); rc=$?
+  out=$(WORKRELAY_REPAIR_MODES=1 "$START" 2>&1); rc=$?
   out=$(printf '%s' "$out" | tr '\n' ' ' | head -c 400)
   if [ $rc -eq 0 ]; then
+    set_failing 0
     log "restart reason=$1 result=ok: $out"; alert "workrelay gateway restarted (reason $1)"; return 0
   fi
-  log "restart reason=$1 result=failed exit=$rc: $out"; alert "workrelay gateway restart FAILED (reason $1, exit $rc); see $LOG"; return 1
+  log "restart reason=$1 result=failed exit=$rc: $out"
+  [ "$failing" = 1 ] || alert "workrelay gateway restart FAILED (reason $1, exit $rc); no further alert until it is back; see $LOG"
+  set_failing 1; return 1
 }
 
 if [ "${1:-}" = "--once" ]; then
   WORKRELAY_SUPERVISE_DEAF_CHECKS=1
-  needs_restart || exit 0
+  needs_restart || { healthy; exit 0; }
   restart "$REASON"; exit $?
 fi
 
@@ -76,6 +109,9 @@ while :; do
       backoff=$((backoff * 2)); [ "$backoff" -gt "$BACKOFF_MAX" ] && backoff=$BACKOFF_MAX
       continue
     fi
+  else
+    # deaf > 0: not listening yet, so neither healthy nor due for a restart.
+    [ "$deaf" -eq 0 ] && { healthy; backoff=$INTERVAL; }
   fi
   sleep "$INTERVAL"
 done

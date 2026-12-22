@@ -245,7 +245,25 @@ export function validateRefreshBinding(ctx, accountId, source, { principal, clie
       requested.some(scope => !granted.includes(scope))) throw new errors.InvalidScope();
 }
 
-export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied, lifetime }) {
+// Reports a renewal nobody was asked about. A re-save seconds after consent (or
+// after the first renewal in the same request) moves the expiry only by the
+// elapsed time and is not one.
+function reportRenewal(onGrantRenewed, previous, expires) {
+  if (Number.isSafeInteger(previous) && expires - previous <= 60) return;
+  try { onGrantRenewed?.({ previous: Number.isSafeInteger(previous) ? previous : null, expires }); } catch { /* reporting only */ }
+}
+
+const htmlSafe = value => String(value).replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+// Plain error page: only the standard OAuth error fields, always escaped.
+function renderError(ctx, out) {
+  ctx.type = 'html';
+  ctx.set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+  ctx.body = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Sign-in error</title></head><body><h1>Sign-in error</h1>${
+    ['error', 'error_description'].filter(key => out?.[key] !== undefined).map(key => `<p>${key}: ${htmlSafe(out[key])}</p>`).join('')
+  }<p>Close this page and start again from the application.</p></body></html>`;
+}
+
+export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied, onGrantRenewed, lifetime }) {
   const { account, session, client, params, provider } = ctx.oidc;
   const scopes = typeof params.scope === 'string' ? params.scope.split(' ') : [];
   const allowedScope = scopes.includes('workrelay:tasks') && scopes.length <= 2 &&
@@ -281,6 +299,7 @@ export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, on
     const exp = existing.exp;
     renewGrantExpiry(existing, lifetime);
     if (changed || existing.exp !== exp) await existing.save();
+    if (existing.exp !== exp) reportRenewal(onGrantRenewed, exp, existing.exp);
     return existing; // Never recreate a revoked session-bound grant.
   }
   const grant = new provider.Grant({ accountId: principal, clientId: CHATGPT_CIMD_ID });
@@ -292,7 +311,7 @@ export async function loadPreapprovedChatGPTGrant(ctx, { principal, resource, on
 
 export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKeys, clientId,
   redirectUris, adapter, findAccount, clientRegistration = 'static', fetchClientDocument, preapproveChatGPT = false,
-  onPreapprovalDenied, onAuthorizationOutcome, onTokenError, tokenLifetime: lifetimeSettings }) {
+  onPreapprovalDenied, onAuthorizationOutcome, onTokenError, onGrantRenewed, tokenLifetime: lifetimeSettings }) {
   const lifetime = tokenLifetime(lifetimeSettings ?? {});
   const issuer = exactHttps(origin, true);
   if (issuer.pathname !== '/' || issuer.search || !principal || typeof principal !== 'string' ||
@@ -310,7 +329,12 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
   if (typeof preapproveChatGPT !== 'boolean' || preapproveChatGPT && !cimd)
     throw Error('preapproval requires exact ChatGPT CIMD policy');
   const provider = new Provider(issuer.origin, {
-    ttl: { ...(preapproveChatGPT ? { IdToken: 300 } : {}),
+    // Every TTL in use is explicit: the provider prints a NOTICE each time one
+    // of its default TTL functions (or its default error page) is used.
+    ttl: { IdToken: preapproveChatGPT ? 300 : 3600,
+      // The resource server's own TTL (300 s, below) for every MCP token.
+      AccessToken: (_ctx, token) => token.resourceServer?.accessTokenTTL ?? 300,
+      Interaction: 3600,
       RefreshToken: (ctx, token) => refreshTokenTTL(ctx, token, lifetime),
       Grant: lifetime.absoluteSeconds,
       // Browser sign-in session at the issuer only; it does not bound chains.
@@ -319,10 +343,11 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
     // to the browser session: without offline_access the provider default ties
     // every refresh chain to a session nobody touches after consent.
     expiresWithSession: async () => false,
+    renderError,
     ...(preapproveChatGPT ? { loadExistingGrant: ctx => {
       // Supported provider hook, called only after loadAccount. Never invent an
       // authenticated session or expand the single locally approved capability.
-      return loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied: onPreapprovalDenied, lifetime });
+      return loadPreapprovedChatGPTGrant(ctx, { principal, resource, onDenied: onPreapprovalDenied, onGrantRenewed, lifetime });
     } } : {}),
     clientAuthMethods: ['none'],
     ...(cimd ? { fetch: (url, options) => restrictedClientDocument(url, options, fetchClientDocument) } : {}),
@@ -383,7 +408,7 @@ export function createUnexposedIssuerPolicy({ origin, principal, jwks, cookieKey
           grant.clientId !== clientId || ctx.oidc.session?.accountId !== principal) return;
       const exp = grant.exp;
       renewGrantExpiry(grant, lifetime);
-      if (grant.exp !== exp) await grant.save();
+      if (grant.exp !== exp) { await grant.save(); reportRenewal(onGrantRenewed, exp, grant.exp); }
     } catch { /* renewal is best effort; the authorization result stands */ }
   });
   if (preapproveChatGPT) provider.use(async (ctx, next) => {
