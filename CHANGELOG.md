@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.7.4 - 2026-12-22
 
 Nothing here can approve an ask.
 
