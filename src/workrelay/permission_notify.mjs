@@ -152,28 +152,50 @@ async function runAlertCommand({ type, command, payload, spawnImpl, log }) {
   return result;
 }
 
-// Delivers the alerts of one channel one at a time, in the order they were
-// raised, so a retried failure cannot arrive after its own recovery. An idle
-// queue starts the task at once. Past `limit` waiting alerts (the receiver is
-// down) a new one is dropped and logged as queue_full, which bounds memory.
+// Alerts that must arrive in order share a stream: one health check and
+// subject, or one kind of expiry warning.
+export const alertStream = event => JSON.stringify([event.type, event.check ?? event.kind, event.subject]);
+
+// Delivers the alerts of one channel. Those of one stream go one at a time, in
+// the order they were raised, so a retried failure cannot arrive after its own
+// recovery; different streams do not wait for each other. Memory is bounded: at
+// most `streams` alerts are in flight and `limit` wait. Past that (the receiver
+// is down) one waiting alert is dropped and logged as queue_full: the oldest of
+// the new alert's own stream, else the oldest that a later one in its stream
+// supersedes, else the oldest. So the new alert, which may be a recovery that is
+// never raised again, is kept, and one in flight is never dropped.
 // Tasks must not reject; one that does cannot block the queue.
-export function serialQueue({ limit = 16 } = {}) {
-  let tail = null, waiting = 0;
-  return function enqueue({ type, channel, log }, task) {
-    if (tail && waiting >= limit) {
-      const result = { channel, outcome: 'failed', reason: 'queue_full', attempts: 0 };
-      logUndelivered(log, type, result);
-      return Promise.resolve(result);
+export function alertQueue({ limit = 16, streams = 16 } = {}) {
+  const inFlight = new Set(), waiting = []; // stream names; alerts, oldest first
+  function run({ stream, task, resolve, reject }) {
+    inFlight.add(stream);
+    const done = () => { inFlight.delete(stream); startReady(); };
+    const current = (async () => task())();
+    current.then(resolve, reject);
+    current.then(done, done);
+  }
+  function startReady() {
+    while (inFlight.size < streams) {
+      const index = waiting.findIndex(entry => !inFlight.has(entry.stream));
+      if (index < 0) return;
+      run(waiting.splice(index, 1)[0]);
     }
-    const start = async () => task();
-    const next = () => { waiting--; return start(); };
-    let current;
-    if (tail) { waiting++; current = tail.then(next, next); }
-    else current = start();
-    tail = current;
-    const settled = () => { if (tail === current) tail = null; };
-    current.then(settled, settled);
-    return current;
+  }
+  function dropOne(newest) {
+    let index = waiting.findIndex(entry => entry !== newest && entry.stream === newest.stream);
+    if (index < 0) index = waiting.findIndex((entry, n) => waiting.some((later, m) => m > n && later.stream === entry.stream));
+    const [{ type, channel, log, resolve }] = waiting.splice(Math.max(index, 0), 1);
+    const result = { channel, outcome: 'failed', reason: 'queue_full', attempts: 0 };
+    logUndelivered(log, type, result);
+    resolve(result);
+  }
+  return function enqueue({ type, channel, stream, log }, task) {
+    return new Promise((resolve, reject) => {
+      const entry = { type, channel, stream, log, task, resolve, reject };
+      waiting.push(entry);
+      startReady();
+      if (waiting.length > limit) dropOne(entry);
+    });
   };
 }
 
@@ -182,16 +204,17 @@ export function serialQueue({ limit = 16 } = {}) {
 // the caller (e.g. workrelay.oauth.expiring). Returns a promise of one outcome
 // per channel that never rejects, so callers may ignore it. Retries send the
 // same body, so receivers can de-duplicate on event_id. Each channel has its
-// own queue: alerts arrive in order, and a slow channel does not delay the other.
+// own queue: alerts of one stream arrive in order, and neither a slow channel nor
+// another stream delays them.
 export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fetchImpl = fetch, log, retryDelaysMs = ALERT_RETRY_DELAYS_MS, sleep = unrefSleep } = {}) {
   if (!command && !webhookUrl) return null;
-  const commandQueue = serialQueue(), webhookQueue = serialQueue();
+  const commandQueue = alertQueue(), webhookQueue = alertQueue();
   return async function alert(event) {
     try {
-      const payload = JSON.stringify(event), type = event.type;
+      const payload = JSON.stringify(event), type = event.type, stream = alertStream(event);
       return await Promise.all([
-        ...(command ? [commandQueue({ type, channel: 'command', log }, () => runAlertCommand({ type, command, payload, spawnImpl, log }))] : []),
-        ...(webhookUrl ? [webhookQueue({ type, channel: 'webhook', log }, () => deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
+        ...(command ? [commandQueue({ type, channel: 'command', stream, log }, () => runAlertCommand({ type, command, payload, spawnImpl, log }))] : []),
+        ...(webhookUrl ? [webhookQueue({ type, channel: 'webhook', stream, log }, () => deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
           // 'manual' does not follow a redirect either, but reports it as its
           // 3xx status (final); 'error' would look like a network error.
           const response = await fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,

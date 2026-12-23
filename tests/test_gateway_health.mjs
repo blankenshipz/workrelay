@@ -1,7 +1,7 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, chmod, symlink, link, readFile, stat, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, chmod, symlink, link, readFile, stat, readdir, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
@@ -14,7 +14,11 @@ import { createGateway } from '../src/workrelay/mcp.mjs';
 
 const SECRET = 'SECRET-VALUE-never-logged';
 const MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'workrelay', 'mcp.mjs');
-const privateDir = async () => { const dir = await mkdtemp(join(tmpdir(), 'wr-health-')); await chmod(dir, 0o700); return dir; };
+// Removed after the whole file, once every gateway using them is closed (t.after
+// hooks run in registration order, so a per-test one would run before the close).
+const privateDirs = [];
+const privateDir = async () => { const dir = await mkdtemp(join(tmpdir(), 'wr-health-')); privateDirs.push(dir); await chmod(dir, 0o700); return dir; };
+after(() => Promise.all(privateDirs.map(dir => rm(dir, { recursive: true, force: true }))));
 const file = async (path, mode, body = JSON.stringify({ secret: SECRET })) => { await writeFile(path, body); await chmod(path, mode); return path; };
 
 test('privateFileReason: closed reasons for mode, owner type, links and absence', async () => {
@@ -253,6 +257,24 @@ test('a default target gets a failure before its recovery, resolved when its tur
   release();
   await until(() => sent.length === 3, 'retry and recovery');
   assert.deepEqual(sent, [['old.example.com', false], ['old.example.com', false], ['new.example.com', true]]);
+});
+
+test('a default target: another check is not held behind retries, and a full queue keeps the last recovery', async t => {
+  const sent = [];
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const { gateway, lines } = await alertGateway(t, wideTarget, { notifyEnv: { WR_TEST_ALERT_URL: 'https://alerts.example.com/hook' }, alertSleep: () => gate,
+    notifyTransport: async (_url, { body }) => { const event = JSON.parse(body); sent.push([event.check, event.recovered]); return { status: sent.length === 1 ? 503 : 200 }; } });
+  for (let n = 0; n < 9; n++) { gateway.health.report('tool_audit', 'write_failed'); gateway.health.clear('tool_audit'); }
+  await until(() => sent.length, 'first attempt');
+  gateway.health.report('issuer_store', 'expiry_query_failed:timeout');
+  await until(() => sent.length === 2, 'the other check is sent during the retry wait');
+  assert.deepEqual(sent, [['tool_audit', false], ['issuer_store', false]]);
+  assert.deepEqual(lines.filter(line => line.includes('operator alert not delivered')).map(line => line.replace(/^\S+ /, '')),
+    ['operator alert not delivered: type=workrelay.gateway.health channel=target:ops reason=queue_full attempts=0\n']);
+  release();
+  await until(() => sent.length === 19, 'retry and the 16 kept alerts');
+  assert.deepEqual(sent.at(-1), ['tool_audit', true]);
 });
 
 test('operator_alerts replaces the operator_approvals channel for alerts only', async t => {

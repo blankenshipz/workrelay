@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
   TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
-import { createOperatorAlert, deliverWithRetry, serialQueue } from '../src/workrelay/permission_notify.mjs';
+import { createOperatorAlert, deliverWithRetry, alertQueue } from '../src/workrelay/permission_notify.mjs';
 import { TLS_CERT_FAILURE_REASONS } from '../src/workrelay/events.mjs';
 import { postNotifyEvent } from '../src/workrelay/session_notify.mjs';
 import { validateConfig } from '../src/workrelay/mcp.mjs';
@@ -443,19 +443,60 @@ test('operator alert: a waiting webhook does not delay the command', async () =>
   release(); await Promise.all(all);
 });
 
-test('operator alert: past 16 waiting alerts a new one is dropped and logged', async () => {
+const QUEUE_FULL = type => `operator alert not delivered: type=${type} channel=webhook reason=queue_full attempts=0`;
+const health = (subject, n, recovered = false) => ({ type: 'workrelay.gateway.health', check: 'private_file', subject, recovered, event_id: `${subject}${n}` });
+
+test('operator alert: past 16 waiting alerts the oldest waiting one is dropped and logged, not the newest', async () => {
   const { alert, bodies, lines, release } = blockedAlert();
-  const all = Array.from({ length: 18 }, (_, n) => alert(numbered(n + 1)));
-  assert.deepEqual(await all[17], [{ channel: 'webhook', outcome: 'failed', reason: 'queue_full', attempts: 0 }]);
-  assert.deepEqual(lines, ['operator alert not delivered: type=workrelay.oauth.expiring channel=webhook reason=queue_full attempts=0']);
+  // a1 fails, a2 recovers, ... a18 is the last recovery and is never raised again.
+  const all = Array.from({ length: 18 }, (_, n) => alert(health('a', n + 1, n % 2 === 1)));
+  assert.deepEqual(await all[1], [{ channel: 'webhook', outcome: 'failed', reason: 'queue_full', attempts: 0 }]);
+  assert.deepEqual(lines, [QUEUE_FULL('workrelay.gateway.health')]);
   release();
-  assert.ok((await Promise.all(all.slice(0, 17))).every(([outcome]) => outcome.outcome === 'delivered'));
-  assert.deepEqual(bodies, ['e1', ...Array.from({ length: 17 }, (_, n) => `e${n + 1}`)]);
+  const outcomes = (await Promise.all(all)).map(([outcome]) => outcome.outcome);
+  assert.deepEqual(outcomes, outcomes.map((_, n) => n === 1 ? 'failed' : 'delivered'));
+  assert.deepEqual(bodies, ['a1', 'a1', ...Array.from({ length: 16 }, (_, n) => `a${n + 3}`)], 'in order, the last recovery last');
   assert.equal(lines.length, 1);
 });
 
-test('serial queue: a task that throws or rejects does not block the next one', async () => {
-  const enqueue = serialQueue(), at = { type: 'x', channel: 'webhook' };
+test('operator alert webhook: an unrelated alert is not held behind the retries of another subject', async () => {
+  const { alert, bodies, release } = blockedAlert();
+  const first = alert(health('a', 1)), recovery = alert(health('a', 2, true));
+  await settle();
+  const others = [alert(EXPIRING), alert(health('b', 1)), alert({ ...EXPIRING, kind: 'grant', event_id: 'grant' })];
+  assert.ok((await Promise.all(others)).every(([outcome]) => outcome.outcome === 'delivered'), 'sent while the first alert still waits');
+  assert.deepEqual(bodies, ['a1', EXPIRING.event_id, 'b1', 'grant']);
+  release();
+  await Promise.all([first, recovery]);
+  assert.deepEqual(bodies.slice(4), ['a1', 'a2'], 'the same subject stays in order');
+});
+
+test('alert queue: a full queue drops a superseded alert of another stream before a latest one', async () => {
+  const lines = [], ran = [], gates = [];
+  const enqueue = alertQueue({ limit: 3 });
+  const add = (stream, name) => enqueue({ type: name, channel: 'webhook', stream, log: line => lines.push(line) },
+    () => new Promise(done => { ran.push(name); gates.push(done); }));
+  const all = [add('a', 'a1'), add('b', 'b1'), add('c', 'c1'), add('a', 'a2'), add('b', 'b2'), add('b', 'b3'), add('c', 'c2')];
+  assert.deepEqual(lines, [QUEUE_FULL('b2')], 'a2 is older, but is the latest of its stream');
+  for (let n = 0; n < 6; n++) { await settle(); gates[n](); }
+  await Promise.all(all);
+  assert.deepEqual(ran, ['a1', 'b1', 'c1', 'a2', 'b3', 'c2']);
+});
+
+test('alert queue: alerts in flight are bounded too, and a freed place goes to the oldest waiting alert', async () => {
+  const lines = [], ran = [], gates = [];
+  const enqueue = alertQueue({ limit: 2, streams: 2 });
+  const all = ['a', 'b', 'c', 'd', 'e'].map(name => enqueue({ type: name, channel: 'webhook', stream: name, log: line => lines.push(line) },
+    () => new Promise(done => { ran.push(name); gates.push(done); })));
+  assert.deepEqual(ran, ['a', 'b']);
+  assert.deepEqual(lines, [QUEUE_FULL('c')], 'nothing is superseded: the oldest waiting one goes, never one in flight');
+  for (let n = 0; n < 4; n++) { await settle(); gates[n](); }
+  await Promise.all(all);
+  assert.deepEqual(ran, ['a', 'b', 'd', 'e']);
+});
+
+test('alert queue: a task that throws or rejects does not block the next one', async () => {
+  const enqueue = alertQueue(), at = { type: 'x', channel: 'webhook' };
   const results = await Promise.allSettled([enqueue(at, () => { throw Error('sync'); }), enqueue(at, async () => { throw Error('async'); }), enqueue(at, () => 'ran')]);
   assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected', 'fulfilled']);
 });
