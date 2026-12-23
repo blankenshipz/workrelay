@@ -153,7 +153,26 @@ test('a saved scan cursor that is no longer accepted starts the scan over', asyn
     observeManaged: async (_filter, cursor) => { cursors.push(cursor); if (cursor) throw new Error('cursor expired'); return { server_id: server, items: [], next_cursor: 'p2' }; } });
   await events.subscribe(subscription(server, 'session.failed', null));
   for (let i = 0; i < 4; i++) await events.pollManaged();
-  assert.deepEqual(cursors, [null, 'p2', null, 'p2']);
+  assert.deepEqual(cursors, [null, 'p2', 'p2', null]);
+});
+
+test('one failed read keeps the scan position', async t => {
+  const dir = await directory(t), server = 'srv_' + '5'.repeat(64), statePath = join(dir, 'retry.json'), cursors = []; let fail = true;
+  const service = () => createEventsService({ statePath, principal: 'alice', authorize: async () => true, transport: callback([]),
+    observeManaged: async (_filter, cursor) => {
+      cursors.push(cursor);
+      if (cursor === 'p2' && fail) { fail = false; throw new Error('brief outage'); }
+      return { server_id: server, items: [], next_cursor: cursor === null ? 'p2' : cursor === 'p2' ? 'p3' : null };
+    } });
+  const saved = async () => Object.values(JSON.parse(await fs.readFile(statePath, 'utf8')).subscriptions)[0];
+  let events = service(); await events.subscribe(subscription(server, 'session.failed', null));
+  await events.pollManaged(); await events.pollManaged();
+  let sub = await saved(); assert.equal(sub.scanCursor, 'p2'); assert.equal(sub.scanFailed, true);
+  events = service(); // the failure count and the position survive a restart
+  await events.pollManaged();
+  sub = await saved(); assert.equal(sub.scanCursor, 'p3'); assert.equal(Object.hasOwn(sub, 'scanFailed'), false);
+  await events.pollManaged();
+  assert.deepEqual(cursors, [null, 'p2', 'p2', 'p3']);
 });
 
 test('actual authenticated MCP facade: pinned ChatGPT server/session subscriptions, reconnect dedup and authority revoke', { timeout: 30000 }, async t => {

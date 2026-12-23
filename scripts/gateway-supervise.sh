@@ -21,9 +21,14 @@
 # private modes, e.g. after a restore).
 #   gateway-supervise.sh           run forever (systemd user unit / nohup)
 #   gateway-supervise.sh --once    one check (cron); exit 0 healthy or restarted, 1 restart failed
+# Either way exit 2, with nothing started or stopped: unknown arguments, or a
+# WORKRELAY_GATEWAY_PORT that is not a whole number from 1 to 65535.
 # Environment as for start-gateway.sh. Not enabled anywhere automatically.
 set -u
 umask 077
+if [ $# -gt 1 ] || { [ -n "${1:-}" ] && [ "$1" != --once ]; }; then
+  echo "usage: gateway-supervise.sh [--once]" >&2; exit 2
+fi
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${WORKRELAY_ROOT:-$(dirname "$here")}
 G=${WORKRELAY_GATEWAY_DIR:-$ROOT/gateway}
@@ -53,6 +58,12 @@ export WORKRELAY_ROOT=$ROOT WORKRELAY_GATEWAY_DIR=$G WORKRELAY_SRC=$SRC WORKRELA
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
+# Refused, not defaulted: the default may not be the port in mcp.json, and with a
+# wrong port a live gateway looks dead. The rejected value is never printed.
+if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+  echo "ERROR: WORKRELAY_GATEWAY_PORT must be a whole number from 1 to 65535" >&2
+  log "invalid WORKRELAY_GATEWAY_PORT; nothing done"; exit 2
+fi
 unlimited_logged=0
 alert() {  # time-limited (given timeout(1)), so a hung command cannot stop supervision
   local rc=0

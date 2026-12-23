@@ -8,7 +8,7 @@
 #   WORKRELAY_GATEWAY_DIR   gateway dir with mcp.json, gateway.pid, gateway.log (default: $WORKRELAY_ROOT/gateway)
 #   WORKRELAY_SRC           workrelay checkout (default: $WORKRELAY_ROOT/workrelay)
 #   WORKRELAY_STATE_DIR     bridge state dir (default: $WORKRELAY_ROOT/workrelay-state)
-#   WORKRELAY_GATEWAY_PORT  gateway port (default 49380; must match mcp.json "port")
+#   WORKRELAY_GATEWAY_PORT  gateway port (1 to 65535, default 49380; must match mcp.json "port")
 #   WORKRELAY_START_WAIT    seconds to wait for the port after start (1 to 3600, default 15; a cold boot is slow)
 #   WORKRELAY_NODE          node binary, or a shell script that runs it with the same arguments (default: node on PATH)
 #   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (0 to 3610, default WORKRELAY_START_WAIT + 10)
@@ -19,7 +19,8 @@
 #                           (root-owned ancestor links such as /var -> /private/var are fine).
 # Concurrent starts are serialized by flock(1) on $WORKRELAY_GATEWAY_DIR/start-gateway.lock
 # (pid check, start and pid file write); a second start waits, then sees "already running".
-# Exit: 0 running (started or already running), 3 private-mode preflight failed,
+# Exit: 0 running (started or already running), 2 invalid WORKRELAY_GATEWAY_PORT (nothing done),
+# 3 private-mode preflight failed,
 # 4 node exited or never listened (see gateway.log), 5 port taken by another process,
 # 6 start lock unavailable (flock(1) missing, or another start held it past the lock wait).
 set -u
@@ -40,6 +41,12 @@ LOCKFILE=$G/start-gateway.lock
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) start-gateway: $*" >> "$LOG" 2>/dev/null; }
+# Refused, not defaulted: the default may not be the port in mcp.json, and with a
+# wrong port a live gateway looks dead. The rejected value is never printed.
+if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+  echo "ERROR: WORKRELAY_GATEWAY_PORT must be a whole number from 1 to 65535" >&2
+  log "invalid WORKRELAY_GATEWAY_PORT; nothing done"; exit 2
+fi
 
 # Invalid waits mean the default; the rejected value is never printed.
 IGNORED=

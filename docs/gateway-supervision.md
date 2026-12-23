@@ -16,7 +16,7 @@ enables or runs either script for you.
 | `WORKRELAY_GATEWAY_DIR` | `$WORKRELAY_ROOT/gateway` (`mcp.json`, `gateway.pid`, `gateway.log`) |
 | `WORKRELAY_SRC` | `$WORKRELAY_ROOT/workrelay` |
 | `WORKRELAY_STATE_DIR` | `$WORKRELAY_ROOT/workrelay-state` |
-| `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`) |
+| `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`); a whole number from 1 to 65535, anything else is exit 2 and nothing is started or stopped (both scripts) |
 | `WORKRELAY_START_WAIT` | `15` seconds (a cold boot is slow); a whole number from 1 to 3600 |
 | `WORKRELAY_NODE` | `node`; may be a shell script that runs node with the same arguments |
 | `WORKRELAY_START_LOCK_WAIT` | `WORKRELAY_START_WAIT` + 10 seconds; a whole number from 0 (do not wait) to 3610 |
@@ -105,7 +105,10 @@ The supervisor always runs the start script with `WORKRELAY_REPAIR_MODES=1`.
 
 `--once` does one check and at most one restart (exit 1 if the restart
 failed); with `--once` a live gateway that is not listening is restarted on the
-first check.
+first check. Any other argument prints the usage line and is exit 2; nothing is
+checked, started or stopped. The same holds for an invalid
+`WORKRELAY_GATEWAY_PORT` (see the table above), which also writes one line to
+`supervise.log`, without the rejected value.
 
 ### Running it (opt-in)
 
@@ -119,6 +122,8 @@ Description=Workrelay gateway supervisor
 Environment=WORKRELAY_ROOT=/path/to/root
 ExecStart=/path/to/root/workrelay/scripts/gateway-supervise.sh
 Restart=on-failure
+# 2 = bad argument or port: a retry cannot help.
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target

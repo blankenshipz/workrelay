@@ -167,6 +167,45 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(log.count(warning), 1, log)
         self.assertNotIn('5s', log)
 
+    def assert_port_refused(self, r, log, prefix=''):
+        # The whole output and log line, so the rejected value is in neither.
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (2, '', 'ERROR: WORKRELAY_GATEWAY_PORT must be a whole number from 1 to 65535\n'))
+        self.assertEqual(log.read_text().splitlines()[-1].split(' ', 1)[1],
+                         f'{prefix}invalid WORKRELAY_GATEWAY_PORT; nothing done')
+
+    def test_invalid_port_leaves_a_live_gateway_alone(self):
+        self.assertEqual(self.start().returncode, 0)
+        pid, log = self.pid(), self.g / 'supervise.log'
+        for args in (('--once',), ()):
+            for port in ('49380x', 'abc', '0', '65536'):
+                with self.subTest(args=args, port=port):
+                    log.unlink(missing_ok=True)
+                    self.assert_port_refused(self.supervise(*args, WORKRELAY_GATEWAY_PORT=port), log)
+                    self.assertEqual(len(log.read_text().splitlines()), 1)
+                    self.assertEqual(self.pid(), pid)
+                    self.assertEqual(self.gateways(), [pid])
+                    self.assertTrue(listening(self.port))
+
+    def test_start_refuses_an_invalid_port(self):
+        self.root.chmod(0o755)
+        for port in ('49380x', 'abc', '0', '65536', '049380'):
+            with self.subTest(port=port):
+                r = self.start(WORKRELAY_GATEWAY_PORT=port, WORKRELAY_REPAIR_MODES='1')
+                self.assert_port_refused(r, self.g / 'gateway.log', 'start-gateway: ')
+                self.assertFalse((self.g / 'gateway.pid').exists())
+                self.assertEqual(self.gateways(), [])
+        self.assertEqual(self.mode(self.root), 0o755, 'refused before the mode repair')
+        self.assertFalse((self.g / 'start-gateway.lock').exists())
+
+    def test_supervise_rejects_unknown_arguments(self):
+        for args in (('--onec',), ('--help',), ('--once', 'extra')):
+            with self.subTest(args=args):
+                r = self.supervise(*args)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (2, '', 'usage: gateway-supervise.sh [--once]\n'))
+                self.assertFalse((self.g / 'supervise.log').exists())
+                self.assertIsNone(self.pid())
+
     def loosen(self):
         """The modes a restore leaves behind."""
         issuer = self.g / 'issuer'

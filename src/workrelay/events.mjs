@@ -563,7 +563,14 @@ export function createEventsService({ statePath, principal, authorize, observeMa
           if (sub.managedPending) continue;
           if (sub.expires <= now() || !await allowed(principal, sub.task, sub.name, sub.filter)) { drop(state, sub.id); continue; }
           if (pages++ >= 8 || state.queue.length > MAX_QUEUE - 10) { state.managedScanOffset = (offset + index) % subscriptions.length; break; }
-          let page; try { page = await observeManaged(sub.filter, sub.scanCursor); } catch { sub.scanCursor = null; continue; } // the saved position may be what failed
+          let page; try { page = await observeManaged(sub.filter, sub.scanCursor); }
+          catch {
+            // Once may be a brief outage; twice in a row, the saved position may be what failed.
+            if (sub.scanCursor == null || sub.scanFailed) { sub.scanCursor = null; delete sub.scanFailed; }
+            else sub.scanFailed = true;
+            continue;
+          }
+          delete sub.scanFailed;
           // Checked as a whole first, so an invalid page is never partly applied.
           try { validatePage(page, sub.filter, sub.scanCursor); } catch { sub.scanCursor = null; skipped('invalid_observation'); continue; }
           if (!await allowed(principal, sub.task, sub.name, sub.filter)) { drop(state, sub.id); continue; }
