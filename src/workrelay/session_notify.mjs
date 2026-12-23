@@ -666,6 +666,11 @@ export async function sendTestEvent(target, event, { transport, now = Date.now }
 
 const BUSY = new Set(['running', 'blocked_on_permission']);
 const COMPLETION_MAX_AGE_MS = 72 * 60 * MINUTE;
+const DAY = 24 * 60 * MINUTE;
+const MAX_FAILURE_KINDS = 8;
+// Saved state: a time that Date can represent, and a plain object.
+const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // Failed session reads tolerated before an overdue restored target expires
 // anyway (the service may still be starting after the same outage).
 const OVERDUE_WATCH_FAILURES = 10;
@@ -719,12 +724,32 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     for (const [id] of order.slice(0, excess)) remove(id);
     return excess;
   }
-  // A saved target can lack valid times (NaN is saved as null) or lists.
+  // Repairs a saved target in place and returns whether anything changed. It can
+  // lack valid times (NaN is saved as null; past 8.64e15 is no date), lists or
+  // whole events, each of which would make a later check or status read throw.
   // A valid expiry in the past is kept: such a target gets its last look (see tick).
   function normalize(t) {
-    if (!Number.isFinite(t.registered_at)) t.registered_at = now();
-    if (!Number.isFinite(t.expires_at)) t.expires_at = t.registered_at + ttl;
-    for (const key of ['outbox', 'notified']) if (!Array.isArray(t[key])) t[key] = [];
+    let changed = false;
+    const put = (object, key, value) => { object[key] = value; changed = true; };
+    const drop = key => { delete t[key]; changed = true; };
+    if (!validTime(t.registered_at)) put(t, 'registered_at', now());
+    // min: a registration time in the future must not give an invalid expiry again.
+    if (!validTime(t.expires_at)) put(t, 'expires_at', Math.min(t.registered_at, now()) + ttl);
+    for (const key of ['outbox', 'notified']) if (!Array.isArray(t[key])) put(t, key, []);
+    const items = t.outbox.filter(item => isObject(item) && isObject(item.event)).slice(-20);
+    if (items.length !== t.outbox.length) put(t, 'outbox', items);
+    for (const item of t.outbox) {
+      if (!Number.isFinite(item.next_at)) put(item, 'next_at', now());
+      if (!Number.isSafeInteger(item.attempts) || item.attempts < 0) put(item, 'attempts', 0);
+    }
+    if (t.undelivered !== undefined) {
+      if (!isObject(t.undelivered) || !isObject(t.undelivered.event)) drop('undelivered');
+      else if (!validTime(t.undelivered.dropped_at)) put(t.undelivered, 'dropped_at', now());
+    }
+    const d = t.deferred;
+    if (d !== undefined && !(isObject(d) && typeof d.type === 'string' && isObject(d.fields) &&
+        (d.type !== 'child_failed' || Array.isArray(d.fields.child_session_ids)))) drop('deferred');
+    return changed;
   }
   // Add saved entries. What was set or cleared in memory meanwhile wins, but an
   // automatic default gives way to a saved opt-out or a saved per-call target.
@@ -736,8 +761,9 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       !optedOut.has(id) && (!targets.has(id) || automatic.has(id) && until > now()));
     const savedAgents = Object.entries(state.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
       (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until) && !sessionAgents.has(id));
+    let repaired = 0;
     for (const [id, t] of savedTargets) {
-      normalize(t);
+      if (normalize(t)) repaired++;
       const replaced = targets.get(id);
       if (replaced) arm(t, replaced.armed_at); // work started meanwhile is reported to the saved target
       targets.set(id, t); restored.add(id);
@@ -748,12 +774,16 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     sessionAgents.clear();
     for (const [id, a] of [...savedAgents, ...newer]) sessionAgents.set(id, a);
     const evicted = evict(maxTargets);
+    if (repaired) log(`session notify state repaired: targets=${repaired}`);
     if (evicted) log(`session notify state merged: targets_evicted=${evicted} max_targets=${maxTargets}`);
+    if (repaired || evicted) dirty = true;
     trimAgents();
   }
   // blocked: the state file could not be read safely yet (for example a restore
   // reset the directory mode). It is never overwritten until it was loaded.
   let blocked = Boolean(statePath), blockedLogged = false;
+  // dirty: loading repaired or evicted targets, so the file differs from memory.
+  let dirty = false;
   function load() {
     if (!blocked) return true;
     const state = loadState(statePath);
@@ -769,9 +799,12 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const persist = () => {
     if (!statePath) return 'nothing_to_save';
     if (!load()) return 'blocked';
+    dirty = false;
     try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); return 'flushed'; }
     catch { log('session notify state not saved'); return 'failed'; }
   };
+  // Saved at once, so the next restart does not repair, trim and log it again.
+  if (dirty) persist();
   // Last save before exit. An empty state is skipped: there is nothing to lose.
   const flush = () => !blocked && !targets.size && !optedOut.size && !sessionAgents.size ? 'nothing_to_save' : persist();
   // The session's agent for this client (a remembered name applies only to the
@@ -1311,15 +1344,26 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const overdue = new Set();
   const overdueDone = t => (t.watch_failures ?? 0) >= OVERDUE_WATCH_FAILURES ||
     !t.watch_failures && !(t.outbox ?? []).length && !(t.saw_work && t.idle_streak === 1);
-  // A check that throws is logged once, then again only after a tick without any
-  // failure. Closed shape: no message text, session id or URL. `targets` counts
-  // the targets whose own check failed (0: the tick failed outside them).
-  let checkFailedLogged = false;
-  function logCheckFailed(error, count) {
-    if (checkFailedLogged) return;
-    checkFailedLogged = true;
+  // Checks that throw are logged once, then again for a new kind of error
+  // (name and code), when more targets fail than before, or once a day; a tick
+  // without any failure starts over. The highest count is kept, not the last
+  // one, so a flapping count does not log on every tick. Closed shape: no
+  // message text, session id or URL. `targets` counts the targets whose own
+  // check failed (0: the tick failed outside them).
+  const noFailures = () => ({ seen: new Set(), high: 0, at: undefined });
+  let checkFailures = noFailures();
+  function logCheckFailed(errors, count) {
     const closed = (value, pattern, fallback) => typeof value === 'string' && pattern.test(value) ? value : fallback;
-    log(`session notify check failed: error=${closed(error?.name, /^[A-Za-z]{1,40}$/, 'unknown')} code=${closed(error?.code, /^[A-Z][A-Z0-9_]{1,40}$/, 'none')} targets=${count}`);
+    const kinds = errors.map(error => `error=${closed(error?.name, /^[A-Za-z]{1,40}$/, 'unknown')} code=${closed(error?.code, /^[A-Z][A-Z0-9_]{1,40}$/, 'none')}`);
+    const { seen, high, at } = checkFailures;
+    let time; try { time = now(); } catch { /* the clock itself may be what failed */ }
+    // Past MAX_FAILURE_KINDS a new kind is not logged on its own.
+    const fresh = seen.size < MAX_FAILURE_KINDS ? kinds.find(kind => !seen.has(kind)) : undefined;
+    for (const kind of kinds) if (seen.size < MAX_FAILURE_KINDS) seen.add(kind);
+    checkFailures.high = Math.max(high, count);
+    if (fresh === undefined && count <= high && !(time - (at ?? time) >= DAY)) { checkFailures.at ??= time; return; }
+    checkFailures.at = time;
+    log(`session notify check failed: ${fresh ?? kinds[0]} targets=${count}`);
   }
   let running = false;
   async function tick() {
@@ -1356,8 +1400,8 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
         else if (overdueDone(t)) { overdue.delete(sessionID); expire(sessionID, t); }
       }
       if (JSON.stringify([[...targets], [...optedOut], [...sessionAgents]]) !== before) persist();
-      if (failed.size) logCheckFailed([...failed.values()][0], failed.size); else checkFailedLogged = false;
-    } catch (error) { logCheckFailed(error, failed.size); throw error; }
+      if (failed.size) logCheckFailed([...failed.values()], failed.size); else checkFailures = noFailures();
+    } catch (error) { logCheckFailed([error, ...failed.values()], failed.size); throw error; }
     finally { running = false; }
   }
   let timer;

@@ -35,7 +35,8 @@ const MAX_CSRF = 128;
 //   passwords locks OAuth login and the public page for 15 minutes. That is
 //   the brute-force limit itself; behind the TLS proxy all callers share one
 //   IP, so it cannot be split per caller. Signed-in operators and the loopback
-//   page are unaffected.
+//   page are unaffected. A correct password, or one that was not checked
+//   because the verify queue was full, does not count (refundAttempt).
 const MAX_OPERATOR_CSRF = 64;
 const OPERATOR_PREFIX = Object.freeze({ public: 'op_', loopback: 'lo_' });
 const operatorRows = prefix => `uid LIKE '${prefix.replace('_', '\\_')}%' ESCAPE '\\'`;
@@ -468,6 +469,21 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       db.exec('COMMIT'); return count <= 5;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
+  // Give back one reservation whose password was correct or never checked.
+  // Only the caller's own reservation: earlier wrong guesses stay counted. The
+  // 15-minute window stays extended. Best effort, never fails a sign-in.
+  function refundAttempt(accountId) {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const row = db.prepare('SELECT count,until FROM attempts WHERE account=?').get(accountId);
+      if (row && row.until > Date.now() && row.count > 0) {
+        const count = row.count - 1;
+        if (count === 0) db.prepare('DELETE FROM attempts WHERE account=?').run(accountId);
+        else db.prepare('UPDATE attempts SET count=?,locked=CASE WHEN ?<5 THEN 0 ELSE locked END WHERE account=?').run(count, count, accountId);
+      }
+      db.exec('COMMIT');
+    } catch { try { db.exec('ROLLBACK'); } catch { /* no transaction or storage unavailable */ } }
+  }
   async function body(req, allowed = ['csrf', 'password', 'decision']) {
     if (!/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '') ||
         Number(req.headers['content-length'] ?? 0) > 2048) throw Error('invalid form');
@@ -632,6 +648,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         if (wait > 0) await sleep(wait);
       } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
       const verified = await verifyPassword(human.verifier, fields.get('password'));
+      if (!loopback && verified !== false) refundAttempt(human.accountId);
       if (!verified) { send(res, verified === null ? 503 : 403); return true; }
       if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
@@ -728,6 +745,7 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
         const human = readHuman();
         if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
         const verified = await verifyPassword(human.verifier, fields.get('password'));
+        if (verified !== false) refundAttempt(human.accountId);
         if (!verified) { send(res, verified === null ? 503 : 403); return true; }
         await provider.interactionFinished(req, res, { login: { accountId: human.accountId, remember: false, amr: ['pwd'] } }, { mergeWithLastSubmission: false });
         return true;

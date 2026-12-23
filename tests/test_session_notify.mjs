@@ -1023,7 +1023,7 @@ test('dec23 w6 A1: a saved target without an expiry time merges, reports status 
   const status = h.notifier.get(S);
   assert.equal(status.source, 'per_call'); assert.equal(Date.parse(status.expires_at), clock + 72 * 3600_000);
   clock += 72 * 3600_000; await h.notifier.tick();
-  assert.equal(h.notifier.get(S).enabled, false); assert.deepEqual(h.logs.slice(1), []);
+  assert.equal(h.notifier.get(S).enabled, false); assert.deepEqual(h.logs.slice(1), ['session notify state repaired: targets=1']);
 });
 
 test('dec23 w6 A1: missing times are filled in at startup; a valid past expiry is kept', async t => {
@@ -1131,13 +1131,141 @@ test('dec23 w6 A3: a delivery that throws is logged and does not stop another se
   const seed = plainNotifier(statePath).notifier;
   seed.set(S, { url: URL_OK }); seed.set(S2, { url: URL_OK });
   const state = await saved(statePath);
-  state.targets[S].outbox = [null];
+  delete state.targets[S].url;
+  Object.assign(state.targets[S], { default_name: 'ops', outbox: [{ event: { type: 'workrelay.session.finished', event_id: 'evt_bad' }, attempts: 0, next_at: 0 }] });
   state.targets[S2].outbox = [{ event: { type: 'workrelay.session.finished', event_id: 'evt_ok' }, attempts: 0, next_at: 0 }];
   await fs.writeFile(statePath, JSON.stringify(state));
-  const h = plainNotifier(statePath);
+  const defaults = { size: 1, has: () => true, mayMatch: () => true, match: () => undefined, resolve: () => { throw new TypeError('hunter2'); } };
+  const h = plainNotifier(statePath, { defaults });
   await h.notifier.tick(); await h.notifier.tick();
   assert.deepEqual(h.sent.map(event => event.event_id), ['evt_ok']);
   assert.deepEqual(h.logs, ['session notify check failed: error=TypeError code=none targets=1']);
+});
+
+// Dec 23 wave 7, A2-A4: broken saved targets, saving after a repair, later failures.
+const repairedLine = n => `session notify state repaired: targets=${n}`;
+// A state file with `changes` (session -> fields) applied to otherwise valid targets.
+async function savedState(t, changes, options) {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath, options).notifier;
+  for (const id of Object.keys(changes)) seed.set(id, { url: URL_OK });
+  const state = await saved(statePath);
+  for (const [id, change] of Object.entries(changes)) Object.assign(state.targets[id], change);
+  await fs.writeFile(statePath, JSON.stringify(state));
+  return { dir, statePath };
+}
+
+test('dec23 w7 A2: times out of range are repaired, so status works and the target expires', async t => {
+  const TTL = 72 * 3600_000;
+  for (const change of [{ expires_at: 9e15 }, { registered_at: 1e300 }, { registered_at: 8.64e15, expires_at: 9e15 }, { registered_at: -1, expires_at: 1.5 }]) {
+    let clock = 1_000_000;
+    const now = () => clock, { statePath } = await savedState(t, { [S]: change }, { now });
+    const h = plainNotifier(statePath, { now });
+    const status = h.notifier.get(S);
+    assert.equal(Date.parse(status.expires_at), clock + TTL, JSON.stringify(change));
+    assert.ok(Number.isFinite(Date.parse(status.registered_at)));
+    assert.deepEqual(h.logs, [repairedLine(1)]);
+    await h.notifier.tick(); // no longer "restored", so it gets no last look
+    clock += TTL; await h.notifier.tick();
+    assert.equal(h.notifier.get(S).enabled, false);
+  }
+});
+
+test('dec23 w7 A2: malformed queued events are removed and the valid one is delivered on the first tick', async t => {
+  const event = { type: 'workrelay.session.finished', event_id: 'evt_ok' };
+  const { statePath } = await savedState(t, { [S]: { outbox: [null, {}, { event: [] }, 7, { event }] }, [S2]: {} });
+  const h = plainNotifier(statePath);
+  await h.notifier.tick(); await h.notifier.tick();
+  assert.deepEqual(h.sent.map(item => item.event_id), ['evt_ok']);
+  assert.equal(h.notifier.get(S).delivered, 1);
+  assert.deepEqual(h.logs, [repairedLine(1)]);
+  // Without a valid attempt count an event would be retried for good; at most 20 are kept.
+  const many = await savedState(t, { [S]: { outbox: Array.from({ length: 25 }, (_, i) => ({ event: { ...event, event_id: 'evt_' + i }, attempts: i % 2 ? -1 : 'x', next_at: null })) } });
+  plainNotifier(many.statePath);
+  const { outbox } = (await saved(many.statePath)).targets[S];
+  assert.deepEqual([outbox.length, outbox[0].event.event_id, outbox.at(-1).event.event_id], [20, 'evt_5', 'evt_24']);
+  assert.ok(outbox.every(item => item.attempts === 0 && item.next_at === 1_000_000));
+});
+
+test('dec23 w7 A2: a malformed undelivered or deferred event breaks neither status nor a check', async t => {
+  const event = { type: 'workrelay.session.finished', event_id: 'evt_kept', at: new Date(1_000_000).toISOString() };
+  for (const change of [{ undelivered: {}, deferred: 5 }, { undelivered: null, deferred: { type: 'stalled' } }, { undelivered: { event: 'x' }, deferred: { type: 'child_failed', fields: {} } }]) {
+    const { statePath } = await savedState(t, { [S]: change });
+    const h = plainNotifier(statePath);
+    assert.equal(h.notifier.get(S).undelivered, null);
+    await h.notifier.tick(); await h.notifier.tick();
+    assert.deepEqual([h.logs, h.sent], [[repairedLine(1)], []], JSON.stringify(change));
+  }
+  const { statePath } = await savedState(t, { [S]: { undelivered: { event, dropped_at: 9e15, reason: 'http_500' } } });
+  assert.equal(plainNotifier(statePath).notifier.get(S).undelivered.dropped_at, new Date(1_000_000).toISOString());
+});
+
+test('dec23 w7 A3: a startup trim or repair is saved at once, so a restart does not log it again', async t => {
+  let clock = 1_000_000;
+  const now = () => clock++, settings = { max_targets: 3 };
+  const trim = await savedState(t, Object.fromEntries(Array.from({ length: 5 }, (_, i) => [sid(i), {}])), { now });
+  const evicted = 'session notify state merged: targets_evicted=2 max_targets=3';
+  assert.deepEqual(plainNotifier(trim.statePath, { now, settings }).logs, [evicted]);
+  assert.deepEqual(Object.keys((await saved(trim.statePath)).targets).sort(), [sid(2), sid(3), sid(4)]);
+  assert.deepEqual(plainNotifier(trim.statePath, { now, settings }).logs, []);
+  const repair = await savedState(t, { [S]: { expires_at: 9e15 } }, { now });
+  assert.deepEqual(plainNotifier(repair.statePath, { now }).logs, [repairedLine(1)]);
+  // A clean load neither logs nor writes.
+  const identity = async () => { const { ino, mtimeNs } = await fs.stat(repair.statePath, { bigint: true }); return [ino, mtimeNs]; };
+  const before = await identity();
+  assert.deepEqual(plainNotifier(repair.statePath, { now }).logs, []);
+  assert.deepEqual(await identity(), before);
+});
+
+test('dec23 w7 A3: a repair that cannot be saved is logged once as not saved', { skip: process.getuid() === 0 }, async t => {
+  const { dir, statePath } = await savedState(t, { [S]: { expires_at: 9e15 } });
+  await fs.chmod(dir, 0o500);
+  try {
+    const h = plainNotifier(statePath);
+    assert.deepEqual(h.logs, [repairedLine(1), 'session notify state not saved']);
+    assert.equal(h.notifier.get(S).enabled, true);
+  } finally { await fs.chmod(dir, 0o700); }
+});
+
+// `errors`: session -> the error its check throws (none: the check works).
+function failingNotifier(errors) {
+  const logs = [];
+  let clock = 1_000_000;
+  const notifier = createSessionNotifier({ now: () => clock, log: line => logs.push(line), watch: async id => ({ session_id: id, title: 'x', directory: '/work/dd',
+    runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, idle_at: null, running_children: 0, failed_children: [],
+    get pending() { if (errors[id]) throw errors[id]; return []; } }) });
+  for (const id of [S, S2, S3]) notifier.set(id, { url: URL_OK });
+  return { logs, tick: async (times = 1) => { for (let i = 0; i < times; i++) { clock += 30000; await notifier.tick(); } }, advance: ms => { clock += ms; },
+    armed: () => { for (const id of [S, S2, S3]) notifier.armed(id); } };
+}
+const failure = (name, targets, code = 'none') => `session notify check failed: error=${name} code=${code} targets=${targets}`;
+
+test('dec23 w7 A4: a new kind of failure or more failing sessions are logged; a flapping count is not', async () => {
+  const errors = { [S]: new TypeError('hunter2') }, h = failingNotifier(errors);
+  await h.tick(3);
+  const expected = [failure('TypeError', 1)];
+  assert.deepEqual(h.logs, expected);
+  errors[S2] = new RangeError('hunter2'); await h.tick(3);
+  expected.push(failure('RangeError', 2)); assert.deepEqual(h.logs, expected);
+  for (let i = 0; i < 3; i++) { delete errors[S2]; await h.tick(); errors[S2] = new RangeError('x'); await h.tick(); }
+  assert.deepEqual(h.logs, expected, 'a count going 1, 2, 1 is not news');
+  errors[S3] = new TypeError('x'); await h.tick(2);
+  expected.push(failure('TypeError', 3)); assert.deepEqual(h.logs, expected, 'more sessions than before');
+  for (const id of [S, S2, S3]) delete errors[id];
+  await h.tick(); errors[S] = new TypeError('x'); await h.tick(2);
+  expected.push(failure('TypeError', 1)); assert.deepEqual(h.logs, expected, 'logged again after a clean tick');
+});
+
+test('dec23 w7 A4: a lasting failure is logged once a day, and at most 8 kinds are logged on their own', async () => {
+  const errors = { [S]: new TypeError('hunter2') }, h = failingNotifier(errors);
+  await h.tick(2); assert.equal(h.logs.length, 1);
+  h.advance(23 * 3600_000); h.armed(); await h.tick(); assert.equal(h.logs.length, 1);
+  h.advance(3600_000); await h.tick(2);
+  assert.deepEqual(h.logs, [failure('TypeError', 1), failure('TypeError', 1)]);
+  for (let i = 0; i < 12; i++) { errors[S] = Object.assign(Error('x'), { code: 'E_KIND_' + i }); await h.tick(); }
+  assert.equal(h.logs.length, 2 + 7); assert.equal(h.logs.at(-1), failure('Error', 1, 'E_KIND_6'));
+  h.advance(24 * 3600_000); await h.tick(2);
+  assert.equal(h.logs.length, 10); assert.equal(h.logs.at(-1), failure('Error', 1, 'E_KIND_11'));
 });
 
 // Dec 22 wave 5, B2: private JSON helpers.

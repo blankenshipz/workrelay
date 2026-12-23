@@ -1037,7 +1037,8 @@ test('public operator sign-in: the account lock holds, but refused sign-ins use 
   const session = signedIn.cookies.find(cookie => cookie.startsWith('__Host-workrelay-operator=')).split(';')[0];
   const page = { flow: /name="flow" value="([^"]+)"/.exec(signedIn.text)[1], csrf: /name="csrf" value="([^"]+)"/.exec(signedIn.text)[1] };
   // A client that fetches the form first can still lock the account (documented)...
-  for (let i = 0; i < 4; i++) assert.equal((await (await f.open(f.OPERATOR))('wrong password ' + i)).status, 403);
+  // (the correct sign-in above does not count, so it takes five wrong ones).
+  for (let i = 0; i < 5; i++) assert.equal((await (await f.open(f.OPERATOR))('wrong password ' + i)).status, 403);
   assert.equal(f.failures(), 5);
   const spent = f.budget(), submit = await f.open(f.OPERATOR);
   // ...but not extend that by filling the page's budget (120) meanwhile.
@@ -1047,4 +1048,40 @@ test('public operator sign-in: the account lock holds, but refused sign-ins use 
   assert.equal((await f.call(f.OPERATOR, { method: 'POST', cookie: session, fields: page })).status, 200, 'a signed-in operator is unaffected');
   f.db.prepare("UPDATE attempts SET until=1, locked=1 WHERE account='person1'").run(); // 15 minutes later
   assert.equal((await submit(f.password)).status, 200, 'the waiting form signs in once the lock ends');
+});
+
+// Dec 23 wave 7, A1: only wrong passwords count toward the account lock.
+const locked = f => f.db.prepare("SELECT locked FROM attempts WHERE account='person1'").get()?.locked ?? 0;
+
+test('dec23 w7 A1: correct sign-ins never lock the account, on the public page or OAuth login', async t => {
+  const f = await signInFixture(t);
+  for (let i = 0; i < 6; i++) assert.equal((await (await f.open(f.OPERATOR))(f.password)).status, 200, `public ${i}`);
+  assert.equal(f.failures(), 0);
+  for (let i = 0; i < 6; i++) assert.equal((await (await f.open('/interaction/ok' + i))(f.password)).status, 303, `oauth ${i}`);
+  assert.equal(f.failures(), 0);
+});
+
+test('dec23 w7 A1: a correct sign-in gives back only its own attempt; the fifth wrong password still locks', async t => {
+  for (const [path, ok] of [['/operator/permissions', 200], ['/interaction/login', 303]]) {
+    const f = await signInFixture(t);
+    const attempt = async secret => (await (await f.open(path))(secret)).status;
+    for (let i = 0; i < 4; i++) assert.equal(await attempt('wrong ' + i), 403);
+    assert.equal(await attempt(f.password), ok);
+    assert.deepEqual([f.failures(), locked(f)], [4, 0], path);
+    assert.equal(await attempt('wrong again'), 403, 'checked, and sets the lock');
+    assert.equal(await attempt(f.password), 429);
+    assert.equal(f.failures(), 5);
+  }
+});
+
+test('dec23 w7 A1: a password that was never checked is not counted, and a failed refund does not fail the sign-in', async t => {
+  const f = await signInFixture(t);
+  const verify = t.mock.method(argon2, 'verify', async () => null); // as when the verify queue is full
+  for (let i = 0; i < 6; i++) for (const path of [f.OPERATOR, '/interaction/full' + i]) assert.equal((await (await f.open(path))(f.password)).status, 503);
+  assert.equal(verify.mock.callCount(), 12); assert.equal(f.failures(), 0);
+  verify.mock.restore();
+  f.db.exec("CREATE TRIGGER keep_attempts BEFORE DELETE ON attempts BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  assert.equal((await (await f.open(f.OPERATOR))(f.password)).status, 200);
+  assert.equal(f.failures(), 1);
+  assert.equal((await (await f.open('/interaction/next'))('wrong')).status, 403, 'no transaction is left open');
 });
