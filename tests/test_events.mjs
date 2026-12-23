@@ -199,9 +199,9 @@ test('DNS rebinding revalidated on each attempt; redirects/oversized response/ti
   await rebound('https://receiver.example/', wire);
   await assert.rejects(rebound('https://receiver.example/', wire));
   assert.equal(calls, 1);
-  for (const opts of [{ status: 302 }, { body: 'x'.repeat(8193) }]) {
+  for (const [opts, reason, status] of [[{ status: 302 }, 'redirect'], [{ body: 'x'.repeat(8193) }, 'response_too_large', 200], [{ status: 503, body: 'x'.repeat(8193) }, 'response_too_large', 503]]) {
     const transport = createPinnedWebhookTransport({ resolve: async () => [{ address: '8.8.8.8', family: 4 }], request: fakeRequest(opts) });
-    await assert.rejects(transport('https://receiver.example/', wire));
+    await assert.rejects(transport('https://receiver.example/', wire), e => e.data.reason === reason && e.status === status);
   }
   await assert.rejects(rebound('https://receiver.example/', { ...wire, body: 'x'.repeat(262145) }), e => e.data.reason === 'payload_too_large');
   let finishDNS;

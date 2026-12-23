@@ -215,7 +215,7 @@ export function createPinnedWebhookTransport({ resolve = createCallbackResolver(
             lookup: (_hostname, options, cb) => options?.all ? cb(null, [pinned]) : cb(null, pinned.address, pinned.family), headers }, res => {
             if (res.statusCode >= 300 && res.statusCode < 400) { res.destroy(); reject(failure('redirect')); return; }
             const chunks = []; let size = 0;
-            res.on('data', chunk => { size += chunk.length; if (size > maxResponseBytes) { res.destroy(); reject(failure('response_too_large')); } else chunks.push(chunk); });
+            res.on('data', chunk => { size += chunk.length; if (size > maxResponseBytes) { res.destroy(); reject(Object.assign(failure('response_too_large'), { status: res.statusCode })); } else chunks.push(chunk); });
             phase = 'response';
             res.on('error', cause => reject(networkFailure(cause)));
             res.on('end', () => accept({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));

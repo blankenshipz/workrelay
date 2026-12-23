@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
   TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
-import { createOperatorAlert } from '../src/workrelay/permission_notify.mjs';
+import { createOperatorAlert, deliverWithRetry } from '../src/workrelay/permission_notify.mjs';
 import { validateConfig } from '../src/workrelay/mcp.mjs';
 
 const DAY = 86400;
@@ -274,6 +274,53 @@ test('operator alert webhook: a lost alert writes one line without URL or body',
   const busy = webhookAlert([500, 502, 503]);
   assert.equal((await busy.alert(EXPIRING))[0].reason, 'http_503');
   assert.equal(busy.lines.length, 1);
+});
+
+// A failure as the pinned default-target transport throws it.
+const transportError = (reason, status) => Object.assign(new Error(`rejected ${HOOK}`), { code: -32015, data: { reason }, ...(status ? { status } : {}) });
+async function deliverAll(answers) {
+  const lines = []; let sends = 0;
+  const outcome = await deliverWithRetry({ type: 'workrelay.oauth.expiring', channel: 'target:ops', log: line => lines.push(line), sleep: async () => {},
+    send: async () => { const answer = answers[Math.min(sends++, answers.length - 1)]; if (answer instanceof Error) throw answer; return answer; } });
+  return { outcome, lines, sends };
+}
+const lostLine = (reason, attempts) => [`operator alert not delivered: type=workrelay.oauth.expiring channel=target:ops reason=${reason} attempts=${attempts}`];
+
+test('operator alert: permanent transport failures are final and keep their own reason', async () => {
+  for (const reason of ['redirect', 'non_public_address', 'payload_too_large', 'invalid_url', 'response_too_large']) {
+    const { outcome, lines, sends } = await deliverAll([transportError(reason)]);
+    assert.equal(sends, 1, `${reason} is not retried`);
+    assert.deepEqual(outcome, { channel: 'target:ops', outcome: 'failed', reason, attempts: 1 });
+    assert.deepEqual(lines, lostLine(reason, 1));
+  }
+  // A reason that is not a plain code is never logged as is.
+  for (const reason of [HOOK, 'a\nb', { url: HOOK }]) assert.deepEqual((await deliverAll([transportError(reason)])).lines, lostLine('other', 1));
+});
+
+test('operator alert: transport network errors and timeouts are retried', async () => {
+  for (const [reason, logged] of [['network_error', 'network'], ['timeout', 'timeout'], [undefined, 'network']]) {
+    assert.deepEqual((await deliverAll([transportError(reason), 200])).outcome, { channel: 'target:ops', outcome: 'delivered', attempts: 2 });
+    assert.deepEqual((await deliverAll([transportError(reason)])).lines, lostLine(logged, 3));
+  }
+});
+
+test('operator alert: after an oversized response the status decides', async () => {
+  const accepted = await deliverAll([transportError('response_too_large', 200)]);
+  assert.deepEqual(accepted, { outcome: { channel: 'target:ops', outcome: 'delivered', attempts: 1 }, lines: [], sends: 1 });
+  assert.deepEqual((await deliverAll([transportError('response_too_large', 400)])).lines, lostLine('http_400', 1));
+  assert.equal((await deliverAll([transportError('response_too_large', 503), 200])).outcome.attempts, 2);
+});
+
+test('operator alert webhook: a redirect is not followed and not retried', async t => {
+  const paths = [];
+  const server = createServer((req, res) => { paths.push(req.url); res.writeHead(302, { location: '/elsewhere' }).end(); });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const lines = [];
+  const alert = createOperatorAlert({ webhookUrl: `http://127.0.0.1:${server.address().port}/hook`, log: line => lines.push(line), sleep: async () => {} });
+  assert.deepEqual(await alert(EXPIRING), [{ channel: 'webhook', outcome: 'failed', reason: 'http_302', attempts: 1 }]);
+  assert.deepEqual(paths, ['/hook']);
+  assert.equal(lines.length, 1);
 });
 
 test('operator alert command: one attempt, outcome from its exit', async () => {

@@ -80,19 +80,38 @@ function logUndelivered(log, type, { channel, reason, attempts }) {
   try { log?.(`operator alert not delivered: type=${type} channel=${channel} reason=${reason} attempts=${attempts}`); } catch { /* ignored */ }
 }
 
+// Why an attempt threw. The pinned transport names its failures in
+// error.data.reason: only network_error and timeout may pass on another try;
+// redirect, non_public_address, payload_too_large and the rest will not. An
+// error without a reason (fetch) counts as a network error. A reason that is
+// not a plain code never reaches the log.
+function thrownFailure(error) {
+  const reason = error?.data?.reason;
+  if (reason === undefined || reason === null || reason === 'network_error') return { reason: 'network', retry: true };
+  return { reason: typeof reason === 'string' && /^[a-z][a-z_]{0,39}$/.test(reason) ? reason : 'other', retry: reason === 'timeout' };
+}
+
 // Sends one alert over an HTTP channel. `send` makes one attempt and resolves to
-// the response status; anything but a number counts as delivered. A thrown
-// error, 408, 429 or 5xx is tried again after each delay. Never rejects:
+// the response status; anything but a number counts as delivered. A network
+// error, timeout, 408, 429 or 5xx is tried again after each delay; any other
+// failure is final. response_too_large means the receiver answered, so the
+// status it answered with decides (2xx is delivered); if that is unknown the
+// failure is final, because the alert may have arrived. Never rejects:
 // { channel, outcome: 'delivered' | 'failed', reason?, attempts }.
 export async function deliverWithRetry({ type, channel, send, log, retryDelaysMs = ALERT_RETRY_DELAYS_MS, sleep = unrefSleep }) {
   for (let attempts = 1; ; attempts++) {
-    let reason = 'network', retry = true;
+    let reason, retry;
     try {
-      const status = await send();
+      let status;
+      try { status = await send(); }
+      catch (error) {
+        if (error?.data?.reason !== 'response_too_large' || typeof error.status !== 'number') throw error;
+        status = error.status;
+      }
       if (typeof status !== 'number' || status >= 200 && status < 300) return { channel, outcome: 'delivered', attempts };
       reason = `http_${status}`;
       retry = status === 408 || status === 429 || status >= 500;
-    } catch { /* network */ }
+    } catch (error) { ({ reason, retry } = thrownFailure(error)); }
     if (retry && attempts <= retryDelaysMs.length) {
       try { await sleep(retryDelaysMs[attempts - 1]); continue; } catch { /* no way to wait: give up */ }
     }
@@ -135,8 +154,10 @@ export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fe
       return await Promise.all([
         ...(command ? [runAlertCommand({ type, command, payload, spawnImpl, log })] : []),
         ...(webhookUrl ? [deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
+          // 'manual' does not follow a redirect either, but reports it as its
+          // 3xx status (final); 'error' would look like a network error.
           const response = await fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
-            redirect: 'error', signal: AbortSignal.timeout(5000) });
+            redirect: 'manual', signal: AbortSignal.timeout(5000) });
           try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch { /* the status is what counts */ }
           return response?.status;
         } })] : []),
