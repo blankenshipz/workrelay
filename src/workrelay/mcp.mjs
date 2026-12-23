@@ -1102,7 +1102,7 @@ export function createGateway(rawConfig, options = {}) {
     } catch { return false; }
   };
   const events = config.events_enabled === true ? createEventsService({ statePath: config.events_state_path,
-    principal: config.principal, authorize: authorized,
+    principal: config.principal, authorize: authorized, log: logLine,
     ...(config.managed_supervisor_file ? { observeManaged: (filter, cursor) => managedReader('events', { ...filter, ...(cursor ? { cursor } : {}), limit: 10 }, managedClaims) } : {}),
     ...(options.eventTransport ? { transport: options.eventTransport } : {}),
     ...(options.eventLockTimeoutMs ? { lockTimeoutMs: options.eventLockTimeoutMs } : {}) }) : null;

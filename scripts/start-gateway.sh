@@ -9,9 +9,10 @@
 #   WORKRELAY_SRC           workrelay checkout (default: $WORKRELAY_ROOT/workrelay)
 #   WORKRELAY_STATE_DIR     bridge state dir (default: $WORKRELAY_ROOT/workrelay-state)
 #   WORKRELAY_GATEWAY_PORT  gateway port (default 49380; must match mcp.json "port")
-#   WORKRELAY_START_WAIT    seconds to wait for the port after start (default 15; a cold boot is slow)
+#   WORKRELAY_START_WAIT    seconds to wait for the port after start (1 to 3600, default 15; a cold boot is slow)
 #   WORKRELAY_NODE          node binary, or a shell script that runs it with the same arguments (default: node on PATH)
-#   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (default WORKRELAY_START_WAIT + 10)
+#   WORKRELAY_START_LOCK_WAIT  seconds to wait for a concurrent start (0 to 3610, default WORKRELAY_START_WAIT + 10)
+#                           Both are whole numbers; anything else means the default, with one warning.
 #   WORKRELAY_REPAIR_MODES  1: before the mode check, remove group/other access (chmod go-rwx) from
 #                           our own private directories and files, logging each path. Tighten only:
 #                           never adds a permission, never chowns, never touches a symlink or a path behind one
@@ -30,7 +31,7 @@ SRC=${WORKRELAY_SRC:-$ROOT/workrelay}
 STATE=${WORKRELAY_STATE_DIR:-$ROOT/workrelay-state}
 PORT=${WORKRELAY_GATEWAY_PORT:-49380}
 WAIT=${WORKRELAY_START_WAIT:-15}
-LOCK_WAIT=${WORKRELAY_START_LOCK_WAIT:-$((WAIT + 10))}
+LOCK_WAIT=${WORKRELAY_START_LOCK_WAIT:-}
 NODE=${WORKRELAY_NODE:-node}
 CONFIG=$G/mcp.json
 PIDFILE=$G/gateway.pid
@@ -39,6 +40,16 @@ LOCKFILE=$G/start-gateway.lock
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) start-gateway: $*" >> "$LOG" 2>/dev/null; }
+
+# Invalid waits mean the default; the rejected value is never printed.
+IGNORED=
+[[ "$WAIT" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$WAIT" -le 3600 ] || { WAIT=15; IGNORED=" WORKRELAY_START_WAIT=15"; }
+[ -n "$LOCK_WAIT" ] || LOCK_WAIT=$((WAIT + 10))
+[[ "$LOCK_WAIT" =~ ^(0|[1-9][0-9]{0,3})$ ]] && [ "$LOCK_WAIT" -le 3610 ] || {
+  LOCK_WAIT=$((WAIT + 10)); IGNORED="$IGNORED WORKRELAY_START_LOCK_WAIT=$LOCK_WAIT"; }
+if [ -n "$IGNORED" ]; then
+  echo "WARNING: invalid setting ignored, using:$IGNORED" >&2; log "invalid setting ignored, using:$IGNORED"
+fi
 
 PRIVATE_DIRS=("$ROOT" "$G" "$G/issuer" "$G/secrets" "$G/managed" "$STATE")
 

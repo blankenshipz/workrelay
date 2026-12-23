@@ -280,7 +280,7 @@ for (const definition of definitions.filter(d => sessionName(d.name))) {
  * success. Native HTTPS attempts end within 10s; injected transports must also bound
  * attempts. A batch can hold the lock longer, so pending errors require a stop retry.
  */
-export function createEventsService({ statePath, principal, authorize, observeManaged, transport = createPinnedWebhookTransport(), now = Date.now, ttlMs = 3600000, maxTtlMs = 86400000, verificationTtlMs = 300000, rotationMs = 300000, maxAttempts = 6, batchSize = 16, lockTimeoutMs = 30000 } = {}) {
+export function createEventsService({ statePath, principal, authorize, observeManaged, transport = createPinnedWebhookTransport(), now = Date.now, ttlMs = 3600000, maxTtlMs = 86400000, verificationTtlMs = 300000, rotationMs = 300000, maxAttempts = 6, batchSize = 16, lockTimeoutMs = 30000, log = () => {} } = {}) {
   requireValue(typeof principal === 'string' && principal.length > 0 && principal.length <= 512 && typeof authorize === 'function' && typeof statePath === 'string', 'missing_authenticated_context');
   requireValue(Number.isSafeInteger(ttlMs) && ttlMs > 0 && Number.isSafeInteger(maxTtlMs) && maxTtlMs >= ttlMs && maxTtlMs <= 604800000 && verificationTtlMs > 0 && maxAttempts >= 1 && maxAttempts <= 20 && Number.isInteger(batchSize) && batchSize >= 1 && batchSize <= 64, 'invalid_configuration');
   const path = resolvePath(statePath);
@@ -328,6 +328,13 @@ export function createEventsService({ statePath, principal, authorize, observeMa
       }
       throw error;
     }
+  }
+  // One line per reason, repeated at most daily. Never an ID or upstream text.
+  const skipLogged = new Map();
+  function skipped(reason) {
+    if (skipLogged.get(reason) > now() - 86400000) return;
+    skipLogged.set(reason, now());
+    try { log(`managed events: skipped reason=${reason}`); } catch { /* ignored */ }
   }
   function managedFilter(filter) {
     requireValue(filter && /^srv_[a-f0-9]{64}$/.test(filter.server_id) && Object.keys(filter).every(k => ['server_id', 'session_id'].includes(k)) && (filter.session_id === undefined || sessionId(filter.session_id)), 'invalid_managed_filter');
@@ -537,7 +544,7 @@ export function createEventsService({ statePath, principal, authorize, observeMa
           if (!await allowed(principal, sub.task, sub.name, sub.filter)) continue;
           sub.nativeEvents ??= {}; const previous = sub.nativeEvents[session_id];
           if (previous?.last?.created > created || previous?.last?.event_id === event_id) continue;
-          requireValue(previous || Object.keys(sub.nativeEvents).length < 1000, 'observation_limit');
+          if (!previous && Object.keys(sub.nativeEvents).length >= 1000) { skipped('native_event_limit'); continue; }
           const marker = { event_id, kind, created };
           sub.nativeEvents[session_id] = { last: marker, terminal: kind === 'session.execution.started' ? previous?.terminal ?? null : marker };
         }
@@ -556,11 +563,11 @@ export function createEventsService({ statePath, principal, authorize, observeMa
           if (sub.managedPending) continue;
           if (sub.expires <= now() || !await allowed(principal, sub.task, sub.name, sub.filter)) { drop(state, sub.id); continue; }
           if (pages++ >= 8 || state.queue.length > MAX_QUEUE - 10) { state.managedScanOffset = (offset + index) % subscriptions.length; break; }
-          let page; try { page = await observeManaged(sub.filter, sub.scanCursor); } catch { continue; }
-          requireValue(page?.server_id === sub.filter.server_id && Array.isArray(page.items) && page.items.length <= 10 && (page.next_cursor === null || typeof page.next_cursor === 'string' && page.next_cursor.length <= 4096 && page.next_cursor !== sub.scanCursor), 'invalid_observation');
+          let page; try { page = await observeManaged(sub.filter, sub.scanCursor); } catch { sub.scanCursor = null; continue; } // the saved position may be what failed
+          // Checked as a whole first, so an invalid page is never partly applied.
+          try { validatePage(page, sub.filter, sub.scanCursor); } catch { sub.scanCursor = null; skipped('invalid_observation'); continue; }
           if (!await allowed(principal, sub.task, sub.name, sub.filter)) { drop(state, sub.id); continue; }
           for (const item of page.items) {
-            requireValue(sessionId(item.session_id) && (!sub.filter.session_id || item.session_id === sub.filter.session_id) && ['succeeded', 'failed', 'interrupted', 'needs_input', 'unknown', 'running', 'retrying', 'idle'].includes(item.state) && Array.isArray(item.decisions) && item.decisions.length <= 1000 && item.decisions.every(id => /^per[A-Za-z0-9_-]{1,160}$/.test(id)), 'invalid_observation');
             // A live native permission gate wins over a previous turn's outcome.
             // This changes neither permission policy nor any approval decision.
             const observed = { ...item, state: item.decisions.length ? 'needs_input' : item.state };
@@ -568,7 +575,7 @@ export function createEventsService({ statePath, principal, authorize, observeMa
             const fingerprint = createHash('sha256').update(JSON.stringify([observed.state, observed.state === 'needs_input' ? [...observed.decisions].sort() : [], native?.event_id ?? null])).digest('hex');
             const previous = sub.observations[item.session_id];
             if (previous?.fingerprint === fingerprint) continue;
-            requireValue(previous || Object.values(state.subscriptions).reduce((sum, subscription) => sum + Object.keys(subscription.observations ?? {}).length, 0) < 8192, 'observation_limit');
+            if (!previous && Object.values(state.subscriptions).reduce((sum, subscription) => sum + Object.keys(subscription.observations ?? {}).length, 0) >= 8192) { skipped('observation_limit'); continue; }
             const generation = (previous?.generation ?? 0) + 1;
             const terminal = ['succeeded', 'failed', 'interrupted'].includes(observed.state);
             const nativeState = { 'session.execution.succeeded': 'succeeded', 'session.execution.failed': 'failed', 'session.execution.interrupted': 'interrupted' }[native?.kind];

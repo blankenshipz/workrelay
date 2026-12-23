@@ -100,6 +100,62 @@ test('terminal snapshots are baselines; only observed change or fresh scoped nat
   await events.noteNativeEvent(native); await events.pollManaged(); await events.deliverDue(); assert.equal(calls.filter(e => e.eventId).length, 1);
 });
 
+test('an invalid page for one subscription does not stop events for another', async t => {
+  const dir = await directory(t), server = 'srv_' + '1'.repeat(64), calls = [], logs = []; let state = 'unknown';
+  const events = createEventsService({ statePath: join(dir, 'invalid.json'), principal: 'alice', authorize: async () => true, transport: callback(calls), log: line => logs.push(line),
+    observeManaged: async filter => ({ server_id: server, items: [{ session_id: filter.session_id, state: filter.session_id === 'ses_bad' ? 'SECRET' : state, decisions: [] }], next_cursor: null }) });
+  await events.subscribe(subscription(server, 'session.failed', 'ses_bad')); await events.subscribe(subscription(server, 'session.failed', 'ses_good'));
+  await events.pollManaged(); state = 'failed'; await events.pollManaged(); await events.pollManaged(); await events.deliverDue();
+  assert.deepEqual(calls.filter(e => e.eventId).map(e => e.data.session_id), ['ses_good']);
+  assert.deepEqual(logs, ['managed events: skipped reason=invalid_observation']);
+});
+
+test('a partly invalid page is not applied at all', async t => {
+  const dir = await directory(t), server = 'srv_' + '2'.repeat(64), statePath = join(dir, 'partial.json'), logs = [];
+  let items = [{ session_id: session, state: 'unknown', decisions: [] }];
+  const events = createEventsService({ statePath, principal: 'alice', authorize: async () => true, transport: callback([]), log: line => logs.push(line),
+    observeManaged: async () => ({ server_id: server, items, next_cursor: null }) });
+  const read = async () => JSON.parse(await fs.readFile(statePath, 'utf8'));
+  const { id } = await events.subscribe(subscription(server, 'session.failed', null)); await events.pollManaged();
+  const before = (await read()).subscriptions[id].observations; assert.deepEqual(Object.keys(before), [session]);
+  items = [{ session_id: session, state: 'failed', decisions: [] }, { session_id: 'ses_other', state: 'failed', decisions: ['not a permission'] }];
+  await events.pollManaged();
+  const after = await read(); assert.deepEqual(after.subscriptions[id].observations, before); assert.deepEqual(after.queue, []);
+  assert.deepEqual(logs, ['managed events: skipped reason=invalid_observation']);
+});
+
+test('observation and native marker limits skip only what does not fit', async t => {
+  const dir = await directory(t), server = 'srv_' + '3'.repeat(64), statePath = join(dir, 'limits.json'), calls = [], logs = []; let state = 'unknown', extra = [];
+  const events = createEventsService({ statePath, principal: 'alice', authorize: async () => true, transport: callback(calls), log: line => logs.push(line),
+    observeManaged: async filter => ({ server_id: server, items: filter.session_id ? [{ session_id: filter.session_id, state, decisions: [] }] : extra, next_cursor: null }) });
+  const read = async () => JSON.parse(await fs.readFile(statePath, 'utf8'));
+  const wide = (await events.subscribe(subscription(server, 'session.failed', null))).id, good = (await events.subscribe(subscription(server, 'session.failed', 'ses_good'))).id;
+  await events.pollManaged();
+  const full = await read(); assert.deepEqual(Object.keys(full.subscriptions[good].observations), ['ses_good']);
+  for (let i = 0; i < 8191; i++) full.subscriptions[wide].observations[`ses_old_${i}`] = { fingerprint: 'f'.repeat(64), generation: 1, lastTerminal: null, terminalEventId: null };
+  const created = Date.now();
+  for (let i = 0; i < 1000; i++) { const marker = { event_id: `evt_old_${i}`, kind: 'session.execution.started', created }; full.subscriptions[wide].nativeEvents[`ses_old_${i}`] = { last: marker, terminal: null }; }
+  await fs.writeFile(statePath, JSON.stringify(full)); assert.equal((await fs.stat(statePath)).mode & 0o777, 0o600);
+  extra = [{ session_id: 'ses_new', state: 'unknown', decisions: [] }]; state = 'failed';
+  await events.pollManaged(); await events.deliverDue();
+  assert.deepEqual(calls.filter(e => e.eventId).map(e => e.data.session_id), ['ses_good']);
+  assert.equal(Object.keys((await read()).subscriptions[wide].observations).length, 8191);
+  await events.noteNativeEvent({ server_id: server, session_id: 'ses_good', kind: 'session.execution.started', event_id: 'evt_new', created: Date.now() });
+  const { subscriptions } = await read();
+  assert.equal(subscriptions[good].nativeEvents.ses_good.last.event_id, 'evt_new');
+  assert.equal(Object.keys(subscriptions[wide].nativeEvents).length, 1000); assert.equal(subscriptions[wide].nativeEvents.ses_good, undefined);
+  assert.deepEqual(logs, ['managed events: skipped reason=observation_limit', 'managed events: skipped reason=native_event_limit']);
+});
+
+test('a saved scan cursor that is no longer accepted starts the scan over', async t => {
+  const dir = await directory(t), server = 'srv_' + '4'.repeat(64), cursors = [];
+  const events = createEventsService({ statePath: join(dir, 'cursor.json'), principal: 'alice', authorize: async () => true, transport: callback([]),
+    observeManaged: async (_filter, cursor) => { cursors.push(cursor); if (cursor) throw new Error('cursor expired'); return { server_id: server, items: [], next_cursor: 'p2' }; } });
+  await events.subscribe(subscription(server, 'session.failed', null));
+  for (let i = 0; i < 4; i++) await events.pollManaged();
+  assert.deepEqual(cursors, [null, 'p2', null, 'p2']);
+});
+
 test('actual authenticated MCP facade: pinned ChatGPT server/session subscriptions, reconnect dedup and authority revoke', { timeout: 30000 }, async t => {
   const dir = await directory(t), { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwk = { ...await exportJWK(publicKey), kid: 'fixture', alg: 'RS256', use: 'sig' }; let outcome, permissions = ['per_pending'], idle = true;

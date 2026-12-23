@@ -157,6 +157,16 @@ class GatewayScripts(unittest.TestCase):
     def test_default_start_wait_is_15_seconds(self):
         self.assertIn('WAIT=${WORKRELAY_START_WAIT:-15}', START.read_text())
 
+    def test_invalid_start_waits_mean_the_default(self):
+        r = self.start(WORKRELAY_START_WAIT='15s', WORKRELAY_START_LOCK_WAIT='5s')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(listening(self.port))
+        warning = 'invalid setting ignored, using: WORKRELAY_START_WAIT=15 WORKRELAY_START_LOCK_WAIT=25\n'
+        self.assertEqual(r.stderr, f'WARNING: {warning}')  # all of it, so no rejected value
+        log = (self.g / 'gateway.log').read_text()
+        self.assertEqual(log.count(warning), 1, log)
+        self.assertNotIn('5s', log)
+
     def loosen(self):
         """The modes a restore leaves behind."""
         issuer = self.g / 'issuer'
@@ -619,36 +629,81 @@ class GatewayScripts(unittest.TestCase):
         start.chmod(0o700)
         loops = []
         try:
-            for i, value in enumerate(('1s', 'abc', '0', '08', '86401')):
+            both = 'WORKRELAY_SUPERVISE_INTERVAL=60 WORKRELAY_SUPERVISE_BACKOFF_MAX=600'
+            cases = [(value, '2s', both, 60) for value in ('1s', 'abc', '0', '08', '86401')] + [
+                ('86400', '2s', 'WORKRELAY_SUPERVISE_BACKOFF_MAX=600', 86400),  # the upper limit is valid
+                ('1s', '86400', 'WORKRELAY_SUPERVISE_INTERVAL=60', 60)]
+            for i, (value, backoff, ignored, interval) in enumerate(cases):
                 g = self.tmp / f'gateway-{i}'
                 g.mkdir(mode=0o700)
-                loops.append((value, g / 'supervise.log', subprocess.Popen(
+                loops.append(((value, backoff), ignored, interval, g / 'supervise.log', subprocess.Popen(
                     ['bash', str(SUPERVISE)], start_new_session=True, text=True, stderr=subprocess.PIPE,
                     env={**self.env, 'WORKRELAY_GATEWAY_DIR': str(g), 'WORKRELAY_START_SCRIPT': str(start),
-                         'WORKRELAY_SUPERVISE_INTERVAL': value, 'WORKRELAY_SUPERVISE_BACKOFF_MAX': '2s'})))
+                         'WORKRELAY_SUPERVISE_INTERVAL': value, 'WORKRELAY_SUPERVISE_BACKOFF_MAX': backoff})))
             deadline = time.monotonic() + 60
-            for value, log, proc in loops:
+            for _, _, interval, log, proc in loops:
                 while time.monotonic() < deadline and proc.poll() is None and not (
-                        log.exists() and 'next attempt in 60s' in log.read_text()):
+                        log.exists() and f'next attempt in {interval}s' in log.read_text()):
                     time.sleep(0.1)
             time.sleep(0.5)  # a loop that cannot sleep would exit or log again by now
-            for value, log, proc in loops:
+            for value, ignored, interval, log, proc in loops:
                 with self.subTest(value=value):
                     self.assertIsNone(proc.poll(), 'still supervising')
                     # The whole log, so the rejected value is nowhere in it.
                     self.assertEqual([line.split(' ', 1)[1].rstrip() for line in log.read_text().splitlines()], [
-                        'invalid setting ignored, using: WORKRELAY_SUPERVISE_INTERVAL=60 WORKRELAY_SUPERVISE_BACKOFF_MAX=600',
-                        f'supervisor started interval=60s port={self.port}',
+                        f'invalid setting ignored, using: {ignored}',
+                        f'supervisor started interval={interval}s port={self.port}',
                         'restart reason=not_running result=failed exit=4:',
-                        'next attempt in 60s'])
+                        f'next attempt in {interval}s'])
         finally:
-            for _, _, proc in loops:
+            for *_, proc in loops:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass  # it had exited, which the assertions report
-            errors = [(value, proc.communicate()[1]) for value, _, proc in loops]
-        self.assertEqual(errors, [(value, '') for value, _, _ in loops])
+            errors = [(value, proc.communicate()[1]) for value, *_, proc in loops]
+        self.assertEqual(errors, [(value, '') for value, *_ in loops])
+
+    def test_supervise_once_ignores_invalid_loop_settings(self):
+        self.assertEqual(self.start().returncode, 0)
+        r = self.supervise('--once', WORKRELAY_SUPERVISE_INTERVAL='1s', WORKRELAY_SUPERVISE_BACKOFF_MAX='2s',
+                           WORKRELAY_SUPERVISE_DEAF_CHECKS='abc')
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertFalse((self.g / 'supervise.log').exists())
+
+    def test_supervise_invalid_deaf_checks_do_not_restart_at_the_first_failed_check(self):
+        start = self.tmp / 'stub-start.sh'
+        start.write_text('#!/bin/sh\nexit 0\n')
+        start.chmod(0o700)
+        log = self.g / 'supervise.log'
+        proc = None
+        deaf = subprocess.Popen(['node', str(self.root / 'workrelay/src/workrelay/mcp.mjs'), str(self.g / 'mcp.json')],
+                                env={**self.env, 'FAKE_MODE': 'deaf'})
+        try:
+            (self.g / 'gateway.pid').write_text(f'{deaf.pid}\n')
+            proc = subprocess.Popen(['bash', str(SUPERVISE)], start_new_session=True,
+                                    env={**self.env, 'WORKRELAY_START_SCRIPT': str(start),
+                                         'WORKRELAY_SUPERVISE_INTERVAL': '3', 'WORKRELAY_SUPERVISE_DEAF_CHECKS': 'abc'})
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and not (log.exists() and 'restart reason=' in log.read_text()):
+                deaf.poll()  # reap it at once: a zombie would delay the restart line by itself
+                time.sleep(0.1)
+        finally:
+            if proc:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            deaf.kill()
+            deaf.wait()
+            (self.g / 'gateway.pid').write_text('')  # reaped: tearDown must not signal that pid
+        lines = log.read_text().splitlines()
+        self.assertIn('invalid setting ignored, using: WORKRELAY_SUPERVISE_DEAF_CHECKS=2', lines[0])
+        self.assertNotIn('abc', log.read_text())
+
+        def at(text):
+            line = next((entry for entry in lines if text in entry), None)
+            self.assertIsNotNone(line, lines)
+            return time.mktime(time.strptime(line.split(' ', 1)[0], '%Y-%m-%dT%H:%M:%SZ'))
+        self.assertGreaterEqual(at('restart reason=not_listening') - at('supervisor started'), 2, lines)
 
 
 if __name__ == '__main__':

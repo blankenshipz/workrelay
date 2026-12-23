@@ -17,10 +17,14 @@ enables or runs either script for you.
 | `WORKRELAY_SRC` | `$WORKRELAY_ROOT/workrelay` |
 | `WORKRELAY_STATE_DIR` | `$WORKRELAY_ROOT/workrelay-state` |
 | `WORKRELAY_GATEWAY_PORT` | `49380` (must match `port` in `mcp.json`) |
-| `WORKRELAY_START_WAIT` | `15` seconds (a cold boot is slow) |
+| `WORKRELAY_START_WAIT` | `15` seconds (a cold boot is slow); a whole number from 1 to 3600 |
 | `WORKRELAY_NODE` | `node`; may be a shell script that runs node with the same arguments |
-| `WORKRELAY_START_LOCK_WAIT` | `WORKRELAY_START_WAIT` + 10 seconds |
+| `WORKRELAY_START_LOCK_WAIT` | `WORKRELAY_START_WAIT` + 10 seconds; a whole number from 0 (do not wait) to 3610 |
 | `WORKRELAY_REPAIR_MODES` | unset; `1` repairs private modes first (see below) |
+
+Any other value for the two waits means the default. The script then writes one
+`invalid setting ignored, using: <setting>=<default> ...` warning to stderr and
+`gateway.log`, without the rejected value.
 
 What it checks:
 
@@ -70,14 +74,15 @@ Every `WORKRELAY_SUPERVISE_INTERVAL` seconds (default 60) it checks that
 `gateway.pid` is the gateway (same `/proc` check) and that the port accepts
 connections. If not, it runs `start-gateway.sh` (`WORKRELAY_START_SCRIPT`,
 default `<gateway>/start-gateway.sh`). A gateway that is alive but not
-listening on two checks in a row is stopped (as on a start timeout) and
-restarted. While starts keep
+listening is stopped (as on a start timeout) and restarted after
+`WORKRELAY_SUPERVISE_DEAF_CHECKS` failed port checks in a row (default 2, always
+1 with `--once`). While starts keep
 failing the wait doubles up to `WORKRELAY_SUPERVISE_BACKOFF_MAX` (default 600 s).
-Both settings are whole seconds from 1 to 86400, without a unit. Anything else
+All three settings are whole numbers from 1 to 86400, without a unit. Anything else
 (such as `60s`, `0` or `08`) means the default, and the supervisor writes one
 `invalid setting ignored, using: <setting>=<default> ...` line to
-`supervise.log` at start, without the rejected value (`--once` uses neither
-setting and logs nothing about them).
+`supervise.log` at start, without the rejected value (`--once` uses none
+of them and logs nothing about them).
 Each restart writes one timestamped `restart reason=<not_running|not_listening>
 result=<ok|failed ...>` line to `<gateway>/supervise.log`. Optionally,
 `WORKRELAY_SUPERVISE_ALERT=/path/to/command` is run with a one-line message

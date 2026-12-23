@@ -3,10 +3,11 @@
 # (default 60) check that gateway.pid names a live mcp.mjs for our config and
 # that 127.0.0.1:<port> accepts connections; otherwise run start-gateway.sh,
 # with exponential backoff (WORKRELAY_SUPERVISE_BACKOFF_MAX, default 600 s)
-# while starts keep failing. Both are whole seconds from 1 to 86400; anything
-# else means the default and is logged once, without the rejected value.
-# A live gateway that stops listening is given one more interval, then stopped
-# and restarted. Every restart is logged to $WORKRELAY_GATEWAY_DIR/supervise.log
+# while starts keep failing. A live gateway that stops listening is stopped and
+# restarted after WORKRELAY_SUPERVISE_DEAF_CHECKS failed port checks in a row
+# (default 2, so it gets one more interval; always 1 with --once). All three are
+# whole numbers from 1 to 86400; anything else means the default and is logged
+# once, without the rejected value. Every restart is logged to $WORKRELAY_GATEWAY_DIR/supervise.log
 # (timestamped, no config contents).
 # Optional WORKRELAY_SUPERVISE_ALERT: a command run (no shell) with the event
 # text as its single argument when the state changes: the gateway was restarted,
@@ -32,16 +33,18 @@ START=${WORKRELAY_START_SCRIPT:-$G/start-gateway.sh}
 NODE=${WORKRELAY_NODE:-node}
 INTERVAL=${WORKRELAY_SUPERVISE_INTERVAL:-60}
 BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
+DEAF_CHECKS=${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
 ALERT_TIMEOUT=${WORKRELAY_SUPERVISE_ALERT_TIMEOUT:-30}
 [[ "$ALERT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$ALERT_TIMEOUT" -le 300 ] || ALERT_TIMEOUT=30
 INVALID=
-seconds() {  # $1 variable name, $2 default: a whole number from 1 to 86400, else the default
+whole() {  # $1 variable name, $2 default: a whole number from 1 to 86400, else the default
   [[ "${!1}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${!1}" -le 86400 ] && return 0
   INVALID="$INVALID WORKRELAY_SUPERVISE_$1=$2"; printf -v "$1" %s "$2"
 }
-seconds INTERVAL 60
-seconds BACKOFF_MAX 600
+whole INTERVAL 60
+whole BACKOFF_MAX 600
+whole DEAF_CHECKS 2
 TIMEOUT_BIN=$(command -v timeout 2>/dev/null || true)
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
@@ -142,7 +145,7 @@ needs_restart() {
   if ! is_gateway "$pid"; then REASON=not_running; deaf=0; return 0; fi
   if listening; then deaf=0; return 1; fi
   deaf=$((deaf + 1))
-  if [ "$deaf" -lt "${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}" ]; then return 1; fi
+  if [ "$deaf" -lt "$DEAF_CHECKS" ]; then return 1; fi
   REASON="not_listening pid=$pid"; stop_gateway "$pid"
   deaf=0; return 0
 }
@@ -161,7 +164,7 @@ restart() {  # $1 reason
 }
 
 if [ "${1:-}" = "--once" ]; then
-  WORKRELAY_SUPERVISE_DEAF_CHECKS=1
+  DEAF_CHECKS=1
   needs_restart || { healthy; exit 0; }
   restart "$REASON"; exit $?
 fi
