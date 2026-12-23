@@ -600,6 +600,26 @@ test('M4: undelivered important events are kept, exposed, logged and re-sent aft
   assert.equal(k.sent.at(-1).event.type, 'workrelay.session.finished'); assert.equal(k.notifier.get(S).undelivered, null);
 });
 
+test('an event that cannot be built is dropped once as build_failed, not retried', async t => {
+  const dir = await privateDir(t);
+  const statePath = join(dir, 'state.json'), dropLogPath = join(dir, 'drops.jsonl');
+  // A stored secret that is not a string makes signing throw.
+  notifierWith({ statePath }).notifier.set(S, { url: URL_OK });
+  const state = JSON.parse(await fs.readFile(statePath, 'utf8'));
+  state.targets[S].hmac_secret = 12345;
+  await fs.writeFile(statePath, JSON.stringify(state), { mode: 0o600 });
+  const h = notifierWith({ statePath, dropLogPath });
+  h.view.pending = [{ permission_id: 'per_1', session_id: C, action: 'shell', resource_preview: ['ls'], resources_omitted: 0, directory: '/w' }];
+  h.view.aggregate_status = 'blocked_on_permission';
+  await h.notifier.tick();
+  for (let i = 0; i < 12; i++) { h.advance(300000); await h.notifier.tick(); }
+  assert.equal(h.sent.length, 0);
+  const status = h.notifier.get(S);
+  assert.equal(status.failed, 1); assert.equal(status.last_delivery.error, 'build_failed'); assert.equal(status.undelivered.reason, 'build_failed');
+  const log = (await fs.readFile(dropLogPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(log.map(entry => [entry.reason, entry.attempts]), [['build_failed', 1]]);
+});
+
 test('M4: a full outbox evicts unimportant events first and keeps an evicted important one', async () => {
   const h = notifierWith({ settings: { min_interval_ms: 30000 }, status: () => 'throw' });
   h.notifier.set(S, { url: URL_OK });

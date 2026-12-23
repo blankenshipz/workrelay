@@ -295,7 +295,27 @@ Because approving a stale request has no useful effect and `always` has broad si
 
 Both fields are optional and follow the `operator_approvals` rules (absolute command path; `https`, or `http` on loopback). When the key is present it replaces the `operator_approvals` command/webhook for alerts only, so an empty object turns that channel off; permission-ask notifications and `session_notify` default targets are unchanged. Without the key, alerts use the `operator_approvals` channel as before.
 
-An alert webhook or default target that fails with a network error, 408, 429 or 5xx is tried again after 5 s and after another 30 s, with the same `event_id`; receivers should de-duplicate on it. Any other status outside 2xx is final. A command runs once. An alert that is lost writes one line to `gateway.log`: `operator alert not delivered: type=<event type> channel=<webhook|command|target:<name>> reason=<network|http_NNN|exit_N|spawn_failed> attempts=<n>`, never the URL, arguments or body. A command ended by a signal shows as `exit_<128 + signal>`. The gateway does not wait for retries when it exits, and a lost alert is not announced again.
+An alert webhook or default target that fails with a network error, a timeout (5 s for the webhook, 10 s for a default target), 408, 429 or 5xx is tried again after 5 s and after another 30 s, with the same `event_id`; receivers should de-duplicate on it. Any other status outside 2xx is final, and so is a certificate failure or an alert that could not be built or sent as a valid request. A redirect is neither followed nor retried: a webhook reports it as `http_3xx` (e.g. `http_302`), a default target as `redirect`. A default target that answers with more than 8 KB has received the alert, so its status decides (2xx is delivered; 408, 429 and 5xx are retried; anything else is final); with no known status it is final as `response_too_large`. A command runs once. An alert that is lost writes one line to `gateway.log`: `operator alert not delivered: type=<event type> channel=<webhook|command|target:<name>> reason=<reason> attempts=<n>`, never the URL, arguments, body or original error text. A command ended by a signal shows as `exit_<128 + signal>`; one that does not report within 11 s has an unknown outcome and writes no line. The gateway does not wait for retries when it exits, and a lost alert is not announced again.
+
+| `reason` | Meaning | Retried |
+|---|---|---|
+| `network` | DNS, connection or other network error | yes |
+| `timeout` | No answer in time | yes |
+| `http_NNN` | The receiver answered with this status | only 408, 429, 5xx |
+| `redirect` | A default target answered with a redirect | no |
+| `non_public_address` | A default target's host resolves to a non-public address | no |
+| `invalid_url` | A default target's URL is not allowed | no |
+| `payload_too_large` | The alert is too large to send to a default target | no |
+| `response_too_large` | More than 8 KB came back and the status is unknown | no |
+| `tls_cert_expired` | The receiver's certificate has expired | no |
+| `tls_cert_name_mismatch` | The certificate is for another host name | no |
+| `tls_cert_self_signed` | The certificate, or one in its chain, is self-signed | no |
+| `tls_cert_untrusted` | The certificate's issuer is unknown, often a missing intermediate | no |
+| `build_failed` | The body or signature for a default target could not be built, e.g. an unusable `hmac_secret` | no |
+| `request_invalid` | The request to a default target was invalid (e.g. a header value), so nothing was sent | no |
+| `exit_N` | The command exited with this status | no |
+| `spawn_failed` | The command could not be started | no |
+| `other` | A failure without a known name | no |
 
 **Human-only approval.** The OAuth caller (the agent) cannot approve permissions: no MCP tool replies to a permission, and the reader used by MCP tools refuses the approval actions. Enable the operator page with:
 
@@ -364,7 +384,7 @@ Optional settings:
 | `default_targets` | none | Optional operator fallback targets (see below). |
 | `permission_park_log` | none | Absolute path of the harness park log, `<harness state dir>/telemetry/permission-park.jsonl`. Needed for `permission_auto_denied` events about harness hard denies and ask timeouts (`ask_hard_denied`, `ask_timeout_denied` lines; the tail is read, never written; shape below). Without it no `permission_auto_denied` event is sent. |
 | `resume_state_file` | `<bridge config state_dir>/resume-after-restart.json` | Absolute path of the bridge's resume state file (read only; must be private). Interrupted children that `resume-interrupted` already resumed are left out of `finished`/`failed` events. When unset, the path is taken from the `state_dir` of `bridge_config` (re-read at most every 5 minutes). |
-| `drop_log` | `<dir of state_file>/session-notify-drops.jsonl` | Owner-only JSON-lines log of every dropped event: `at`, `session_id`, `event`, `event_id`, `important`, `reason` (`http_<status>`, `retries_exhausted`, `outbox_full`, `undelivered_expired`, `target_expired`, or an inert-target reason), `status`, `attempts`, `url_host`. Never a header value, URL path or event body. Rotated to `.1` above 1 MB. |
+| `drop_log` | `<dir of state_file>/session-notify-drops.jsonl` | Owner-only JSON-lines log of every dropped event: `at`, `session_id`, `event`, `event_id`, `important`, `reason` (`http_<status>`, `retries_exhausted`, `outbox_full`, `undelivered_expired`, `target_expired`, `build_failed`, or an inert-target reason), `status`, `attempts`, `url_host`. Never a header value, URL path or event body. Rotated to `.1` above 1 MB. |
 
 `session_notify` requires `managed_supervisor_file`.
 
@@ -514,7 +534,7 @@ Any Standard Webhooks library verifies these headers, for example `new Webhook("
 
 - **Background delivery.** Events are delivered by a background poller and never block or alter a tool call or run. Targets are delivered concurrently, with at most 3 sends per target per poll.
 - **Retries.** 5xx responses, 429 responses and network errors are retried. For the important events (`permission_asked`, `permission_auto_denied`, `finished`, `failed`) 401, 403, 404 and 408 are retried too (a rotated listener credential or a briefly missing route). Important events are retried up to 10 times (about 22 minutes); other events up to 3 times. Other 4xx responses are not retried.
-- **Undelivered important events.** When an important event is given up (retries exhausted, a final 4xx, an inert target, or evicted from the 20-event outbox, which evicts unimportant events first), the newest one per session is kept as `undelivered` and re-sent unchanged (same `event_id`) after the next successful delivery to that target, or after a successful `test`, unless it is too old: an ask past `undelivered_max_age_hours` (default 6), or another important event past 72 hours (or that setting, if larger). Then it is dropped and logged (`undelivered_expired`), never re-sent as if current. It is shown as `notify.undelivered` (`event`, `event_id`, `event_at`, `dropped_at`, `reason`, `status`) in `workrelay_server_read` and in the notify `check`/`status` result (scope agent/client: `undelivered`, a list of sessions). Every drop is logged to `drop_log`. A target whose `ttl_hours` ran out while the gateway was down is still checked and delivered to once after the restart (including a kept completion) before it expires; whatever an expiring target still holds is logged as `target_expired`.
+- **Undelivered important events.** When an important event is given up (retries exhausted, a final 4xx, an event that could not be built, an inert target, or evicted from the 20-event outbox, which evicts unimportant events first), the newest one per session is kept as `undelivered` and re-sent unchanged (same `event_id`) after the next successful delivery to that target, or after a successful `test`, unless it is too old: an ask past `undelivered_max_age_hours` (default 6), or another important event past 72 hours (or that setting, if larger). Then it is dropped and logged (`undelivered_expired`), never re-sent as if current. It is shown as `notify.undelivered` (`event`, `event_id`, `event_at`, `dropped_at`, `reason`, `status`) in `workrelay_server_read` and in the notify `check`/`status` result (scope agent/client: `undelivered`, a list of sessions). Every drop is logged to `drop_log`. A target whose `ttl_hours` ran out while the gateway was down is still checked and delivered to once after the restart (including a kept completion) before it expires; whatever an expiring target still holds is logged as `target_expired`.
 - **Delivery status.** Failures update `last_delivery`, `failed`, `skipped` (events dropped for an inert target) and `undelivered`, which are visible through `status`. A `clear` or `set` takes effect before the next send, even during a delivery.
 - **Deduplication.** Dedupe state survives restarts through the state file. Workrelay sends no reminders: an ask nobody answers is reported once.
 

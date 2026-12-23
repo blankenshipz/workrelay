@@ -4,10 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
 import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
   TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
 import { createOperatorAlert, deliverWithRetry } from '../src/workrelay/permission_notify.mjs';
+import { TLS_CERT_FAILURE_REASONS } from '../src/workrelay/events.mjs';
+import { postNotifyEvent } from '../src/workrelay/session_notify.mjs';
 import { validateConfig } from '../src/workrelay/mcp.mjs';
 
 const DAY = 86400;
@@ -302,6 +305,56 @@ test('operator alert: transport network errors and timeouts are retried', async 
     assert.deepEqual((await deliverAll([transportError(reason), 200])).outcome, { channel: 'target:ops', outcome: 'delivered', attempts: 2 });
     assert.deepEqual((await deliverAll([transportError(reason)])).lines, lostLine(logged, 3));
   }
+});
+
+const CERT_CODES = [['CERT_HAS_EXPIRED', 'tls_cert_expired'], ['ERR_TLS_CERT_ALTNAME_INVALID', 'tls_cert_name_mismatch'],
+  ['DEPTH_ZERO_SELF_SIGNED_CERT', 'tls_cert_self_signed'], ['SELF_SIGNED_CERT_IN_CHAIN', 'tls_cert_self_signed'],
+  ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'tls_cert_untrusted'], ['UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'tls_cert_untrusted']];
+const nativeError = native_code => Object.assign(transportError('network_error'), { data: { reason: 'network_error', phase: 'tls', native_code } });
+
+test('operator alert: certificate failures are final with their own reason', async () => {
+  assert.deepEqual(Object.entries(TLS_CERT_FAILURE_REASONS), CERT_CODES);
+  for (const [code, reason] of CERT_CODES)
+    assert.deepEqual(await deliverAll([nativeError(code)]), { outcome: { channel: 'target:ops', outcome: 'failed', reason, attempts: 1 }, lines: lostLine(reason, 1), sends: 1 });
+  for (const code of ['ECONNRESET', 'OTHER_NETWORK_ERROR', 'constructor', ['CERT_HAS_EXPIRED'], undefined])
+    assert.deepEqual((await deliverAll([nativeError(code)])).lines, lostLine('network', 3), String(code));
+});
+
+test('operator alert: a request that could not be made is final', async () => {
+  const { lines, sends } = await deliverAll([nativeError('REQUEST_INVALID')]);
+  assert.equal(sends, 1); assert.deepEqual(lines, lostLine('request_invalid', 1));
+});
+
+test('operator alert: an event that cannot be built is final and never reaches the transport', async () => {
+  const lines = []; let attempts = 0;
+  const outcome = await deliverWithRetry({ type: EXPIRING.type, channel: 'target:ops', log: line => lines.push(line), sleep: async () => {},
+    send: () => { attempts++; return postNotifyEvent({ url: HOOK, hmac_secret: { value: 'SECRET' } }, EXPIRING, { transport: () => assert.fail('nothing to send') }); } });
+  assert.deepEqual(outcome, { channel: 'target:ops', outcome: 'failed', reason: 'build_failed', attempts: 1 });
+  assert.equal(attempts, 1); assert.deepEqual(lines, lostLine('build_failed', 1));
+  await assert.rejects(postNotifyEvent({ url: HOOK, hmac_secret: 1 }, EXPIRING, { transport: async () => ({ status: 200 }) }),
+    error => error.message === 'notify event could not be built' && error.cause === undefined);
+});
+
+test('operator alert webhook: certificate failures are final, timeouts are named, other causes stay network', async () => {
+  const line = (reason, attempts) => [`operator alert not delivered: type=workrelay.oauth.expiring channel=webhook reason=${reason} attempts=${attempts}`];
+  const fetchFailed = code => Object.assign(new TypeError('fetch failed'), { cause: { code } });
+  const expired = webhookAlert([fetchFailed('CERT_HAS_EXPIRED')]);
+  await expired.alert(EXPIRING);
+  assert.equal(expired.bodies.length, 1); assert.deepEqual(expired.lines, line('tls_cert_expired', 1));
+  const slow = webhookAlert([1, 2, 3].map(() => new DOMException('x', 'TimeoutError')));
+  await slow.alert(EXPIRING);
+  assert.equal(slow.bodies.length, 3); assert.deepEqual(slow.lines, line('timeout', 3));
+  for (const code of [42, { url: HOOK }, ['CERT_HAS_EXPIRED'], HOOK, `CERT_HAS_EXPIRED ${HOOK}`]) {
+    const other = webhookAlert([1, 2, 3].map(() => fetchFailed(code)));
+    await other.alert(EXPIRING);
+    assert.deepEqual(other.lines, line('network', 3));
+  }
+});
+
+test('operator alert reasons are documented', () => {
+  const doc = readFileSync(new URL('../docs/mcp-local.md', import.meta.url), 'utf8');
+  for (const reason of [...Object.values(TLS_CERT_FAILURE_REASONS), 'build_failed', 'request_invalid'])
+    assert.ok(doc.includes('`' + reason + '`'), reason);
 });
 
 test('operator alert: after an oversized response the status decides', async () => {

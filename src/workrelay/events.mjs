@@ -189,6 +189,19 @@ export function createCallbackResolver({ osLookup = lookup, ipv4 = resolve4, ipv
     }
   };
 }
+// Certificate failures that another attempt cannot fix, by Node error code, and
+// the reason an operator alert logs for each (permission_notify.mjs).
+export const TLS_CERT_FAILURE_REASONS = Object.freeze({
+  CERT_HAS_EXPIRED: 'tls_cert_expired',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'tls_cert_name_mismatch',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'tls_cert_self_signed',
+  SELF_SIGNED_CERT_IN_CHAIN: 'tls_cert_self_signed',
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'tls_cert_untrusted',
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: 'tls_cert_untrusted',
+});
+// Node refused to build the request (e.g. an invalid header value), so nothing
+// was sent. ERR_INVALID_IP_ADDRESS is about the resolved address instead.
+const requestInvalid = code => typeof code === 'string' && /^ERR_(HTTP_)?INVALID_/.test(code) && code !== 'ERR_INVALID_IP_ADDRESS';
 export function createPinnedWebhookTransport({ resolve = createCallbackResolver(), request = https.request, timeoutMs = 10000, maxResponseBytes = 8192 } = {}) {
   return async (url, { body, headers }) => {
     const u = callbackURL(url);
@@ -197,7 +210,9 @@ export function createPinnedWebhookTransport({ resolve = createCallbackResolver(
     const networkFailure = cause => {
       const known = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_INVALID_IP_ADDRESS', 'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY']);
       const codes = [cause?.code, ...(Array.isArray(cause?.errors) ? cause.errors.map(error => error?.code) : [])];
-      const rejected = failure('network_error'); rejected.data.phase = phase; rejected.data.native_code = codes.find(code => known.has(code)) ?? 'OTHER_NETWORK_ERROR'; return rejected;
+      const rejected = failure('network_error'); rejected.data.phase = phase; rejected.data.native_code = codes.find(code => known.has(code)) ?? 'OTHER_NETWORK_ERROR';
+      if (['dns', 'connect'].includes(phase) && requestInvalid(cause?.code)) rejected.data.native_code = 'REQUEST_INVALID';
+      return rejected;
     };
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => { expired = true; req?.destroy(); reject(failure('timeout')); }, timeoutMs); });
     try {

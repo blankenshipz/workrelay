@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+Nothing here can approve an ask.
+
+- **An operator alert that fails on the receiver's certificate is final and says so.** An expired, wrong-name, self-signed or untrusted certificate on an alert webhook or default target is logged after one attempt as `reason=tls_cert_expired`, `tls_cert_name_mismatch`, `tls_cert_self_signed` or `tls_cert_untrusted`. Before, it was retried for 35 s and logged as `reason=network attempts=3`. Session notifications still retry certificate failures.
+- **Failures before the request are final, and webhook timeouts are named.** An operator alert whose body or signature cannot be built is logged once as `reason=build_failed`, and one that is not a valid HTTP request as `reason=request_invalid`; before, both were retried as `network`. A session notification that cannot be built is dropped at once and logged as `build_failed` in `drop_log`, instead of after up to 10 attempts as `retries_exhausted`. An alert webhook that does not answer within 5 s is still retried, but is logged as `timeout` instead of `network`. `docs/mcp-local.md` lists every reason.
+
 ## 0.7.4 - 2026-12-22
 
 Nothing here can approve an ask.

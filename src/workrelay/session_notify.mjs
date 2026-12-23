@@ -608,15 +608,21 @@ export function renderNotifyBody(event, format = 'json') {
 
 // One POST of an event to a resolved target. Standard Webhooks headers when
 // the target has an hmac_secret: stable id (event_id), fresh timestamp and
-// signature per attempt. Resolves to the HTTP status; throws on network errors.
+// signature per attempt. Resolves to the HTTP status; throws on network errors,
+// and with reason build_failed (never the original error, which may quote the
+// target) when the body or headers cannot be built: nothing was sent.
 export async function postNotifyEvent(target, event, { transport, now = Date.now }) {
-  const { body, contentType } = renderNotifyBody(event, target.format);
-  const timestamp = String(Math.floor(now() / 1000));
-  const response = await transport(target.url, { body, headers: { 'Content-Type': contentType,
-    'User-Agent': 'workrelay-notify/1', 'X-Workrelay-Event': event.type, 'X-Workrelay-Event-Id': event.event_id,
-    ...(target.hmac_secret ? { 'webhook-id': event.event_id, 'webhook-timestamp': timestamp,
-      'webhook-signature': signStandardWebhook(target.hmac_secret, event.event_id, timestamp, body) } : {}),
-    ...(target.header_name ? { [target.header_name]: target.header_value } : {}) } });
+  let wire;
+  try {
+    const { body, contentType } = renderNotifyBody(event, target.format);
+    const timestamp = String(Math.floor(now() / 1000));
+    wire = { body, headers: { 'Content-Type': contentType,
+      'User-Agent': 'workrelay-notify/1', 'X-Workrelay-Event': event.type, 'X-Workrelay-Event-Id': event.event_id,
+      ...(target.hmac_secret ? { 'webhook-id': event.event_id, 'webhook-timestamp': timestamp,
+        'webhook-signature': signStandardWebhook(target.hmac_secret, event.event_id, timestamp, body) } : {}),
+      ...(target.header_name ? { [target.header_name]: target.header_value } : {}) } };
+  } catch { throw Object.assign(Error('notify event could not be built'), { data: { reason: 'build_failed' } }); }
+  const response = await transport(target.url, wire);
   return response?.status ?? null;
 }
 
@@ -1048,6 +1054,8 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
           if (status >= 400 && status < 500 && !retryable) { dropped(sessionID, t, item, `http_${status}`, { status }); continue; }
         } catch (error) {
           t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok: false, error: error?.data?.reason ?? 'network_error' };
+          // Building the same event again would fail the same way.
+          if (error?.data?.reason === 'build_failed') { dropped(sessionID, t, item, 'build_failed'); continue; }
         }
       }
       // Asks and completion retry 10 times (~22 minutes); other events 3 times.

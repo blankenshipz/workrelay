@@ -4,6 +4,7 @@
 // from the native request is deliberately excluded.
 import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
+import { TLS_CERT_FAILURE_REASONS } from './events.mjs';
 
 const validCommand = value => value === undefined || Array.isArray(value) && value.length >= 1 && value.length <= 32 &&
   value.every(arg => typeof arg === 'string' && arg.length <= 4096 && !/[\x00]/.test(arg)) && value[0].startsWith('/');
@@ -82,12 +83,22 @@ function logUndelivered(log, type, { channel, reason, attempts }) {
 
 // Why an attempt threw. The pinned transport names its failures in
 // error.data.reason: only network_error and timeout may pass on another try;
-// redirect, non_public_address, payload_too_large and the rest will not. An
-// error without a reason (fetch) counts as a network error. A reason that is
-// not a plain code never reaches the log.
+// redirect, non_public_address, payload_too_large and the rest will not. Nor
+// will a network_error whose native code is a certificate failure or a request
+// that could not be built. An error without a reason (fetch) counts as a network
+// error unless it is the webhook's own timeout or its cause is a certificate
+// failure. Only fixed names reach the log: never a native code or message, nor
+// a reason that is not a plain code.
+const certFailure = code => typeof code === 'string' && Object.hasOwn(TLS_CERT_FAILURE_REASONS, code) ? TLS_CERT_FAILURE_REASONS[code] : undefined;
 function thrownFailure(error) {
   const reason = error?.data?.reason;
-  if (reason === undefined || reason === null || reason === 'network_error') return { reason: 'network', retry: true };
+  if (reason === undefined || reason === null || reason === 'network_error') {
+    const native = error?.data?.native_code;
+    if (native === 'REQUEST_INVALID') return { reason: 'request_invalid', retry: false };
+    const cert = certFailure(native) ?? certFailure(error?.cause?.code);
+    if (cert) return { reason: cert, retry: false };
+    return { reason: reason !== 'network_error' && error?.name === 'TimeoutError' ? 'timeout' : 'network', retry: true };
+  }
   return { reason: typeof reason === 'string' && /^[a-z][a-z_]{0,39}$/.test(reason) ? reason : 'other', retry: reason === 'timeout' };
 }
 
