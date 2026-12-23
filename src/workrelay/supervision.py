@@ -115,6 +115,20 @@ def _owned(client, row, authorized_owner, workspace):
     return data
 
 
+# key=value and "key": value secrets. A quoted value may contain escaped quotes,
+# but never runs over the opening quote of a further secret (password="C:\" token="x y"):
+# it then ends at its first quote, and the next secret is matched on its own.
+_SECRET_KEY = (r"""(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token"""
+               r"""|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*""")
+_NO_NEXT_SECRET = rf"""(?!{_SECRET_KEY}\\?["'])"""
+_UNQUOTED = rf"""(?:(?!{_SECRET_KEY})[^\s&,;])"""
+_SECRET_PAIR = re.compile(rf"""(?i)(["']?{_SECRET_KEY})(?:"""
+                          rf"""\\"(?:{_NO_NEXT_SECRET}(?:\\\\\\"|\\[^"\n]|[^"\\\n]))*\\"{_UNQUOTED}*"""
+                          rf"""|\\'(?:{_NO_NEXT_SECRET}(?:\\\\\\'|\\[^'\n]|[^'\\\n]))*\\'{_UNQUOTED}*"""
+                          rf"""|"(?:{_NO_NEXT_SECRET}(?:\\[^\n]|[^"\\\n]))*"(?!\w)"""
+                          rf"""|"[^"\n]*"{_UNQUOTED}*|'[^'\n]*'|{_UNQUOTED}+)""")
+
+
 def redact_text(text, limit=8000):
     """Return bounded text, removing common credential formats before truncation."""
     _require(isinstance(limit, int) and 1 <= limit <= 16000, "invalid text limit")
@@ -128,16 +142,16 @@ def redact_text(text, limit=8000):
     # A header that starts right after a quote ends at the closing quote, if a
     # space, , ; ) } ] | & or the end follows it; otherwise the whole line goes.
     # So a value with a stray quote before such a character is cut there.
-    text = re.sub(r"""(?i)(?:(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|\Z))"""
-                  r"""|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|\Z))"""
+    # (?!\s) keeps a long run of spaces after the colon linear.
+    text = re.sub(r"""(?i)(?:(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|\Z))"""
+                  r"""|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|\Z))"""
                   r"""|(?a:\b)(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+)""", "[REDACTED HEADER]", text)
     text = re.sub(r"(?i)(?a:\b)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", "[REDACTED AUTH]", text)
     # Same tokens as managedText. ASCII, so a letter such as é or 钥 before one
     # does not hide it. No trailing \b: a secret can end in =.
     text = re.sub(r"(?ai)\b(?:(?:sk-|gh[pousr]_|github_pat_|whsec_)[a-z0-9_+/=-]+|AKIA[a-z0-9]{16}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)",
                   "[REDACTED TOKEN]", text)
-    text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization|cookie|set-cookie)\\?[\"']?\s*[:=]\s*)(?:\\[\"'][^\"'\n]*[\"']|\"(?:\\[^\n]|[^\"\\\n])*\"|'[^'\n]*'|[^\s&,;]+)",
-                  r"\1[REDACTED]", text)
+    text = _SECRET_PAIR.sub(r"\1[REDACTED]", text)
     # user:password@ (or :password@) in a URL of any scheme. A password with an
     # unencoded / or @ runs to the last @ within 256 characters; one without either
     # may have any length. A port is not a password, so one of one to five digits

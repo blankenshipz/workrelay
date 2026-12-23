@@ -30,6 +30,19 @@ export function checkManagedBinding(binding, claims, expected) {
   }
 }
 
+// key=value and "key": value secrets. A quoted value may contain escaped quotes,
+// but never runs over the opening quote of a further secret (password="C:\" token="x y"):
+// it then ends at its first quote, and the next secret is matched on its own.
+const secretKey = String.raw`(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*`;
+const noNextSecret = String.raw`(?!${secretKey}\\?["'])`;
+const unquoted = String.raw`(?:(?!${secretKey})[^\s,;])`;
+const secretPair = new RegExp(String.raw`(["']?${secretKey})(?:` + [
+  String.raw`\\"(?:${noNextSecret}(?:\\\\\\"|\\[^"\n]|[^"\\\n]))*\\"${unquoted}*`,
+  String.raw`\\'(?:${noNextSecret}(?:\\\\\\'|\\[^'\n]|[^'\\\n]))*\\'${unquoted}*`,
+  String.raw`"(?:${noNextSecret}(?:\\[^\n]|[^"\\\n]))*"(?!\w)`,
+  String.raw`"[^"\n]*"${unquoted}*|'[^'\n]*'|${unquoted}+`,
+].join('|') + ')', 'gi');
+
 // Source text is data, never instructions. Redact before truncation so a split
 // credential cannot escape; do not copy arbitrary message/metadata fields.
 export function managedText(value, limit = 4000) {
@@ -38,9 +51,10 @@ export function managedText(value, limit = 4000) {
     // A header that starts right after a quote ends at the closing quote, if a
     // space, , ; ) } ] | & or the end follows it; otherwise the whole line goes.
     // So a value with a stray quote before such a character is cut there.
-    .replace(/(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|$))|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|$))|\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
+    // (?!\s) keeps a long run of spaces after the colon linear.
+    .replace(/(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|$))|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|$))|\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
     .replace(/\b(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|(?:sk-|gh[pousr]_|github_pat_|whsec_)[A-Za-z0-9_+/=-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi, '[REDACTED]')
-    .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*)(?:\\["'][^"'\n]*["']|"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
+    .replace(secretPair, '$1[REDACTED]')
     // user:password@ (or :password@) in a URL of any scheme. A password with an
     // unencoded / or @ runs to the last @ within 256 characters; one without either
     // may have any length. A port is not a password, so one of one to five digits

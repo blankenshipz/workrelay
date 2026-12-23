@@ -73,6 +73,7 @@ test('redaction stays fast on long hostile text', () => {
     'long scheme, long tail': 'a'.repeat(64) + '://:' + 'x'.repeat(200000),
     'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000),
     'open brackets': ('a'.repeat(32) + '://[').repeat(2800), 'quoted headers': '"Cookie: a'.repeat(20000),
+    'spaces after a quoted header': '"Cookie:' + ' '.repeat(200000) + 'x', 'spaces after a single-quoted header': "'Cookie:" + ' '.repeat(200000) + 'x',
     'escaped quotes': 'password="\\"'.repeat(16667), 'open escapes': 'password="\\'.repeat(18182) };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now(); managedText(text);

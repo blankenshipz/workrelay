@@ -210,6 +210,8 @@ class SupervisionTests(unittest.TestCase):
                            ("open zones", "a" * 32 + "://[::1%" + "a" * 64),
                            ("colons", "a://" + ":" * 63996),
                            ("quoted headers", '"Cookie: a'),
+                           ("spaces after a quoted header", '"Cookie:' + " " * 63990 + "x"),
+                           ("spaces after a single-quoted header", "'Cookie:" + " " * 63990 + "x"),
                            ("escaped quotes", 'password="\\"'),
                            ("open escapes", 'password="\\'),
                            ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
