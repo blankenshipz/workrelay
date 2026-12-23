@@ -457,29 +457,41 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   // Read-only; reserveAttempt still decides under the write lock.
   const accountLocked = accountId => db.prepare('SELECT locked FROM attempts WHERE account=?').get(accountId)?.locked > Date.now();
   const checkablePassword = value => Boolean(value) && Buffer.byteLength(value) <= 256;
+  // Charge one attempt before its password is checked. Returns null when the
+  // account is locked, else what refundAttempt needs to undo the charge: the
+  // window end it wrote, and the one it replaced (null if none was active).
   function reserveAttempt(accountId) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
       const row = db.prepare('SELECT count,until,locked FROM attempts WHERE account=?').get(accountId);
-      if (row?.locked > now) { db.exec('COMMIT'); return false; }
-      const count = row && row.until > now ? row.count + 1 : 1;
+      if (row?.locked > now) { db.exec('COMMIT'); return null; }
+      const prevUntil = row && row.until > now ? row.until : null;
+      const count = prevUntil === null ? 1 : row.count + 1;
+      // refundAttempt recognizes its own window end by value, so attempts in
+      // the same millisecond must not write the same one.
+      let setUntil = now + 900000;
+      if (prevUntil >= setUntil && prevUntil < setUntil + 1000) setUntil = prevUntil + 1;
       db.prepare('INSERT INTO attempts(account,count,until,locked) VALUES(?,?,?,?) ON CONFLICT(account) DO UPDATE SET count=excluded.count,until=excluded.until,locked=excluded.locked')
-        .run(accountId, count, now + 900000, count >= 5 ? now + 900000 : 0);
-      db.exec('COMMIT'); return count <= 5;
+        .run(accountId, count, setUntil, count >= 5 ? setUntil : 0);
+      db.exec('COMMIT'); return count <= 5 ? { prevUntil, setUntil } : null;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   // Give back one reservation whose password was correct or never checked.
-  // Only the caller's own reservation: earlier wrong guesses stay counted. The
-  // 15-minute window stays extended. Best effort, never fails a sign-in.
-  function refundAttempt(accountId) {
+  // Only the caller's own reservation: earlier wrong guesses stay counted, and
+  // expire when they would have without it. If a later attempt has moved the
+  // window end since, that one stands. Best effort, never fails a sign-in.
+  function refundAttempt(accountId, { prevUntil, setUntil }) {
     try {
       db.exec('BEGIN IMMEDIATE');
+      const now = Date.now();
       const row = db.prepare('SELECT count,until FROM attempts WHERE account=?').get(accountId);
-      if (row && row.until > Date.now() && row.count > 0) {
+      if (row && row.until > now && row.count > 0) {
         const count = row.count - 1;
-        if (count === 0) db.prepare('DELETE FROM attempts WHERE account=?').run(accountId);
-        else db.prepare('UPDATE attempts SET count=?,locked=CASE WHEN ?<5 THEN 0 ELSE locked END WHERE account=?').run(count, count, accountId);
+        // Never move the end later (prevUntil can be ahead after a clock step).
+        const until = prevUntil !== null && row.until === setUntil ? Math.min(prevUntil, setUntil) : row.until;
+        if (count === 0 || until <= now) db.prepare('DELETE FROM attempts WHERE account=?').run(accountId);
+        else db.prepare('UPDATE attempts SET count=?,until=?,locked=CASE WHEN ?<5 THEN 0 ELSE locked END WHERE account=?').run(count, until, count, accountId);
       }
       db.exec('COMMIT');
     } catch { try { db.exec('ROLLBACK'); } catch { /* no transaction or storage unavailable */ } }
@@ -643,12 +655,13 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (!cookie || !consumeSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
+      let reservation = null;
       if (loopback) {
         const wait = reserveLoopbackAttempt(human.accountId);
         if (wait > 0) await sleep(wait);
-      } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
+      } else if (!(reservation = reserveAttempt(human.accountId))) { send(res, 429); return true; }
       const verified = await verifyPassword(human.verifier, fields.get('password'));
-      if (!loopback && verified !== false) refundAttempt(human.accountId);
+      if (reservation && (verified === true || verified === null)) refundAttempt(human.accountId, reservation);
       if (!verified) { send(res, verified === null ? 503 : 403); return true; }
       if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
@@ -743,9 +756,10 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (name === 'login') {
         if (fields.has('decision') || !checkablePassword(fields.get('password'))) { send(res, 403); return true; }
         const human = readHuman();
-        if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
+        const reservation = reserveAttempt(human.accountId);
+        if (!reservation) { send(res, 429); return true; }
         const verified = await verifyPassword(human.verifier, fields.get('password'));
-        if (verified !== false) refundAttempt(human.accountId);
+        if (verified === true || verified === null) refundAttempt(human.accountId, reservation);
         if (!verified) { send(res, verified === null ? 503 : 403); return true; }
         await provider.interactionFinished(req, res, { login: { accountId: human.accountId, remember: false, amr: ['pwd'] } }, { mergeWithLastSubmission: false });
         return true;

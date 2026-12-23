@@ -1085,3 +1085,83 @@ test('dec23 w7 A1: a password that was never checked is not counted, and a faile
   assert.equal(f.failures(), 1);
   assert.equal((await (await f.open('/interaction/next'))('wrong')).status, 403, 'no transaction is left open');
 });
+
+// Dec 23 wave 7, M1: a correct sign-in does not keep earlier wrong guesses alive.
+const MINUTE = 60000;
+const attemptRow = f => { const row = f.db.prepare("SELECT count,until FROM attempts WHERE account='person1'").get(); return row && { ...row }; };
+function fakeClock(t) {
+  const clock = { now: Date.now() };
+  t.mock.method(Date, 'now', () => clock.now);
+  return clock;
+}
+// Password checks wait until released, one at a time in arrival order.
+function heldVerify(t, password) {
+  const held = [];
+  t.mock.method(argon2, 'verify', (_hash, secret) => new Promise(resolve => held.push(() => resolve(secret === password))));
+  return async () => { await until(() => held.length > 0); held.shift()(); };
+}
+async function until(done) {
+  for (let i = 0; i < 1000; i++) { if (done()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
+  assert.fail('condition not reached');
+}
+const SIGN_INS = [['/operator/permissions', 200], ['/interaction/login', 303]];
+
+test('dec23 w7 M1: correct sign-ins leave the window of earlier wrong guesses unchanged, so they expire on time', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t);
+    const attempt = async secret => (await (await f.open(path))(secret)).status;
+    for (let i = 0; i < 4; i++) assert.equal(await attempt('wrong ' + i), 403);
+    const { until: end } = attemptRow(f);
+    assert.ok(end >= start + 15 * MINUTE && end < start + 15 * MINUTE + 10, path);
+    for (const minutes of [5, 10, 14]) {
+      clock.now = start + minutes * MINUTE;
+      assert.equal(await attempt(f.password), ok);
+      assert.deepEqual(attemptRow(f), { count: 4, until: end }, `${path} at ${minutes} min`);
+    }
+    clock.now = end;
+    assert.equal(await attempt('a typo'), 403);
+    assert.deepEqual([f.failures(), locked(f)], [1, 0], 'the old guesses are gone, so one typo does not lock');
+  }
+});
+
+test('dec23 w7 M1: guesses that expire while a correct password is checked are removed', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 15 * MINUTE - 1000;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now = start + 15 * MINUTE + 1000;
+    await release(); assert.equal((await correct).status, ok);
+    assert.equal(attemptRow(f), undefined, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w7 M1: a refund does not shorten the window of a later attempt, even one in the same millisecond', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) for (const gap of [MINUTE, 0]) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 5 * MINUTE;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now += gap;
+    const later = (await f.open(path))('wrong later');
+    await until(() => f.failures() === 3);
+    const { until: end } = attemptRow(f);
+    assert.ok(end >= clock.now + 15 * MINUTE);
+    await release(); assert.equal((await correct).status, ok);
+    assert.deepEqual(attemptRow(f), { count: 2, until: end }, `${path} gap ${gap}`);
+    await release(); assert.equal((await later).status, 403);
+    assert.deepEqual(attemptRow(f), { count: 2, until: end });
+    argon2.verify.mock.restore();
+  }
+});
