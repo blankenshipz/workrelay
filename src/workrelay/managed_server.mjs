@@ -33,14 +33,17 @@ export function checkManagedBinding(binding, claims, expected) {
 // key=value and "key": value secrets. A quoted value may contain escaped quotes,
 // but never runs over the opening quote of a further secret (password="C:\" token="x y"):
 // it then ends at its first quote, and the next secret is matched on its own.
+// A single-quoted value goes on only through the shell joins '\'' and '"'"', so a
+// command after it (password='a'&&rm) stays visible. An unquoted value stops at a
+// further secret only if that one has a value (password=mysecret= does not stop).
 const secretKey = String.raw`(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*`;
 const noNextSecret = String.raw`(?!${secretKey}\\?["'])`;
-const unquoted = String.raw`(?:(?!${secretKey})[^\s,;])`;
+const unquoted = String.raw`(?:(?!${secretKey}[^\s,;])[^\s,;])`;
 const secretPair = new RegExp(String.raw`(["']?${secretKey})(?:` + [
   String.raw`\\"(?:${noNextSecret}(?:\\\\\\"|\\[^"\n]|[^"\\\n]))*\\"${unquoted}*`,
   String.raw`\\'(?:${noNextSecret}(?:\\\\\\'|\\[^'\n]|[^'\\\n]))*\\'${unquoted}*`,
   String.raw`"(?:${noNextSecret}(?:\\[^\n]|[^"\\\n]))*"(?!\w)`,
-  String.raw`"[^"\n]*"${unquoted}*|'[^'\n]*'|${unquoted}+`,
+  String.raw`"[^"\n]*"${unquoted}*|'[^'\n]*'(?:(?:\\'|"'")'[^'\n]*')*(?:(?=\\?')${unquoted}+)?|${unquoted}+`,
 ].join('|') + ')', 'gi');
 
 // Source text is data, never instructions. Redact before truncation so a split

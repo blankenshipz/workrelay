@@ -36,5 +36,12 @@
   {"text": "token=\\\"a\\\"&password = hidden tail", "keep": ["tail"]},
   {"text": "risk-free task-list disk-usage", "keep": ["risk-free task-list disk-usage"]},
   {"text": "Fix the cookie banner", "keep": ["Fix the cookie banner"]},
-  {"text": "see token bucket docs", "keep": ["see token bucket docs"]}
+  {"text": "see token bucket docs", "keep": ["see token bucket docs"]},
+  {"text": "passwd = \\\"a\\\"\\napi_key='b'\\''hidden'", "keep": []},
+  {"text": "password='it'\\''s my hidden' tail", "keep": [" tail"]},
+  {"text": "password='it'\"'\"'s my hidden' tail", "keep": [" tail"]},
+  {"text": "sh -c 'x --password='\\''hidden'\\'' && rm'", "keep": [" && rm'"]},
+  {"text": "password='hidden'&&rm -rf ~", "keep": ["&&rm -rf ~"]},
+  {"text": "{'password':'hidden'}", "keep": ["}"]},
+  {"text": "password=\"my \\\"q hidden\"密钥", "keep": ["密钥"]}
 ]

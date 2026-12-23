@@ -66,6 +66,8 @@ test('redaction cases shared with Python hide the secret and keep the rest', asy
     assert.doesNotMatch(clean, /hidden/i, text);
     for (const part of keep) assert.ok(clean.includes(part), `${text} -> ${clean}`);
   }
+  // A value that itself ends like a key is removed whole.
+  for (const text of ['password=mysecret=', 'password=secret:']) assert.equal(managedText(text).text, 'password=[REDACTED]', text);
 });
 
 test('redaction stays fast on long hostile text', () => {
@@ -74,7 +76,8 @@ test('redaction stays fast on long hostile text', () => {
     'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000),
     'open brackets': ('a'.repeat(32) + '://[').repeat(2800), 'quoted headers': '"Cookie: a'.repeat(20000),
     'spaces after a quoted header': '"Cookie:' + ' '.repeat(200000) + 'x', 'spaces after a single-quoted header': "'Cookie:" + ' '.repeat(200000) + 'x',
-    'escaped quotes': 'password="\\"'.repeat(16667), 'open escapes': 'password="\\'.repeat(18182) };
+    'escaped quotes': 'password="\\"'.repeat(16667), 'open escapes': 'password="\\'.repeat(18182),
+    'joined quotes': "password='a" + "'\\''b".repeat(40000), 'open joins': "password='a'\\'".repeat(14286) };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now(); managedText(text);
     const ms = performance.now() - started;

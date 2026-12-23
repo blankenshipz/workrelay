@@ -167,6 +167,11 @@ class SupervisionTests(unittest.TestCase):
                 for keep in case["keep"]:
                     self.assertIn(keep, clean)
 
+    def test_redact_value_that_ends_like_a_key(self):
+        for text in ("password=mysecret=", "password=secret:"):
+            with self.subTest(text):
+                self.assertEqual(redact_text(text), "password=[REDACTED]")
+
     def test_redact_credential_urls_of_any_scheme(self):
         for url, clean in (
                 ("https://user:hidden@example.test/path", "https://[REDACTED]@example.test/path"),
@@ -214,6 +219,8 @@ class SupervisionTests(unittest.TestCase):
                            ("spaces after a single-quoted header", "'Cookie:" + " " * 63990 + "x"),
                            ("escaped quotes", 'password="\\"'),
                            ("open escapes", 'password="\\'),
+                           ("joined quotes", "password='a" + "'\\''b" * 12797),
+                           ("open joins", "password='a'\\'"),
                            ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
             text = unit * (64000 // len(unit))  # at the size cap; more is omitted unread
             with self.subTest(name):

@@ -118,15 +118,18 @@ def _owned(client, row, authorized_owner, workspace):
 # key=value and "key": value secrets. A quoted value may contain escaped quotes,
 # but never runs over the opening quote of a further secret (password="C:\" token="x y"):
 # it then ends at its first quote, and the next secret is matched on its own.
+# A single-quoted value goes on only through the shell joins '\'' and '"'"', so a
+# command after it (password='a'&&rm) stays visible. An unquoted value stops at a
+# further secret only if that one has a value (password=mysecret= does not stop).
 _SECRET_KEY = (r"""(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token"""
                r"""|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*""")
 _NO_NEXT_SECRET = rf"""(?!{_SECRET_KEY}\\?["'])"""
-_UNQUOTED = rf"""(?:(?!{_SECRET_KEY})[^\s&,;])"""
+_UNQUOTED = rf"""(?:(?!{_SECRET_KEY}[^\s&,;])[^\s&,;])"""
 _SECRET_PAIR = re.compile(rf"""(?i)(["']?{_SECRET_KEY})(?:"""
                           rf"""\\"(?:{_NO_NEXT_SECRET}(?:\\\\\\"|\\[^"\n]|[^"\\\n]))*\\"{_UNQUOTED}*"""
                           rf"""|\\'(?:{_NO_NEXT_SECRET}(?:\\\\\\'|\\[^'\n]|[^'\\\n]))*\\'{_UNQUOTED}*"""
-                          rf"""|"(?:{_NO_NEXT_SECRET}(?:\\[^\n]|[^"\\\n]))*"(?!\w)"""
-                          rf"""|"[^"\n]*"{_UNQUOTED}*|'[^'\n]*'|{_UNQUOTED}+)""")
+                          rf"""|"(?:{_NO_NEXT_SECRET}(?:\\[^\n]|[^"\\\n]))*"(?a:(?!\w))"""
+                          rf"""|"[^"\n]*"{_UNQUOTED}*|'[^'\n]*'(?:(?:\\'|"'")'[^'\n]*')*(?:(?=\\?'){_UNQUOTED}+)?|{_UNQUOTED}+)""")
 
 
 def redact_text(text, limit=8000):
