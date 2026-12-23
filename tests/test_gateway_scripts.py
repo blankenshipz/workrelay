@@ -611,6 +611,44 @@ class GatewayScripts(unittest.TestCase):
         self.assertIn('next attempt in 1s', log)
         self.assertIn('next attempt in 2s', log)
         self.assertEqual(len(alerts()), 1, 'one alert for the whole outage')
+        self.assertNotIn('invalid setting ignored', log)
+
+    def test_supervise_invalid_interval_and_backoff_mean_the_default(self):
+        start = self.tmp / 'failing-start.sh'
+        start.write_text('#!/bin/sh\nexit 4\n')
+        start.chmod(0o700)
+        loops = []
+        try:
+            for i, value in enumerate(('1s', 'abc', '0', '08', '86401')):
+                g = self.tmp / f'gateway-{i}'
+                g.mkdir(mode=0o700)
+                loops.append((value, g / 'supervise.log', subprocess.Popen(
+                    ['bash', str(SUPERVISE)], start_new_session=True, text=True, stderr=subprocess.PIPE,
+                    env={**self.env, 'WORKRELAY_GATEWAY_DIR': str(g), 'WORKRELAY_START_SCRIPT': str(start),
+                         'WORKRELAY_SUPERVISE_INTERVAL': value, 'WORKRELAY_SUPERVISE_BACKOFF_MAX': '2s'})))
+            deadline = time.monotonic() + 60
+            for value, log, proc in loops:
+                while time.monotonic() < deadline and proc.poll() is None and not (
+                        log.exists() and 'next attempt in 60s' in log.read_text()):
+                    time.sleep(0.1)
+            time.sleep(0.5)  # a loop that cannot sleep would exit or log again by now
+            for value, log, proc in loops:
+                with self.subTest(value=value):
+                    self.assertIsNone(proc.poll(), 'still supervising')
+                    # The whole log, so the rejected value is nowhere in it.
+                    self.assertEqual([line.split(' ', 1)[1].rstrip() for line in log.read_text().splitlines()], [
+                        'invalid setting ignored, using: WORKRELAY_SUPERVISE_INTERVAL=60 WORKRELAY_SUPERVISE_BACKOFF_MAX=600',
+                        f'supervisor started interval=60s port={self.port}',
+                        'restart reason=not_running result=failed exit=4:',
+                        'next attempt in 60s'])
+        finally:
+            for _, _, proc in loops:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # it had exited, which the assertions report
+            errors = [(value, proc.communicate()[1]) for value, _, proc in loops]
+        self.assertEqual(errors, [(value, '') for value, _, _ in loops])
 
 
 if __name__ == '__main__':

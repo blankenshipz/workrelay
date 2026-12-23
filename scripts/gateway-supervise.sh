@@ -3,9 +3,11 @@
 # (default 60) check that gateway.pid names a live mcp.mjs for our config and
 # that 127.0.0.1:<port> accepts connections; otherwise run start-gateway.sh,
 # with exponential backoff (WORKRELAY_SUPERVISE_BACKOFF_MAX, default 600 s)
-# while starts keep failing. A live gateway that stops listening is given one
-# more interval, then stopped and restarted. Every restart is logged to
-# $WORKRELAY_GATEWAY_DIR/supervise.log (timestamped, no config contents).
+# while starts keep failing. Both are whole seconds from 1 to 86400; anything
+# else means the default and is logged once, without the rejected value.
+# A live gateway that stops listening is given one more interval, then stopped
+# and restarted. Every restart is logged to $WORKRELAY_GATEWAY_DIR/supervise.log
+# (timestamped, no config contents).
 # Optional WORKRELAY_SUPERVISE_ALERT: a command run (no shell) with the event
 # text as its single argument when the state changes: the gateway was restarted,
 # a restart failed (once, not for every further failed attempt), or it is back
@@ -33,6 +35,13 @@ BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
 ALERT_TIMEOUT=${WORKRELAY_SUPERVISE_ALERT_TIMEOUT:-30}
 [[ "$ALERT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$ALERT_TIMEOUT" -le 300 ] || ALERT_TIMEOUT=30
+INVALID=
+seconds() {  # $1 variable name, $2 default: a whole number from 1 to 86400, else the default
+  [[ "${!1}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${!1}" -le 86400 ] && return 0
+  INVALID="$INVALID WORKRELAY_SUPERVISE_$1=$2"; printf -v "$1" %s "$2"
+}
+seconds INTERVAL 60
+seconds BACKOFF_MAX 600
 TIMEOUT_BIN=$(command -v timeout 2>/dev/null || true)
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
@@ -157,6 +166,7 @@ if [ "${1:-}" = "--once" ]; then
   restart "$REASON"; exit $?
 fi
 
+[ -z "$INVALID" ] || log "invalid setting ignored, using:$INVALID"
 log "supervisor started interval=${INTERVAL}s port=$PORT"
 backoff=$INTERVAL
 while :; do

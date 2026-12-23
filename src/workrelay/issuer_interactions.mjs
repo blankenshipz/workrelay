@@ -465,6 +465,9 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   // The list is per process and never saved; the verify queue bounds it. With
   // several processes on one database, overlapping correct sign-ins can keep
   // earlier wrong guesses counted up to 15 minutes longer.
+  // Known limit, which only locks sooner or longer, never less: an earlier
+  // wrong guess that expires while a correct password is being checked stays
+  // counted if another attempt arrives before that check ends.
   const liveAttempts = new Map(); // account -> Set of reservations
   const liveOthers = (accountId, reservation) => [...liveAttempts.get(accountId) ?? []].filter(other => other !== reservation);
   function reserveAttempt(accountId) {
@@ -497,6 +500,9 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   // window end since, that one stands, and an attempt still being checked that
   // would restore this one's end gets the end before it instead. A failed
   // refund hands nothing over: the attempt stays counted and its window stands.
+  // Known limit, which only locks sooner or longer, never less: after a
+  // backward clock step between overlapping correct sign-ins, the window can
+  // end later than the last wrong guess's own.
   // Best effort, never fails a sign-in.
   function refundAttempt(accountId, reservation) {
     const { prevUntil, setUntil } = reservation;

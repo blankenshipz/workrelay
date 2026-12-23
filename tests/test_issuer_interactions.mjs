@@ -1234,3 +1234,22 @@ test('dec23 w8: a password check that throws stays counted, and a later correct 
     assert.deepEqual(attemptRow(f), row, path);
   }
 });
+
+// Dec 23 wave 9, L1: a reservation left behind would push the next window end
+// 1 ms later, because no two live reservations may write the same one.
+test('dec23 w9 L1: a password check that throws leaves no reservation behind', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path] of SIGN_INS) {
+    const f = await signInFixture(t);
+    const verify = t.mock.method(argon2, 'verify', async () => { throw Error('argon2 failed'); });
+    const { status } = await (await f.open(path))(f.password);
+    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.equal(verify.mock.callCount(), 1);
+    verify.mock.restore();
+    const row = { count: 1, until: start + 15 * MINUTE };
+    assert.deepEqual(attemptRow(f), row, path);
+    f.db.prepare("DELETE FROM attempts WHERE account='person1'").run();
+    assert.equal((await (await f.open(path))('wrong')).status, 403);
+    assert.deepEqual(attemptRow(f), row, path);
+  }
+});

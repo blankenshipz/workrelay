@@ -73,6 +73,11 @@ default `<gateway>/start-gateway.sh`). A gateway that is alive but not
 listening on two checks in a row is stopped (as on a start timeout) and
 restarted. While starts keep
 failing the wait doubles up to `WORKRELAY_SUPERVISE_BACKOFF_MAX` (default 600 s).
+Both settings are whole seconds from 1 to 86400, without a unit. Anything else
+(such as `60s`, `0` or `08`) means the default, and the supervisor writes one
+`invalid setting ignored, using: <setting>=<default> ...` line to
+`supervise.log` at start, without the rejected value (`--once` uses neither
+setting and logs nothing about them).
 Each restart writes one timestamped `restart reason=<not_running|not_listening>
 result=<ok|failed ...>` line to `<gateway>/supervise.log`. Optionally,
 `WORKRELAY_SUPERVISE_ALERT=/path/to/command` is run with a one-line message
