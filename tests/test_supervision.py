@@ -151,16 +151,28 @@ class SupervisionTests(unittest.TestCase):
                 ("redis://:hidden@cache:6379/0", "redis://[REDACTED]@cache:6379/0"),
                 ("mongodb+srv://app:hidden@cluster.example.test/db", "mongodb+srv://[REDACTED]@cluster.example.test/db"),
                 ("AMQP://u:hid:hidden@mq", "AMQP://[REDACTED]@mq"),
-                ("DB_postgres://admin:hidden@db/app", "DB_postgres://[REDACTED]@db/app")):
+                ("DB_postgres://admin:hidden@db/app", "DB_postgres://[REDACTED]@db/app"),
+                ("postgres://u:hid/den@h", "postgres://[REDACTED]@h"),
+                ("postgres://u:hid@den@h/db", "postgres://[REDACTED]@h/db"),
+                ("redis://:12345@h", "redis://[REDACTED]@h"),
+                ("postgres://u:123?hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://u[1]:hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://u:" + "hidden" * 100 + "@h", "postgres://[REDACTED]@h")):
             self.assertEqual(redact_text(f"before {url} after"), f"before {clean} after")
-        for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path"):
+        for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path",
+                    "http://host:8080/a@b?x=1", "http://[::1]:8080/a@b", "https://example.test/p?x=a:b@c"):
             self.assertEqual(redact_text(url), url)
 
     def test_url_redaction_is_fast_on_long_hostile_text(self):
-        started = time.monotonic()
-        for text in ("a." * 32000, "a://" + ":" * 63000, "a://b:" * 10000):
-            redact_text(text)
-        self.assertLess(time.monotonic() - started, 3)
+        for name, unit in (("dots", "a."), ("users", "a://b:"), ("matches", "a://b:x@"),
+                           ("long schemes", "a" * 32 + "://:" + "x" * 256),
+                           ("colons", "a://" + ":" * 63996),
+                           ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
+            text = unit * (64000 // len(unit))  # at the size cap; more is omitted unread
+            with self.subTest(name):
+                started = time.monotonic()
+                self.assertNotIn("oversized", redact_text(text))
+                self.assertLess(time.monotonic() - started, 1)
 
     def test_missing_and_stale_session_fail_closed(self):
         self.client.session = None

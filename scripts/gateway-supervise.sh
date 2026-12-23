@@ -12,7 +12,8 @@
 # after failed attempts. The state is kept in $WORKRELAY_GATEWAY_DIR/supervise.state
 # so --once from cron does not repeat an alert either. The command is stopped
 # after WORKRELAY_SUPERVISE_ALERT_TIMEOUT seconds (1-300, default 30); a failed or
-# stopped one is logged with its exit code only (124 = timed out).
+# stopped one is logged with its exit code only (124 = timed out). Without
+# timeout(1) it runs with no time limit, which is logged once.
 # start-gateway.sh is run with WORKRELAY_REPAIR_MODES=1 (tighten-only repair of
 # private modes, e.g. after a restore).
 #   gateway-supervise.sh           run forever (systemd user unit / nohup)
@@ -32,6 +33,7 @@ BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
 ALERT_TIMEOUT=${WORKRELAY_SUPERVISE_ALERT_TIMEOUT:-30}
 [[ "$ALERT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$ALERT_TIMEOUT" -le 300 ] || ALERT_TIMEOUT=30
+TIMEOUT_BIN=$(command -v timeout 2>/dev/null || true)
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
 STATE_FILE=$G/supervise.state
@@ -39,10 +41,18 @@ export WORKRELAY_ROOT=$ROOT WORKRELAY_GATEWAY_DIR=$G WORKRELAY_SRC=$SRC WORKRELA
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
-alert() {  # time-limited, so a hung command cannot stop supervision
+unlimited_logged=0
+alert() {  # time-limited (given timeout(1)), so a hung command cannot stop supervision
   local rc=0
   [ -n "$ALERT" ] || return 0
-  timeout -k 2 "$ALERT_TIMEOUT" "$ALERT" "$1" >/dev/null 2>&1 < /dev/null || rc=$?
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" -k 2 "$ALERT_TIMEOUT" "$ALERT" "$1" >/dev/null 2>&1 < /dev/null || rc=$?
+  else
+    [ "$unlimited_logged" = 1 ] || log "alert command not time-limited: timeout not found"
+    unlimited_logged=1
+    # exec, so that (as with timeout) $ALERT never names a function or builtin.
+    (exec "$ALERT" "$1") >/dev/null 2>&1 < /dev/null || rc=$?
+  fi
   [ "$rc" -eq 0 ] || log "alert command failed: exit=$rc"
   return 0
 }

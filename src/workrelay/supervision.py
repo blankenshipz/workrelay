@@ -131,9 +131,13 @@ def redact_text(text, limit=8000):
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", "[REDACTED JWT]", text)
     text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret|token|authorization)[\"']?\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s&,;]+)",
                   r"\1[REDACTED]", text)
-    # user:password@ (or :password@) in a URL of any scheme. The bounded scheme
-    # and the colon-free user keep this linear on long hostile text.
-    text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)[^\s/@:]*:[^\s/@]+@", r"\1[REDACTED]@", text)
+    # user:password@ (or :password@) in a URL of any scheme. A password with an
+    # unencoded / or @ runs to the last @ within 256 characters; one without either
+    # may have any length. A port (or an [IPv6] host) is not a password, so one of
+    # one to five digits and then / is missed (u:123/x@h). The bounded scheme, the
+    # colon-free user and the 256 limit keep this linear on long hostile text.
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)(?!\[)[^\s/@:]*:(?:(?![0-9]{1,5}(?:[/?#\s]|\Z))\S{1,256}|[^\s/@]+)@",
+                  r"\1[REDACTED]@", text)
     return text[:limit]
 
 

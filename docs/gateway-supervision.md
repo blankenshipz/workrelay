@@ -86,7 +86,10 @@ from 1 to 300, default 30; any other value means 30). Then it gets SIGTERM, and
 SIGKILL 2 s later, so a hung command cannot stop supervision. A command that
 fails or is stopped writes one `alert command failed: exit=<code>` line to
 `supervise.log` (124 = timed out, 137 = had to be killed), without the command
-or the message. It is not run again for that state change.
+or the message. It is not run again for that state change. On a host without
+coreutils `timeout` the command still runs, but with no time limit, so a hung
+one does stop supervision there; `supervise.log` then has one `alert command not
+time-limited: timeout not found` line per supervisor process.
 
 The supervisor always runs the start script with `WORKRELAY_REPAIR_MODES=1`.
 

@@ -516,6 +516,55 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(log.count('alert command failed: exit=124'), 1, log)
         self.assertNotIn(str(hook), log)
 
+    def path_without_timeout(self):
+        shim = self.tmp / 'bin'
+        shim.mkdir()
+        for directory in os.get_exec_path():
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                target, link = os.path.abspath(os.path.join(directory, name)), shim / name
+                if name != 'timeout' and not link.is_symlink() and os.path.isfile(target) and os.access(target, os.X_OK):
+                    link.symlink_to(target)  # the first one on PATH wins
+        self.assertIsNone(shutil.which('timeout', path=str(shim)))
+        return str(shim)
+
+    def test_supervise_alerts_without_timeout_command(self):
+        hook, alerts = self.alert_hook()
+        path = self.path_without_timeout()
+        self.assertEqual(self.start().returncode, 0)
+        (self.g / 'supervise.state').write_text('failed\n')
+        r = self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT=hook)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(alerts(), ['workrelay gateway is running again'])
+        log = (self.g / 'supervise.log').read_text()
+        self.assertEqual(log.count('alert command not time-limited: timeout not found\n'), 1, log)
+        self.assertNotIn('alert command failed', log)
+        self.assertNotIn(hook, log)
+        # Its exit code is still logged.
+        Path(hook).write_text('#!/bin/sh\nexit 7\n')
+        (self.g / 'supervise.state').write_text('failed\n')
+        self.assertEqual(self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertIn('alert command failed: exit=7\n', (self.g / 'supervise.log').read_text())
+
+    def test_supervise_logs_a_missing_timeout_once_per_process(self):
+        hook, alerts = self.alert_hook()
+        proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'PATH': self.path_without_timeout(),
+                                'WORKRELAY_SUPERVISE_ALERT': hook, 'WORKRELAY_SUPERVISE_INTERVAL': '1'},
+                                start_new_session=True)
+        try:
+            for count in (1, 2):  # two restarts, so two alerts from one supervisor
+                deadline = time.monotonic() + 60
+                while len(alerts()) < count and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(alerts()), count, alerts())
+                if count == 1:
+                    os.kill(self.pid(), signal.SIGKILL)
+        finally:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        self.assertEqual((self.g / 'supervise.log').read_text().count('not time-limited'), 1)
+
     def test_supervise_logs_only_failed_alert_commands(self):
         hook, alerts = self.alert_hook()
         self.assertEqual(self.start().returncode, 0)

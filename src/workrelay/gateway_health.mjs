@@ -48,11 +48,14 @@ export function sensitiveFiles(config, { configPath, sessionNotifyPaths } = {}) 
   add('bridge_config', config.bridge_config, false);
   add('managed_supervisor_file', config.managed_supervisor_file, false);
   add('revocation_file', config.revocation_file, false);
-  // Both absent until the first subscribe; with loose modes every events
-  // transaction fails (unsafe_state_file) and event delivery stops.
+  // All absent until first used. With loose modes on the state file or its lock
+  // every events transaction fails (unsafe_state_file) and event delivery stops;
+  // loose authorization markers are refused by mcp.mjs, which stops events too.
   if (config.events_enabled === true && typeof config.events_state_path === 'string') {
     add('events_state_path', config.events_state_path);
     add('events_state_path', config.events_state_path + '.lock');
+    add('events_state_path', config.events_state_path + '.revoke');
+    add('events_state_path', config.events_state_path + '.auth');
   }
   const notify = config.session_notify;
   if (notify?.enabled !== false && notify) {
@@ -61,6 +64,7 @@ export function sensitiveFiles(config, { configPath, sessionNotifyPaths } = {}) 
     add('session_notify.state_file', paths?.statePath);
     add('session_notify.clients_file', paths?.clientsPath);
     add('session_notify.drop_log', paths?.dropLogPath);
+    if (paths?.dropLogPath) add('session_notify.drop_log', paths.dropLogPath + '.1'); // rotated
   }
   if (config.issuer_mode === 'self-hosted' && typeof config.issuer_state_dir === 'string') {
     add('issuer_state_dir', join(config.issuer_state_dir, 'issuer.json'), false);

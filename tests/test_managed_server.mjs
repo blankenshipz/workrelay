@@ -37,18 +37,26 @@ test('visible text preserves meaning, redacts established credentials before tru
 
 test('credential URLs are redacted for any scheme, other URLs are kept', () => {
   for (const url of ['https://user:hidden@example.test/path', 'postgres://admin:hidden@db/app', 'redis://:hidden@cache:6379/0',
-    'mongodb+srv://app:hidden@cluster.example.test/db', 'AMQP://u:hid:hidden@mq', 'DB_postgres://admin:hidden@db/app']) {
+    'mongodb+srv://app:hidden@cluster.example.test/db', 'AMQP://u:hid:hidden@mq', 'DB_postgres://admin:hidden@db/app',
+    'postgres://u:hid/den@h', 'postgres://u:hid@den@h/db', 'redis://:12345@h', 'postgres://u:123?hidden@h',
+    'postgres://u[1]:hidden@h', `postgres://u:${'hidden'.repeat(100)}@h`]) {
     const { text, redacted } = managedText(`before ${url} after`);
-    assert.match(text, /^before \S*\[REDACTED_URL\] after$/, url); assert.doesNotMatch(text, /hidden/); assert.equal(redacted, true);
+    assert.match(text, /^before (?:DB_)?\[REDACTED_URL\] after$/, url); assert.doesNotMatch(text, /hid|den|123/); assert.equal(redacted, true);
   }
-  for (const url of ['http://host:8080/a@b', 'ssh://git@host/repo', 'postgres://db:5432/app', 'https://example.test/path'])
+  for (const url of ['http://host:8080/a@b', 'ssh://git@host/repo', 'postgres://db:5432/app', 'https://example.test/path',
+    'http://host:8080/a@b?x=1', 'http://[::1]:8080/a@b', 'https://example.test/p?x=a:b@c'])
     assert.equal(managedText(url).text, url);
 });
 
 test('URL redaction stays fast on long hostile text', () => {
-  const started = performance.now();
-  for (const text of ['a.'.repeat(100000), 'a://' + ':'.repeat(200000), 'a://b:'.repeat(30000)]) managedText(text);
-  assert.ok(performance.now() - started < 3000);
+  const shapes = { dots: 'a.'.repeat(100000), colons: 'a://' + ':'.repeat(200000), users: 'a://b:'.repeat(33000),
+    'long scheme, long tail': 'a'.repeat(64) + '://:' + 'x'.repeat(200000),
+    'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000) };
+  for (const [name, text] of Object.entries(shapes)) {
+    const started = performance.now(); managedText(text);
+    const ms = performance.now() - started;
+    assert.ok(ms < 1000, `${name}: ${ms} ms`);
+  }
 });
 
 test('managed registration read boundary is pinned, revoked, bounded and sanitized', async () => {

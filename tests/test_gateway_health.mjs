@@ -63,7 +63,7 @@ test('privateFilePreflight covers bridge json, capability, revocation, notify se
   assert.ok(!JSON.stringify(failures).includes(SECRET));
 });
 
-test('preflight covers the events state file, its lock and the notifier drop log', async () => {
+test('preflight covers the events state file, its lock and markers, and the notifier drop log with its rotated copy', async () => {
   const dir = await privateDir();
   const events = join(dir, 'events.json'), drops = join(dir, 'drops.jsonl');
   const config = { bridge_config: await file(join(dir, 'bridge.json'), 0o600), managed_supervisor_file: await file(join(dir, 'capability.json'), 0o600),
@@ -71,12 +71,16 @@ test('preflight covers the events state file, its lock and the notifier drop log
     session_notify: { enabled: true, secrets_file: await file(join(dir, 'notify-secrets.json'), 0o600), drop_log: drops } };
   const options = { configPath: await file(join(dir, 'mcp.json'), 0o600), sessionNotifyPaths };
   assert.deepEqual(privateFilePreflight(config, options), [], 'absent files are fine');
-  for (const path of [events, `${events}.lock`, drops]) await file(path, 0o644);
+  const loose = [events, `${events}.lock`, `${events}.revoke`, `${events}.auth`, drops, `${drops}.1`];
+  for (const path of loose) await file(path, 0o644);
   const reason = 'group_or_other_access';
   assert.deepEqual(privateFilePreflight(config, options), [
     { key: 'events_state_path', file: 'events.json', reason },
     { key: 'events_state_path', file: 'events.json.lock', reason },
+    { key: 'events_state_path', file: 'events.json.revoke', reason },
+    { key: 'events_state_path', file: 'events.json.auth', reason },
     { key: 'session_notify.drop_log', file: 'drops.jsonl', reason },
+    { key: 'session_notify.drop_log', file: 'drops.jsonl.1', reason },
   ]);
   assert.deepEqual(privateFilePreflight({ ...config, events_enabled: false, session_notify: { ...config.session_notify, enabled: false } }, options), [],
     'files of a disabled feature are not checked');
@@ -87,9 +91,10 @@ test('preflight covers the events state file, its lock and the notifier drop log
   const alerts = [];
   const health = createHealthReporter({ alert: event => alerts.push(`${event.recovered} ${event.subject}`) });
   reportPreflight(health, config, options);
-  const subjects = ['events_state_path:events.json', 'events_state_path:events.json.lock', 'session_notify.drop_log:drops.jsonl'];
+  const subjects = ['events_state_path:events.json', 'events_state_path:events.json.lock', 'events_state_path:events.json.revoke',
+    'events_state_path:events.json.auth', 'session_notify.drop_log:drops.jsonl', 'session_notify.drop_log:drops.jsonl.1'];
   assert.deepEqual(alerts.splice(0), subjects.map(subject => `false ${subject}`));
-  for (const path of [events, `${events}.lock`, drops]) await chmod(path, 0o600);
+  for (const path of loose) await chmod(path, 0o600);
   reportPreflight(health, config, options); reportPreflight(health, config, options);
   assert.deepEqual(alerts, subjects.map(subject => `true ${subject}`), 'one recovery each');
 });
