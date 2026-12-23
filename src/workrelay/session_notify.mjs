@@ -667,7 +667,10 @@ export async function sendTestEvent(target, event, { transport, now = Date.now }
 const BUSY = new Set(['running', 'blocked_on_permission']);
 const COMPLETION_MAX_AGE_MS = 72 * 60 * MINUTE;
 const DAY = 24 * 60 * MINUTE;
+const YEAR = 365 * DAY;
 const MAX_FAILURE_KINDS = 8;
+// The rate-limited event types (enqueue with limited: true), the only ones ever deferred.
+const DEFERRABLE = new Set(['stalled', 'child_failed', 'unobservable']);
 // Saved state: a time that Date can represent, and a plain object.
 const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -728,26 +731,31 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // lack valid times (NaN is saved as null; past 8.64e15 is no date), lists or
   // whole events, each of which would make a later check or status read throw.
   // A valid expiry in the past is kept: such a target gets its last look (see tick).
+  // One further ahead than any TTL gives (a year, or a longer ttl) counts as invalid.
   function normalize(t) {
     let changed = false;
     const put = (object, key, value) => { object[key] = value; changed = true; };
     const drop = key => { delete t[key]; changed = true; };
     if (!validTime(t.registered_at)) put(t, 'registered_at', now());
     // min: a registration time in the future must not give an invalid expiry again.
-    if (!validTime(t.expires_at)) put(t, 'expires_at', Math.min(t.registered_at, now()) + ttl);
+    if (!validTime(t.expires_at) || t.expires_at > now() + Math.max(ttl, YEAR)) put(t, 'expires_at', Math.min(t.registered_at, now()) + ttl);
     for (const key of ['outbox', 'notified']) if (!Array.isArray(t[key])) put(t, key, []);
+    // The trim to 20 writes no drop-log entry and keeps no undelivered copy:
+    // push never leaves more, so only a hand-edited file can hold them.
     const items = t.outbox.filter(item => isObject(item) && isObject(item.event)).slice(-20);
     if (items.length !== t.outbox.length) put(t, 'outbox', items);
     for (const item of t.outbox) {
-      if (!Number.isFinite(item.next_at)) put(item, 'next_at', now());
+      // 5 minutes is the longest retry delay (see deliver); a later time would hold the event back.
+      if (!Number.isFinite(item.next_at) || item.next_at > now() + 5 * MINUTE) put(item, 'next_at', now());
       if (!Number.isSafeInteger(item.attempts) || item.attempts < 0) put(item, 'attempts', 0);
     }
     if (t.undelivered !== undefined) {
       if (!isObject(t.undelivered) || !isObject(t.undelivered.event)) drop('undelivered');
       else if (!validTime(t.undelivered.dropped_at)) put(t.undelivered, 'dropped_at', now());
     }
+    // Any other type is never deferred; its summary could throw on every check.
     const d = t.deferred;
-    if (d !== undefined && !(isObject(d) && typeof d.type === 'string' && isObject(d.fields) &&
+    if (d !== undefined && !(isObject(d) && DEFERRABLE.has(d.type) && isObject(d.fields) &&
         (d.type !== 'child_failed' || Array.isArray(d.fields.child_session_ids)))) drop('deferred');
     return changed;
   }
@@ -1344,9 +1352,11 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const overdue = new Set();
   const overdueDone = t => (t.watch_failures ?? 0) >= OVERDUE_WATCH_FAILURES ||
     !t.watch_failures && !(t.outbox ?? []).length && !(t.saw_work && t.idle_streak === 1);
-  // Checks that throw are logged once, then again for a new kind of error
-  // (name and code), when more targets fail than before, or once a day; a tick
-  // without any failure starts over. The highest count is kept, not the last
+  // Checks that throw are logged once per kind of error (name and code; one
+  // line each, also when several are new in one tick, at most
+  // MAX_FAILURE_KINDS), then again when more targets fail than before, or once
+  // a day (one line, naming the first error); a tick without any failure starts
+  // over. The highest count is kept, not the last
   // one, so a flapping count does not log on every tick. Closed shape: no
   // message text, session id or URL. `targets` counts the targets whose own
   // check failed (0: the tick failed outside them).
@@ -1358,12 +1368,12 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     const { seen, high, at } = checkFailures;
     let time; try { time = now(); } catch { /* the clock itself may be what failed */ }
     // Past MAX_FAILURE_KINDS a new kind is not logged on its own.
-    const fresh = seen.size < MAX_FAILURE_KINDS ? kinds.find(kind => !seen.has(kind)) : undefined;
-    for (const kind of kinds) if (seen.size < MAX_FAILURE_KINDS) seen.add(kind);
+    const fresh = [];
+    for (const kind of kinds) if (!seen.has(kind) && seen.size < MAX_FAILURE_KINDS) { seen.add(kind); fresh.push(kind); }
     checkFailures.high = Math.max(high, count);
-    if (fresh === undefined && count <= high && !(time - (at ?? time) >= DAY)) { checkFailures.at ??= time; return; }
+    if (!fresh.length && count <= high && !(time - (at ?? time) >= DAY)) { checkFailures.at ??= time; return; }
     checkFailures.at = time;
-    log(`session notify check failed: ${fresh ?? kinds[0]} targets=${count}`);
+    for (const kind of fresh.length ? fresh : [kinds[0]]) log(`session notify check failed: ${kind} targets=${count}`);
   }
   let running = false;
   async function tick() {

@@ -1228,15 +1228,15 @@ test('dec23 w7 A3: a repair that cannot be saved is logged once as not saved', {
 });
 
 // `errors`: session -> the error its check throws (none: the check works).
-function failingNotifier(errors) {
+function failingNotifier(errors, ids = [S, S2, S3]) {
   const logs = [];
   let clock = 1_000_000;
   const notifier = createSessionNotifier({ now: () => clock, log: line => logs.push(line), watch: async id => ({ session_id: id, title: 'x', directory: '/work/dd',
     runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, idle_at: null, running_children: 0, failed_children: [],
     get pending() { if (errors[id]) throw errors[id]; return []; } }) });
-  for (const id of [S, S2, S3]) notifier.set(id, { url: URL_OK });
+  for (const id of ids) notifier.set(id, { url: URL_OK });
   return { logs, tick: async (times = 1) => { for (let i = 0; i < times; i++) { clock += 30000; await notifier.tick(); } }, advance: ms => { clock += ms; },
-    armed: () => { for (const id of [S, S2, S3]) notifier.armed(id); } };
+    armed: () => { for (const id of ids) notifier.armed(id); } };
 }
 const failure = (name, targets, code = 'none') => `session notify check failed: error=${name} code=${code} targets=${targets}`;
 
@@ -1266,6 +1266,81 @@ test('dec23 w7 A4: a lasting failure is logged once a day, and at most 8 kinds a
   assert.equal(h.logs.length, 2 + 7); assert.equal(h.logs.at(-1), failure('Error', 1, 'E_KIND_6'));
   h.advance(24 * 3600_000); await h.tick(2);
   assert.equal(h.logs.length, 10); assert.equal(h.logs.at(-1), failure('Error', 1, 'E_KIND_11'));
+});
+
+// Dec 23 wave 8, L1-L3 and L7: saved values that are valid but impossible, and several new kinds at once.
+test('dec23 w8 L1: an expiry further ahead than any TTL is replaced; a year or a longer ttl_hours is kept', async t => {
+  const HOUR = 3600_000, TTL = 72 * HOUR, YEAR = 365 * 24 * HOUR;
+  let clock = 1_000_000;
+  const now = () => clock;
+  const far = await savedState(t, { [S]: { expires_at: 8e15 } }, { now });
+  const h = plainNotifier(far.statePath, { now });
+  assert.equal(Date.parse(h.notifier.get(S).expires_at), clock + TTL);
+  assert.deepEqual(h.logs, [repairedLine(1)]);
+  await h.notifier.tick();
+  clock += TTL; await h.notifier.tick();
+  assert.equal(h.notifier.get(S).enabled, false);
+  const long = { ttl_hours: 2 * 365 * 24 };
+  for (const [ahead, settings, repaired] of [[400 * HOUR, undefined, false], [YEAR, undefined, false], [YEAR + 1, undefined, true],
+    [2 * YEAR, long, false], [2 * YEAR + 1, long, true]]) {
+    const { statePath } = await savedState(t, { [S]: { expires_at: clock + ahead } }, { now, settings });
+    const n = plainNotifier(statePath, { now, settings });
+    assert.deepEqual(n.logs, repaired ? [repairedLine(1)] : [], `${ahead}`);
+    if (!repaired) assert.equal(Date.parse(n.notifier.get(S).expires_at), clock + ahead);
+  }
+});
+
+test('dec23 w8 L2: a queued event with a retry time past the longest delay is sent on the first tick', async t => {
+  let clock = 1_000_000;
+  const now = () => clock, event = { type: 'workrelay.session.finished', event_id: 'evt_ok' };
+  const load = async next_at => {
+    const { statePath } = await savedState(t, { [S]: { outbox: [{ event, attempts: 1, next_at }] } }, { now });
+    return plainNotifier(statePath, { now });
+  };
+  for (const next_at of [1e300, clock + 300_001]) {
+    const h = await load(next_at); await h.notifier.tick();
+    assert.deepEqual([h.sent.map(item => item.event_id), h.logs], [['evt_ok'], [repairedLine(1)]], `${next_at}`);
+  }
+  for (const ahead of [60_000, 300_000]) { // a real retry time is waited for
+    const h = await load(clock + ahead); await h.notifier.tick();
+    assert.deepEqual([h.sent, h.logs], [[], []], `${ahead}`);
+    clock += ahead; await h.notifier.tick();
+    assert.deepEqual(h.sent.map(item => item.event_id), ['evt_ok']);
+  }
+});
+
+test('dec23 w8 L3: a saved deferred event of a type that is never deferred is removed; a real one is sent', async t => {
+  let clock = 1_000_000;
+  const now = () => clock;
+  for (const type of ['permission_asked', 'finished']) {
+    const { statePath } = await savedState(t, { [S]: { deferred: { type, fields: {} } } }, { now });
+    const h = plainNotifier(statePath, { now });
+    await h.notifier.tick(); await h.notifier.tick();
+    assert.deepEqual([h.logs, h.sent], [[repairedLine(1)], []], type);
+  }
+  // The signature is that of plainNotifier's view: progress would drop a deferred stall.
+  const { statePath } = await savedState(t, { [S]: { deferred: { type: 'stalled', fields: { title: 'x', idle_minutes: 12 } }, last_limited_at: clock,
+    signature: JSON.stringify([1, 'running', 0, 0]), last_progress_at: clock, output_at: clock, stall_sent: true } }, { now });
+  const h = plainNotifier(statePath, { now });
+  await h.notifier.tick(); assert.deepEqual(h.sent, [], 'inside the interval');
+  clock += 120_000; await h.notifier.tick(); await h.notifier.tick();
+  assert.deepEqual(h.sent.map(item => [item.type, item.idle_minutes]), [['workrelay.session.stalled', 12]]);
+  assert.deepEqual(h.logs, []);
+});
+
+test('dec23 w8 L7: each new kind of failure in one tick gets its own line, at most 8', async () => {
+  const coded = code => Object.assign(Error('hunter2'), { code });
+  const h = failingNotifier({ [S]: new TypeError('hunter2'), [S2]: coded('EACCES') });
+  await h.tick();
+  const expected = [failure('TypeError', 2), failure('Error', 2, 'EACCES')];
+  assert.deepEqual(h.logs, expected);
+  await h.tick(); assert.deepEqual(h.logs, expected);
+  h.advance(24 * 3600_000); h.armed(); await h.tick();
+  assert.deepEqual(h.logs, [...expected, failure('TypeError', 2)], 'the daily line stays single');
+  const ids = Array.from({ length: 10 }, (_, i) => sid(i));
+  const many = failingNotifier(Object.fromEntries(ids.map((id, i) => [id, coded('E_KIND_' + i)])), ids);
+  await many.tick(2);
+  assert.deepEqual(many.logs, ids.slice(0, 8).map((_, i) => failure('Error', 10, 'E_KIND_' + i)));
 });
 
 // Dec 22 wave 5, B2: private JSON helpers.

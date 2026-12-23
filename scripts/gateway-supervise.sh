@@ -51,7 +51,8 @@ alert() {  # time-limited (given timeout(1)), so a hung command cannot stop supe
     [ "$unlimited_logged" = 1 ] || log "alert command not time-limited: timeout not found"
     unlimited_logged=1
     # exec, so that (as with timeout) $ALERT never names a function or builtin.
-    (exec "$ALERT" "$1") >/dev/null 2>&1 < /dev/null || rc=$?
+    # --: a name starting with - is no option of exec (timeout needs no --).
+    (exec -- "$ALERT" "$1") >/dev/null 2>&1 < /dev/null || rc=$?
   fi
   [ "$rc" -eq 0 ] || log "alert command failed: exit=$rc"
   return 0

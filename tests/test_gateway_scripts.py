@@ -547,6 +547,21 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
         self.assertIn('alert command failed: exit=7\n', (self.g / 'supervise.log').read_text())
 
+    def test_supervise_alert_name_starting_with_a_dash_without_timeout(self):
+        hook, alerts = self.alert_hook()
+        private = self.tmp / 'dash'
+        private.mkdir(mode=0o700)
+        shutil.copy(hook, private / '-alert')
+        path = f'{private}{os.pathsep}{self.path_without_timeout()}'
+        self.assertEqual(self.start().returncode, 0)
+        (self.g / 'supervise.state').write_text('failed\n')
+        r = self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT='-alert')
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(alerts(), ['workrelay gateway is running again'])
+        log = (self.g / 'supervise.log').read_text()
+        self.assertIn('alert command not time-limited: timeout not found\n', log)
+        self.assertNotIn('alert command failed', log)
+
     def test_supervise_logs_a_missing_timeout_once_per_process(self):
         hook, alerts = self.alert_hook()
         proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'PATH': self.path_without_timeout(),
