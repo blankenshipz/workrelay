@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
-import { createSessionNotifier, lostResume, readPrivateJSON, writePrivateJSON, RESUME_CUT_OFF_WINDOW_MS, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
+import { createSessionNotifier, createDefaultTargets, lostResume, readPrivateJSON, writePrivateJSON, RESUME_CUT_OFF_WINDOW_MS, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
 
 const S = 'ses_root000000000000000001';
 const C = 'ses_child00000000000000001';
@@ -862,9 +862,9 @@ test('dec22 M4: only asks expire after 6 hours; finished and failed are kept for
 
 // Dec 22 wave 5, B1: state that could not be read at start is never overwritten.
 const S2 = 'ses_root000000000000000002', S3 = 'ses_root000000000000000003';
-function plainNotifier(statePath, { now = () => 1_000_000, sent = [] } = {}) {
+function plainNotifier(statePath, { now = () => 1_000_000, sent = [], settings, defaults } = {}) {
   const logs = [];
-  const notifier = createSessionNotifier({ statePath, now, log: line => logs.push(line),
+  const notifier = createSessionNotifier({ statePath, now, settings, defaults, log: line => logs.push(line),
     watch: async id => ({ session_id: id, title: 'x', directory: '/work/dd', runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, idle_at: null,
       running_children: 0, failed_children: [], task_outcome: 'no_task_intent', pending: [] }),
     transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
@@ -911,6 +911,77 @@ test('dec22 w5 B1: what was set or cleared while the state was unreadable wins t
   const state = await saved(statePath);
   assert.deepEqual(Object.keys(state.targets).sort(), [S2, S3]); assert.equal(state.targets[S2].url, 'https://other.example.com/x');
   assert.deepEqual(Object.keys(state.opt_out), [S]);
+});
+
+// An operator default for every session, attached automatically by create/message.
+const everySession = () => createDefaultTargets({ env: { WR_URL: 'https://default.example.com/x' }, entries: [{ name: 'ops', env: { url: 'WR_URL' } }] });
+
+test('dec22 w5 review: a saved opt-out beats a default attached automatically while the state was unreadable', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath).notifier;
+  seed.clear(S); seed.clear(S2); seed.clear(S3);
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath, { defaults: everySession() });
+  for (const id of [S2, S3]) assert.equal((await h.notifier.attachDefault(id)).default_target, 'ops');
+  await h.notifier.attachDefault(S2, { explicit: true }); // asked for by the caller: wins
+  await fs.chmod(dir, 0o700);
+  assert.equal(await h.notifier.attachDefault(S), null, 'an attach whose own save recovers the state reports the opt-out');
+  const state = await saved(statePath);
+  assert.deepEqual(Object.keys(state.targets), [S2]); assert.deepEqual(Object.keys(state.opt_out).sort(), [S, S3]);
+  assert.equal(h.notifier.get(S3).opted_out, true);
+});
+
+test('dec22 w5 review: a saved per-call target beats a default attached automatically while the state was unreadable', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  let clock = 1_000_000;
+  const now = () => clock;
+  const seed = plainNotifier(statePath, { now }).notifier;
+  seed.set(S, { url: URL_OK }); seed.set(S2, { url: URL_OK });
+  await fs.chmod(dir, 0o755); clock += 100 * 3600_000; // past the saved TTL
+  const h = plainNotifier(statePath, { now, defaults: everySession() });
+  await h.notifier.attachDefault(S); h.notifier.armed(S);
+  await h.notifier.attachDefault(S2); await h.notifier.attachDefault(S2, { explicit: true });
+  const { expires_at } = h.notifier.get(S);
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  const { targets } = await saved(statePath);
+  assert.equal(targets[S].url, URL_OK); assert.equal(targets[S].default_name, undefined);
+  assert.equal(targets[S].armed_at, clock, 'the work started meanwhile is still watched');
+  assert.equal(h.notifier.get(S).expires_at, expires_at);
+  assert.equal(targets[S2].default_name, 'ops', 'an explicit attach wins');
+});
+
+test('dec22 w5 review: a merge keeps max_targets and the agent limit, newest first', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  let clock = 1_000_000;
+  const now = () => clock++, settings = { max_targets: 2 };
+  const seed = plainNotifier(statePath, { now, settings }).notifier;
+  seed.set(S, { url: URL_OK }); seed.set(S2, { url: URL_OK });
+  const state = await saved(statePath);
+  state.agents = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => ['ses_agent' + String(i).padStart(17, '0'), { agent: 'old', until: clock + 3600_000 }]));
+  await fs.writeFile(statePath, JSON.stringify(state));
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath, { now, settings });
+  h.notifier.set(S3, { url: URL_OK }); h.notifier.rememberAgent(S3, 'new');
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  const merged = await saved(statePath);
+  assert.deepEqual(Object.keys(merged.targets).sort(), [S2, S3]);
+  assert.equal(Object.keys(merged.agents).length, 1000); assert.equal(merged.agents[S3].agent, 'new');
+});
+
+test('dec22 w5 review: unreadable state is logged once at start, and flush says whether it saved', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  assert.equal(plainNotifier(statePath).notifier.flush(), 'nothing_to_save');
+  plainNotifier(statePath).notifier.set(S, { url: URL_OK });
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath);
+  assert.deepEqual(h.logs, ['session notify state not saved: existing state unreadable']);
+  h.notifier.set(S2, { url: URL_OK });
+  assert.equal(h.notifier.flush(), 'blocked'); assert.equal(h.logs.length, 1);
+  await fs.chmod(dir, 0o700);
+  assert.equal(h.notifier.flush(), 'flushed');
+  assert.deepEqual(Object.keys((await saved(statePath)).targets).sort(), [S, S2]);
+  await fs.chmod(dir, 0o755);
+  assert.equal(h.notifier.flush(), 'failed');
 });
 
 test('dec22 w5 B1: a target merged after its TTL still gets its one last look', async t => {

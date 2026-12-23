@@ -149,15 +149,12 @@ export function createHealthReporter({ log = () => {}, alert, now = Date.now } =
   };
 }
 
-// Saves the notifier's in-memory state. A notifier without its own flush() has
-// rememberAgent(), which saves the whole state even when, as here, it is given
-// nothing to remember. An empty notifier is skipped: there is nothing to lose.
+// Saves the notifier's in-memory state. flush() says when it could not:
+// `blocked` (the existing state file is unreadable), `failed` or `nothing_to_save`.
 async function flushNotifier(notifier) {
   if (!notifier) return 'none';
-  if (typeof notifier.flush === 'function') await notifier.flush();
-  else if (typeof notifier.rememberAgent === 'function' && notifier.size?.() > 0) notifier.rememberAgent();
-  else return 'nothing_to_save';
-  return 'flushed';
+  const outcome = await notifier.flush();
+  return ['blocked', 'failed', 'nothing_to_save'].includes(outcome) ? outcome : 'flushed';
 }
 // Where an uncaught error came from: up to five `file:line` pairs, no message
 // text (it can quote request data) and no directories.

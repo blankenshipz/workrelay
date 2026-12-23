@@ -418,7 +418,7 @@ test('operator alert command: a real process that ignores SIGTERM is gone afterw
   const started = new Promise(done => { ready = done; });
   const pending = createOperatorAlert({ command: ['/bin/sh', '-c', 'trap "" TERM; echo ready; while :; do read x </dev/zero; done'],
     spawnImpl: (file, args, options) => { child = spawn(file, args, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }); child.stdout.once('data', ready); return child; } })(EXPIRING);
-  t.after(() => child.kill('SIGKILL'));
+  t.after(() => child?.kill('SIGKILL'));
   await started;
   const exited = new Promise(done => child.once('exit', (_code, signal) => done(signal)));
   child.kill('SIGTERM');

@@ -698,19 +698,40 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const sessionAgents = new Map();
   // Sessions whose target came from the state file, until their first tick (see tick).
   const restored = new Set();
-  // Add saved entries; what was set or cleared in memory meanwhile wins.
+  // Sessions given an automatic default while the state file was unreadable
+  // (a saved opt-out or per-call target was not known then).
+  const automatic = new Set();
+  const maxAgents = Math.max(1000, maxTargets * 5);
+  const trimAgents = () => { while (sessionAgents.size > maxAgents) sessionAgents.delete(sessionAgents.keys().next().value); };
+  // A target is "settled" after its finished event until new work is seen.
+  const settled = t => t.finished_sent && !t.saw_work;
+  // Evict down to `limit`: settled targets first (oldest), then the oldest registrations.
+  function evict(limit) {
+    if (targets.size <= limit) return;
+    const order = [...targets].sort((a, b) => Number(settled(b[1])) - Number(settled(a[1])) || a[1].registered_at - b[1].registered_at);
+    for (const [id] of order.slice(0, targets.size - limit)) targets.delete(id);
+  }
+  // Add saved entries. What was set or cleared in memory meanwhile wins, but an
+  // automatic default gives way to a saved opt-out or a saved per-call target.
   function merge(state) {
     const savedTargets = Object.entries(state.targets ?? {}).filter(([id, t]) => SID.test(id) && t && typeof t === 'object' &&
       (typeof t.url === 'string' || typeof t.default_name === 'string' || t.default_pending === true || t.client_default === true && validClientID(t.client_id)) &&
-      !targets.has(id) && !optedOut.has(id));
-    const savedOptOuts = Object.entries(state.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until) && !targets.has(id) && !optedOut.has(id));
+      !optedOut.has(id) && (!targets.has(id) || automatic.has(id) && typeof t.url === 'string'));
+    const savedOptOuts = Object.entries(state.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until) &&
+      !optedOut.has(id) && (!targets.has(id) || automatic.has(id) && until > now()));
     const savedAgents = Object.entries(state.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
       (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until) && !sessionAgents.has(id));
-    for (const [id, t] of savedTargets) { targets.set(id, t); restored.add(id); }
-    for (const [id, until] of savedOptOuts) optedOut.set(id, until);
+    for (const [id, t] of savedTargets) {
+      const replaced = targets.get(id);
+      if (replaced) arm(t, replaced.armed_at); // work started meanwhile is reported to the saved target
+      targets.set(id, t); restored.add(id);
+    }
+    for (const [id, until] of savedOptOuts) { targets.delete(id); optedOut.set(id, until); }
+    automatic.clear();
     const newer = [...sessionAgents]; // Map order is the eviction order: saved ones are older
     sessionAgents.clear();
     for (const [id, a] of [...savedAgents, ...newer]) sessionAgents.set(id, a);
+    evict(maxTargets); trimAgents();
   }
   // blocked: the state file could not be read safely yet (for example a restore
   // reset the directory mode). It is never overwritten until it was loaded.
@@ -718,20 +739,23 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   function load() {
     if (!blocked) return true;
     const state = loadState(statePath);
-    if (!state) return false;
+    if (!state) {
+      if (!blockedLogged) log('session notify state not saved: existing state unreadable');
+      blockedLogged = true; return false;
+    }
     merge(state); blocked = false;
     return true;
   }
   load();
+  // Returns the outcome as the gateway exit line reports it.
   const persist = () => {
-    if (!statePath) return;
-    if (!load()) {
-      if (!blockedLogged) log('session notify state not saved: existing state unreadable');
-      blockedLogged = true; return;
-    }
-    try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); }
-    catch { log('session notify state not saved'); }
+    if (!statePath) return 'nothing_to_save';
+    if (!load()) return 'blocked';
+    try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); return 'flushed'; }
+    catch { log('session notify state not saved'); return 'failed'; }
   };
+  // Last save before exit. An empty state is skipped: there is nothing to lose.
+  const flush = () => !blocked && !targets.size && !optedOut.size && !sessionAgents.size ? 'nothing_to_save' : persist();
   // The session's agent for this client (a remembered name applies only to the
   // client that set it). Expired entries are dropped.
   function agentOf(sessionID, clientID) {
@@ -749,7 +773,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (previous !== undefined && previous !== agent && clients.lookupExact(clientID, agent).state !== 'present') agent = previous;
     sessionAgents.delete(sessionID); // re-insert: Map order is the eviction order
     sessionAgents.set(sessionID, { agent, ...(validClientID(clientID) ? { client_id: clientID } : {}), until: at + ttl });
-    while (sessionAgents.size > Math.max(1000, maxTargets * 5)) sessionAgents.delete(sessionAgents.keys().next().value);
+    trimAgents();
   }
   const isOptedOut = (sessionID, at = now()) => {
     const until = optedOut.get(sessionID);
@@ -783,15 +807,11 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       reason: u.reason, ...(u.status ? { status: u.status } : {}), will_resend: 'after the next successful delivery to this target' } : null;
   }
 
-  // A target is "settled" after its finished event until new work is seen.
-  const settled = t => t.finished_sent && !t.saw_work;
-  function ensure(sessionID, at) {
+  // `auto`: attached by default, not asked for by the caller (see `automatic`).
+  function ensure(sessionID, at, { auto = false } = {}) {
+    if (auto && blocked) automatic.add(sessionID); else automatic.delete(sessionID);
     let t = targets.get(sessionID);
-    if (!t && targets.size >= maxTargets) {
-      // Evict a settled target first (oldest), else the oldest registration.
-      const order = [...targets].sort((a, b) => Number(settled(b[1])) - Number(settled(a[1])) || a[1].registered_at - b[1].registered_at);
-      targets.delete(order[0][0]);
-    }
+    if (!t) evict(maxTargets - 1);
     if (!t) { t = { notified: [], saw_work: false, outbox: [], armed_at: at, denials_since: at }; targets.set(sessionID, t); }
     if (!t.armed_at && !t.saw_work) t.armed_at = at; // a run ending after registration is reported
     t.registered_at = at; t.expires_at = Math.max(t.expires_at ?? 0, at + ttl);
@@ -856,18 +876,21 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const t = ensure(sessionID, at); applyDefault(t, entry, clientID); optedOut.delete(sessionID); persist();
       return publicStatus(sessionID, t);
     }
-    const free = () => { const t = targets.get(sessionID); if (stale(t)) { targets.delete(sessionID); persist(); return true; } return !t; };
+    // Saving can merge a state file that is readable again, which may replace
+    // the automatic target or opt the session out: report what is there now.
+    const attached = () => targets.has(sessionID) ? publicStatus(sessionID, targets.get(sessionID)) : null;
+    const free = () => { const t = targets.get(sessionID); if (stale(t)) { targets.delete(sessionID); persist(); } return !targets.has(sessionID); };
     if (!free()) {
       const t = targets.get(sessionID);
       // An automatic target follows the delegating client's own listener;
       // a per-call target is never replaced.
       if (!t.url && own.state === 'present' && !sameListener(t, clientID, own)) { applyClient(t, clientID, own); persist(); }
-      return publicStatus(sessionID, t);
+      return attached();
     }
     if (isOptedOut(sessionID, at)) return null;
     if (own.state === 'present') {
-      const t = ensure(sessionID, at); applyClient(t, clientID, own); persist();
-      return publicStatus(sessionID, t);
+      const t = ensure(sessionID, at, { auto: true }); applyClient(t, clientID, own); persist();
+      return attached();
     }
     if (!defaults.size || !defaults.mayMatch(clientID)) return null;
     // Match BEFORE creating an entry, so a session in an unmatched directory
@@ -878,15 +901,15 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (view) {
       const entry = defaults.match({ directory: view.directory, client_id: clientID });
       if (!entry) return null;
-      const t = ensure(sessionID, at); applyDefault(t, entry, clientID); persist();
-      return publicStatus(sessionID, t);
+      const t = ensure(sessionID, at, { auto: true }); applyDefault(t, entry, clientID); persist();
+      return attached();
     }
     // Native read unavailable: resolve on a later tick, but never evict for it.
     if (targets.size >= maxTargets) return null;
-    const t = ensure(sessionID, at);
+    const t = ensure(sessionID, at, { auto: true });
     Object.assign(t, { default_pending: true, client_id: clientID });
     persist();
-    return publicStatus(sessionID, t);
+    return attached();
   }
   async function resolvePending(sessionID, t, view) {
     if (!t?.default_pending) return;
@@ -976,10 +999,13 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // tool returns still has idle_at > armed_at and is reported.
   function armed(sessionID, at = now()) {
     const t = targets.get(sessionID); if (!t) return;
+    arm(t, at); persist();
+  }
+  function arm(t, at) {
     // Not yet "saw work": a queued message may not have started. Completion
     // needs an observed busy tree or a root idle transition after `at`.
     t.saw_work = false; t.armed_at = at; t.finished_sent = false; t.last_progress_at = now(); t.output_at = now(); t.stall_sent = false; t.tool_stall_sent = false; t.last_observed_at = 0;
-    t.expires_at = Math.max(t.expires_at, now() + ttl); persist();
+    t.expires_at = Math.max(t.expires_at, now() + ttl);
   }
 
   const IMPORTANT = new Set(['permission_asked', 'permission_auto_denied', 'finished', 'failed']);
@@ -1308,7 +1334,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // hold an undelivered important event (bounded).
   const undeliveredFor = (clientID, agent) => [...targets].filter(([, t]) => t.undelivered && t.client_default && t.client_id === clientID && t.listener_agent === agent)
     .slice(-10).map(([id, t]) => ({ session_id: id, ...undeliveredView(t) }));
-  return { set, clear, get, status, test, attachDefault, armed, undelivered, undeliveredFor, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
+  return { set, clear, get, status, test, attachDefault, armed, undelivered, undeliveredFor, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, flush, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
     size: () => targets.size,
     start() { if (!timer) { timer = setInterval(() => { void tick().catch(() => {}); }, settings.poll_interval_ms ?? 30000); timer.unref?.(); } },
     stop() { clearInterval(timer); timer = undefined; } };

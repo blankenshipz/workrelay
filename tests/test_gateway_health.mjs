@@ -473,8 +473,10 @@ test('exit handlers save the notifier state, log one line without error text and
   };
   let saved = 0;
   assert.deepEqual(await run('SIGTERM', [], { flush: async () => { saved++; } }), [143, 'gateway exit: signal=SIGTERM notifier_state=flushed']);
-  assert.deepEqual(await run('SIGINT', [], { size: () => 1, rememberAgent: () => { saved++; } }), [130, 'gateway exit: signal=SIGINT notifier_state=flushed']);
+  assert.deepEqual(await run('SIGINT', [], { flush: () => { saved++; return 'flushed'; } }), [130, 'gateway exit: signal=SIGINT notifier_state=flushed']);
   assert.equal(saved, 2);
+  for (const outcome of ['blocked', 'failed', 'nothing_to_save'])
+    assert.deepEqual(await run('SIGTERM', [], { flush: () => outcome }), [143, `gateway exit: signal=SIGTERM notifier_state=${outcome}`]);
   assert.deepEqual(await run('SIGTERM', [], undefined), [143, 'gateway exit: signal=SIGTERM notifier_state=none']);
   assert.match((await run('SIGTERM', [], { flush: () => new Promise(() => {}) }, { flushMs: 10 }))[1], /notifier_state=timeout$/);
   assert.match((await run('SIGTERM', [], { flush: () => { throw Error(SECRET); } }))[1], /notifier_state=failed$/);
