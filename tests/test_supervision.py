@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -142,6 +143,24 @@ class SupervisionTests(unittest.TestCase):
             self.assertNotIn(hidden, clean)
         self.assertEqual(len(redact_text("x" * 100, 10)), 10)
         self.assertEqual(redact_text("x" * 64001), "[oversized assistant text omitted]")
+
+    def test_redact_credential_urls_of_any_scheme(self):
+        for url, clean in (
+                ("https://user:hidden@example.test/path", "https://[REDACTED]@example.test/path"),
+                ("postgres://admin:hidden@db/app", "postgres://[REDACTED]@db/app"),
+                ("redis://:hidden@cache:6379/0", "redis://[REDACTED]@cache:6379/0"),
+                ("mongodb+srv://app:hidden@cluster.example.test/db", "mongodb+srv://[REDACTED]@cluster.example.test/db"),
+                ("AMQP://u:hid:hidden@mq", "AMQP://[REDACTED]@mq"),
+                ("DB_postgres://admin:hidden@db/app", "DB_postgres://[REDACTED]@db/app")):
+            self.assertEqual(redact_text(f"before {url} after"), f"before {clean} after")
+        for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path"):
+            self.assertEqual(redact_text(url), url)
+
+    def test_url_redaction_is_fast_on_long_hostile_text(self):
+        started = time.monotonic()
+        for text in ("a." * 32000, "a://" + ":" * 63000, "a://b:" * 10000):
+            redact_text(text)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_missing_and_stale_session_fail_closed(self):
         self.client.session = None

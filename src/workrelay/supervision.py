@@ -131,7 +131,9 @@ def redact_text(text, limit=8000):
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", "[REDACTED JWT]", text)
     text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret|token|authorization)[\"']?\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s&,;]+)",
                   r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)(https?://)[^\s/@]+:[^\s/@]+@", r"\1[REDACTED]@", text)
+    # user:password@ (or :password@) in a URL of any scheme. The bounded scheme
+    # and the colon-free user keep this linear on long hostile text.
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)[^\s/@:]*:[^\s/@]+@", r"\1[REDACTED]@", text)
     return text[:limit]
 
 

@@ -10,7 +10,9 @@
 # text as its single argument when the state changes: the gateway was restarted,
 # a restart failed (once, not for every further failed attempt), or it is back
 # after failed attempts. The state is kept in $WORKRELAY_GATEWAY_DIR/supervise.state
-# so --once from cron does not repeat an alert either.
+# so --once from cron does not repeat an alert either. The command is stopped
+# after WORKRELAY_SUPERVISE_ALERT_TIMEOUT seconds (1-300, default 30); a failed or
+# stopped one is logged with its exit code only (124 = timed out).
 # start-gateway.sh is run with WORKRELAY_REPAIR_MODES=1 (tighten-only repair of
 # private modes, e.g. after a restore).
 #   gateway-supervise.sh           run forever (systemd user unit / nohup)
@@ -28,6 +30,8 @@ NODE=${WORKRELAY_NODE:-node}
 INTERVAL=${WORKRELAY_SUPERVISE_INTERVAL:-60}
 BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
+ALERT_TIMEOUT=${WORKRELAY_SUPERVISE_ALERT_TIMEOUT:-30}
+[[ "$ALERT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$ALERT_TIMEOUT" -le 300 ] || ALERT_TIMEOUT=30
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
 STATE_FILE=$G/supervise.state
@@ -35,7 +39,13 @@ export WORKRELAY_ROOT=$ROOT WORKRELAY_GATEWAY_DIR=$G WORKRELAY_SRC=$SRC WORKRELA
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
-alert() { [ -n "$ALERT" ] && "$ALERT" "$1" >/dev/null 2>&1 < /dev/null; return 0; }
+alert() {  # time-limited, so a hung command cannot stop supervision
+  local rc=0
+  [ -n "$ALERT" ] || return 0
+  timeout -k 2 "$ALERT_TIMEOUT" "$ALERT" "$1" >/dev/null 2>&1 < /dev/null || rc=$?
+  [ "$rc" -eq 0 ] || log "alert command failed: exit=$rc"
+  return 0
+}
 pid_of() { head -c 32 "$G/gateway.pid" 2>/dev/null | tr -dc 0-9; }
 # is_gateway, proc_start and stop_gateway are the same as in start-gateway.sh.
 # True only when $1 is a live node process (or the $NODE shell wrapper around one; then

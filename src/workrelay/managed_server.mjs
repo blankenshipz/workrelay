@@ -38,7 +38,9 @@ export function managedText(value, limit = 4000) {
     .replace(/\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
     .replace(/\b(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|(?:sk-|gh[pousr]_|github_pat_|whsec_)[A-Za-z0-9_+/=-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi, '[REDACTED]')
     .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)(?:["']?)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
-    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@[^\s]+/gi, '[REDACTED_URL]')
+    // user:password@ (or :password@) in a URL of any scheme. The bounded scheme and
+    // the colon-free user keep this linear on long hostile text.
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:]*:[^\s/@]+@[^\s]+/gi, '[REDACTED_URL]')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   return { text: safe.slice(0, limit), source: 'untrusted_session_text', redacted: safe !== value,
     ...(safe.length > limit ? { omission: 'text_truncated', truncated: true } : {}) };

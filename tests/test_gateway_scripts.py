@@ -501,6 +501,35 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(len(alerts()), 4)
         self.assertIn('running again', alerts()[3])
 
+    def test_supervise_alert_command_is_time_limited(self):
+        hook = self.tmp / 'alert.sh'
+        hook.write_text('#!/bin/sh\nsleep 30\n')
+        hook.chmod(0o700)
+        self.assertEqual(self.start().returncode, 0)
+        # The gateway is up, so only the "running again" alert takes time.
+        (self.g / 'supervise.state').write_text('failed\n')
+        started = time.monotonic()
+        r = self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=str(hook), WORKRELAY_SUPERVISE_ALERT_TIMEOUT='1')
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = (self.g / 'supervise.log').read_text()
+        self.assertEqual(log.count('alert command failed: exit=124'), 1, log)
+        self.assertNotIn(str(hook), log)
+
+    def test_supervise_logs_only_failed_alert_commands(self):
+        hook, alerts = self.alert_hook()
+        self.assertEqual(self.start().returncode, 0)
+        for value in ('5', 'abc', '0', '301', '08', ''):  # invalid values mean the default
+            (self.g / 'supervise.state').write_text('failed\n')
+            r = self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook, WORKRELAY_SUPERVISE_ALERT_TIMEOUT=value)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(len(alerts()), 6)
+        self.assertNotIn('alert command failed', (self.g / 'supervise.log').read_text())
+        Path(hook).write_text('#!/bin/sh\nexit 7\n')
+        (self.g / 'supervise.state').write_text('failed\n')
+        self.assertEqual(self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertIn('alert command failed: exit=7\n', (self.g / 'supervise.log').read_text())
+
     def test_supervise_loop_backs_off(self):
         hook, alerts = self.alert_hook()
         proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'FAKE_MODE': 'exit',

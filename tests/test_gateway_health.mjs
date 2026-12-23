@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, writeFile, chmod, symlink, link, readFile, stat, readdi
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
+import { sessionNotifyPaths } from '../src/workrelay/session_notify.mjs';
 import { privateFileReason, privateDirReason, privateFilePreflight, reportPreflight, createHealthReporter, configFailureReason, installExitHandlers } from '../src/workrelay/gateway_health.mjs';
 import { createToolAudit } from '../src/workrelay/tool_audit.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
@@ -60,6 +61,37 @@ test('privateFilePreflight covers bridge json, capability, revocation, notify se
     { key: 'issuer_state_dir', file: 'oidc.sqlite', reason: 'group_or_other_access' },
   ]);
   assert.ok(!JSON.stringify(failures).includes(SECRET));
+});
+
+test('preflight covers the events state file, its lock and the notifier drop log', async () => {
+  const dir = await privateDir();
+  const events = join(dir, 'events.json'), drops = join(dir, 'drops.jsonl');
+  const config = { bridge_config: await file(join(dir, 'bridge.json'), 0o600), managed_supervisor_file: await file(join(dir, 'capability.json'), 0o600),
+    revocation_file: await file(join(dir, 'revocation.json'), 0o600), events_enabled: true, events_state_path: events,
+    session_notify: { enabled: true, secrets_file: await file(join(dir, 'notify-secrets.json'), 0o600), drop_log: drops } };
+  const options = { configPath: await file(join(dir, 'mcp.json'), 0o600), sessionNotifyPaths };
+  assert.deepEqual(privateFilePreflight(config, options), [], 'absent files are fine');
+  for (const path of [events, `${events}.lock`, drops]) await file(path, 0o644);
+  const reason = 'group_or_other_access';
+  assert.deepEqual(privateFilePreflight(config, options), [
+    { key: 'events_state_path', file: 'events.json', reason },
+    { key: 'events_state_path', file: 'events.json.lock', reason },
+    { key: 'session_notify.drop_log', file: 'drops.jsonl', reason },
+  ]);
+  assert.deepEqual(privateFilePreflight({ ...config, events_enabled: false, session_notify: { ...config.session_notify, enabled: false } }, options), [],
+    'files of a disabled feature are not checked');
+  const { drop_log: _, ...defaults } = config.session_notify;
+  await file(join(dir, 'session-notify-drops.jsonl'), 0o640);
+  assert.deepEqual(privateFilePreflight({ ...config, events_enabled: false, session_notify: defaults }, options), [
+    { key: 'session_notify.drop_log', file: 'session-notify-drops.jsonl', reason }], 'the default drop log is covered');
+  const alerts = [];
+  const health = createHealthReporter({ alert: event => alerts.push(`${event.recovered} ${event.subject}`) });
+  reportPreflight(health, config, options);
+  const subjects = ['events_state_path:events.json', 'events_state_path:events.json.lock', 'session_notify.drop_log:drops.jsonl'];
+  assert.deepEqual(alerts.splice(0), subjects.map(subject => `false ${subject}`));
+  for (const path of [events, `${events}.lock`, drops]) await chmod(path, 0o600);
+  reportPreflight(health, config, options); reportPreflight(health, config, options);
+  assert.deepEqual(alerts, subjects.map(subject => `true ${subject}`), 'one recovery each');
 });
 
 test('health reporter: one log line and one alert per distinct failure, re-armed by recovery', () => {

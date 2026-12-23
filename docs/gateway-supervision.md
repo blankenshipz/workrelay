@@ -81,6 +81,13 @@ message has no secrets): the gateway was restarted, a restart failed, or the
 gateway is back after failed attempts. Further failed attempts are only logged.
 `<gateway>/supervise.state` keeps this across `--once` runs.
 
+The alert command gets `WORKRELAY_SUPERVISE_ALERT_TIMEOUT` seconds (an integer
+from 1 to 300, default 30; any other value means 30). Then it gets SIGTERM, and
+SIGKILL 2 s later, so a hung command cannot stop supervision. A command that
+fails or is stopped writes one `alert command failed: exit=<code>` line to
+`supervise.log` (124 = timed out, 137 = had to be killed), without the command
+or the message. It is not run again for that state change.
+
 The supervisor always runs the start script with `WORKRELAY_REPAIR_MODES=1`.
 
 `--once` does one check and at most one restart (exit 1 if the restart

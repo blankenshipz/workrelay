@@ -35,6 +35,22 @@ test('visible text preserves meaning, redacts established credentials before tru
   assert.equal(managedText(undefined).omission, 'text_unavailable');
 });
 
+test('credential URLs are redacted for any scheme, other URLs are kept', () => {
+  for (const url of ['https://user:hidden@example.test/path', 'postgres://admin:hidden@db/app', 'redis://:hidden@cache:6379/0',
+    'mongodb+srv://app:hidden@cluster.example.test/db', 'AMQP://u:hid:hidden@mq', 'DB_postgres://admin:hidden@db/app']) {
+    const { text, redacted } = managedText(`before ${url} after`);
+    assert.match(text, /^before \S*\[REDACTED_URL\] after$/, url); assert.doesNotMatch(text, /hidden/); assert.equal(redacted, true);
+  }
+  for (const url of ['http://host:8080/a@b', 'ssh://git@host/repo', 'postgres://db:5432/app', 'https://example.test/path'])
+    assert.equal(managedText(url).text, url);
+});
+
+test('URL redaction stays fast on long hostile text', () => {
+  const started = performance.now();
+  for (const text of ['a.'.repeat(100000), 'a://' + ':'.repeat(200000), 'a://b:'.repeat(30000)]) managedText(text);
+  assert.ok(performance.now() - started < 3000);
+});
+
 test('managed registration read boundary is pinned, revoked, bounded and sanitized', async () => {
   const b = { enabled: true, revoked: false, issuer: 'https://issuer.test', audience: 'https://issuer.test/mcp',
     subject: 'alice', client_id: client, server: 'http://127.0.0.1:12345', service_registration: '/private/service.json', client_service_module: '/private/service.mjs' };
