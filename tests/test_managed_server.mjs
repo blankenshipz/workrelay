@@ -39,22 +39,30 @@ test('credential URLs are redacted for any scheme, other URLs are kept', () => {
   for (const url of ['https://user:hidden@example.test/path', 'postgres://admin:hidden@db/app', 'redis://:hidden@cache:6379/0',
     'mongodb+srv://app:hidden@cluster.example.test/db', 'AMQP://u:hid:hidden@mq', 'DB_postgres://admin:hidden@db/app',
     'postgres://u:hid/den@h', 'postgres://u:hid@den@h/db', 'redis://:12345@h', 'postgres://u:123?hidden@h',
-    'postgres://u[1]:hidden@h', 'postgres://[u]:hidden@h', 'postgres://[abc]:12345@h', 'postgres://[a:b]@h', `postgres://u:${'hidden'.repeat(100)}@h`]) {
+    'postgres://u[1]:hidden@h', 'postgres://[u]:hidden@h', 'postgres://[abc]:12345@h', 'postgres://[a:b]@h', `postgres://u:${'hidden'.repeat(100)}@h`,
+    'file://u:hidden@h/share', 'file://user:hidden@host/x', 'file://C:hidden@h', 'postgres://[a:b%25x]@h',
+    'http://u:hidden@[fe80::1%25eth0]:80/']) {
     const { text, redacted } = managedText(`before ${url} after`);
     assert.match(text, /^before (?:DB_)?\[REDACTED_URL\] after$/, url); assert.doesNotMatch(text, /hid|den|123/); assert.equal(redacted, true);
   }
+  // The first characters are not part of the scheme here, so they stay.
+  for (const [url, clean] of [['_file://u:hidden@h', '_[REDACTED_URL]'], ['fıle://u:hidden@h', 'fı[REDACTED_URL]'],
+    ['fıle://C:/x@y', 'fı[REDACTED_URL]']])
+    assert.equal(managedText(`before ${url} after`).text, `before ${clean} after`);
   for (const url of ['http://host:8080/a@b', 'ssh://git@host/repo', 'postgres://db:5432/app', 'https://example.test/path',
     'http://host:8080/a@b?x=1', 'http://[::1]:8080/a@b', 'https://example.test/p?x=a:b@c',
     '{"url":"http://host:8080","email":"a@b"}', "['http://h:8080','a@b']", 'file://C:/proj/node_modules/@types/node/index.d.ts',
     'jdbc:mysql://h:3306,h2:3306/db?x=a@b', '<http://h:8080>,a@b', '[x](http://h:80)[y](mailto:a@b)',
-    'http://[::1]:8080/x@y', 'http://[::1]/x@y'])
+    'http://[::1]:8080/x@y', 'http://[::1]/x@y',
+    'file://c:\\p\\a@b', 'file:///C:/p/@types/x', 'http://[fe80::1%25eth0]:8080/a@b', 'http://[fe80::1%eth0]/a@b'])
     assert.equal(managedText(url).text, url);
 });
 
 test('URL redaction stays fast on long hostile text', () => {
   const shapes = { dots: 'a.'.repeat(100000), colons: 'a://' + ':'.repeat(200000), users: 'a://b:'.repeat(33000),
     'long scheme, long tail': 'a'.repeat(64) + '://:' + 'x'.repeat(200000),
-    'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000) };
+    'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000),
+    'open brackets': ('a'.repeat(32) + '://[').repeat(2800) };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now(); managedText(text);
     const ms = performance.now() - started;

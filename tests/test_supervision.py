@@ -144,6 +144,19 @@ class SupervisionTests(unittest.TestCase):
         self.assertEqual(len(redact_text("x" * 100, 10)), 10)
         self.assertEqual(redact_text("x" * 64001), "[oversized assistant text omitted]")
 
+    def test_redact_headers_and_secrets_like_session_text(self):
+        for secret, clean in (
+                ("Cookie: session=hidden; second=hidden", "[REDACTED HEADER]"),
+                ("Set-Cookie: sid=hidden; Path=/; HttpOnly", "[REDACTED HEADER]"),
+                ('Authorization: Digest username="hidden", response="hidden"', "[REDACTED HEADER]"),
+                ("whsec_hidden+hid/den==", "[REDACTED TOKEN]"),
+                ("passwd=hidden", "passwd=[REDACTED]")):
+            with self.subTest(secret):
+                self.assertEqual(redact_text(f"before\n{secret}\nnext line"), f"before\n{clean}\nnext line")
+        for text in ("Fix the cookie banner", "see token bucket docs"):
+            self.assertEqual(redact_text(text), text)
+        self.assertEqual(redact_text('{"cookie": "sid=hidden", "n": 1}'), '{"cookie": [REDACTED], "n": 1}')
+
     def test_redact_credential_urls_of_any_scheme(self):
         for url, clean in (
                 ("https://user:hidden@example.test/path", "https://[REDACTED]@example.test/path"),
@@ -160,19 +173,31 @@ class SupervisionTests(unittest.TestCase):
                 ("postgres://[u]:hidden@h", "postgres://[REDACTED]@h"),
                 ("postgres://[abc]:12345@h", "postgres://[REDACTED]@h"),
                 ("postgres://[a:b]@h", "postgres://[REDACTED]@h"),
-                ("postgres://u:" + "hidden" * 100 + "@h", "postgres://[REDACTED]@h")):
+                ("postgres://u:" + "hidden" * 100 + "@h", "postgres://[REDACTED]@h"),
+                ("file://u:hidden@h/share", "file://[REDACTED]@h/share"),
+                ("file://user:hidden@host/x", "file://[REDACTED]@host/x"),
+                ("_file://u:hidden@h", "_file://[REDACTED]@h"),
+                ("file://C:hidden@h", "file://[REDACTED]@h"),
+                ("fıle://u:hidden@h", "fıle://[REDACTED]@h"),
+                ("fıle://C:/x@y", "fıle://[REDACTED]@y"),
+                ("postgres://[a:b%25x]@h", "postgres://[REDACTED]@h"),
+                ("http://u:hidden@[fe80::1%25eth0]:80/", "http://[REDACTED]@[fe80::1%25eth0]:80/")):
             self.assertEqual(redact_text(f"before {url} after"), f"before {clean} after")
         for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path",
                     "http://host:8080/a@b?x=1", "http://[::1]:8080/a@b", "https://example.test/p?x=a:b@c",
                     '{"url":"http://host:8080","email":"a@b"}', "['http://h:8080','a@b']",
                     "file://C:/proj/node_modules/@types/node/index.d.ts",
                     "jdbc:mysql://h:3306,h2:3306/db?x=a@b", "<http://h:8080>,a@b",
-                    "[x](http://h:80)[y](mailto:a@b)", "http://[::1]:8080/x@y", "http://[::1]/x@y"):
+                    "[x](http://h:80)[y](mailto:a@b)", "http://[::1]:8080/x@y", "http://[::1]/x@y",
+                    "file://c:\\p\\a@b", "file:///C:/p/@types/x",
+                    "http://[fe80::1%25eth0]:8080/a@b", "http://[fe80::1%eth0]/a@b"):
             self.assertEqual(redact_text(url), url)
 
     def test_url_redaction_is_fast_on_long_hostile_text(self):
         for name, unit in (("dots", "a."), ("users", "a://b:"), ("matches", "a://b:x@"),
                            ("long schemes", "a" * 32 + "://:" + "x" * 256),
+                           ("open brackets", "a" * 32 + "://["),
+                           ("open zones", "a" * 32 + "://[::1%" + "a" * 64),
                            ("colons", "a://" + ":" * 63996),
                            ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
             text = unit * (64000 // len(unit))  # at the size cap; more is omitted unread

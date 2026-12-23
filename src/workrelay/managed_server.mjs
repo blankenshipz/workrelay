@@ -41,10 +41,13 @@ export function managedText(value, limit = 4000) {
     // user:password@ (or :password@) in a URL of any scheme. A password with an
     // unencoded / or @ runs to the last @ within 256 characters; one without either
     // may have any length. A port is not a password, so one of one to five digits
-    // and then / " ' , ) > ] is missed (u:123/x@h). A real [IPv6] host and file://
-    // (Windows drive paths) are skipped. The bounded scheme, the colon-free user and
-    // the 256 limit keep this linear on long hostile text.
-    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?<!(?<![a-z0-9+.-])file:\/\/)(?!\[[0-9a-f.]*:[0-9a-f:.]*\](?::\d|[/?#\s"',)>\]]|$))[^\s/@:]*:(?!\d{1,5}["',)>\]])(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
+    // and then / " ' , ) > ] is missed (u:123/x@h). A real [IPv6] host, with or
+    // without a %zone, is skipped. Of file:// URLs only the Windows drive form
+    // (file://C:/ or file://C:\) is skipped, so a one-letter user whose password
+    // starts with a slash is missed (file://u:/secret@h). The bounded scheme and
+    // zone, the colon-free user and the 256 limit keep this linear on long hostile
+    // text. \s here also covers \ufeff, so that character ends a URL.
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?!(?<=(?<![a-z0-9+.-])file:\/\/)[a-z]:[\\/])(?!\[[0-9a-f.]*:[0-9a-f:.]*(?:%[0-9a-z._~%-]{1,64})?\](?::\d|[/?#\s"',)>\]]|$))[^\s/@:]*:(?!\d{1,5}["',)>\]])(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   return { text: safe.slice(0, limit), source: 'untrusted_session_text', redacted: safe !== value,
     ...(safe.length > limit ? { omission: 'text_truncated', truncated: true } : {}) };
