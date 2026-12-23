@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
   TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
-import { createOperatorAlert, deliverWithRetry } from '../src/workrelay/permission_notify.mjs';
+import { createOperatorAlert, deliverWithRetry, serialQueue } from '../src/workrelay/permission_notify.mjs';
 import { TLS_CERT_FAILURE_REASONS } from '../src/workrelay/events.mjs';
 import { postNotifyEvent } from '../src/workrelay/session_notify.mjs';
 import { validateConfig } from '../src/workrelay/mcp.mjs';
@@ -353,7 +353,7 @@ test('operator alert webhook: certificate failures are final, timeouts are named
 
 test('operator alert reasons are documented', () => {
   const doc = readFileSync(new URL('../docs/mcp-local.md', import.meta.url), 'utf8');
-  for (const reason of [...Object.values(TLS_CERT_FAILURE_REASONS), 'build_failed', 'request_invalid'])
+  for (const reason of [...Object.values(TLS_CERT_FAILURE_REASONS), 'build_failed', 'request_invalid', 'queue_full'])
     assert.ok(doc.includes('`' + reason + '`'), reason);
 });
 
@@ -406,6 +406,58 @@ test('operator alert never rejects, and one failing channel does not affect the 
     { channel: 'webhook', outcome: 'delivered', attempts: 1 }]);
   const loop = {}; loop.self = loop;
   assert.deepEqual(await alert(loop), []);
+});
+
+// A webhook whose first answer is 503 and whose retry waits for release().
+function blockedAlert(extra = {}) {
+  const bodies = [], lines = [];
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const alert = createOperatorAlert({ webhookUrl: HOOK, log: line => lines.push(line), sleep: () => gate,
+    fetchImpl: async (_url, init) => { bodies.push(JSON.parse(init.body).event_id); return { status: bodies.length === 1 ? 503 : 200 }; }, ...extra });
+  return { alert, bodies, lines, release };
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const numbered = n => ({ ...EXPIRING, event_id: `e${n}` });
+
+test('operator alert webhook: a later alert waits for the retries of an earlier one', async () => {
+  const { alert, bodies, lines, release } = blockedAlert();
+  const first = alert(numbered(1)); await settle();
+  const second = alert(numbered(2)); await settle();
+  assert.deepEqual(bodies, ['e1'], 'the second alert is not sent while the first one waits');
+  release();
+  assert.deepEqual(await Promise.all([first, second]), [[{ channel: 'webhook', outcome: 'delivered', attempts: 2 }], [{ channel: 'webhook', outcome: 'delivered', attempts: 1 }]]);
+  assert.deepEqual(bodies, ['e1', 'e1', 'e2']);
+  await alert(numbered(3));
+  assert.equal(bodies.at(-1), 'e3', 'an emptied queue takes new alerts');
+  assert.deepEqual(lines, []);
+});
+
+test('operator alert: a waiting webhook does not delay the command', async () => {
+  const commands = [];
+  const { alert, bodies, release } = blockedAlert({ command: ['/usr/bin/true'], spawnImpl: () => ({
+    on(name, done) { if (name === 'exit') setImmediate(done, 0); }, stdin: { on() {}, end(text) { commands.push(JSON.parse(text).event_id); } } }) });
+  const all = [alert(numbered(1)), alert(numbered(2))];
+  await settle(); await settle(); await settle();
+  assert.deepEqual(commands, ['e1', 'e2']); assert.deepEqual(bodies, ['e1']);
+  release(); await Promise.all(all);
+});
+
+test('operator alert: past 16 waiting alerts a new one is dropped and logged', async () => {
+  const { alert, bodies, lines, release } = blockedAlert();
+  const all = Array.from({ length: 18 }, (_, n) => alert(numbered(n + 1)));
+  assert.deepEqual(await all[17], [{ channel: 'webhook', outcome: 'failed', reason: 'queue_full', attempts: 0 }]);
+  assert.deepEqual(lines, ['operator alert not delivered: type=workrelay.oauth.expiring channel=webhook reason=queue_full attempts=0']);
+  release();
+  assert.ok((await Promise.all(all.slice(0, 17))).every(([outcome]) => outcome.outcome === 'delivered'));
+  assert.deepEqual(bodies, ['e1', ...Array.from({ length: 17 }, (_, n) => `e${n + 1}`)]);
+  assert.equal(lines.length, 1);
+});
+
+test('serial queue: a task that throws or rejects does not block the next one', async () => {
+  const enqueue = serialQueue(), at = { type: 'x', channel: 'webhook' };
+  const results = await Promise.allSettled([enqueue(at, () => { throw Error('sync'); }), enqueue(at, async () => { throw Error('async'); }), enqueue(at, () => 'ran')]);
+  assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected', 'fulfilled']);
 });
 
 test('operator_alerts: optional, same command and URL rules as operator_approvals', () => {

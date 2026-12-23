@@ -152,26 +152,53 @@ async function runAlertCommand({ type, command, payload, spawnImpl, log }) {
   return result;
 }
 
+// Delivers the alerts of one channel one at a time, in the order they were
+// raised, so a retried failure cannot arrive after its own recovery. An idle
+// queue starts the task at once. Past `limit` waiting alerts (the receiver is
+// down) a new one is dropped and logged as queue_full, which bounds memory.
+// Tasks must not reject; one that does cannot block the queue.
+export function serialQueue({ limit = 16 } = {}) {
+  let tail = null, waiting = 0;
+  return function enqueue({ type, channel, log }, task) {
+    if (tail && waiting >= limit) {
+      const result = { channel, outcome: 'failed', reason: 'queue_full', attempts: 0 };
+      logUndelivered(log, type, result);
+      return Promise.resolve(result);
+    }
+    const start = async () => task();
+    const next = () => { waiting--; return start(); };
+    let current;
+    if (tail) { waiting++; current = tail.then(next, next); }
+    else current = start();
+    tail = current;
+    const settled = () => { if (tail === current) tail = null; };
+    current.then(settled, settled);
+    return current;
+  };
+}
+
 // Operator alert over a notify command and/or webhook (operator_alerts, else
 // operator_approvals). The event is a fixed, non-secret JSON object built by
 // the caller (e.g. workrelay.oauth.expiring). Returns a promise of one outcome
 // per channel that never rejects, so callers may ignore it. Retries send the
-// same body, so receivers can de-duplicate on event_id.
+// same body, so receivers can de-duplicate on event_id. Each channel has its
+// own queue: alerts arrive in order, and a slow channel does not delay the other.
 export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fetchImpl = fetch, log, retryDelaysMs = ALERT_RETRY_DELAYS_MS, sleep = unrefSleep } = {}) {
   if (!command && !webhookUrl) return null;
+  const commandQueue = serialQueue(), webhookQueue = serialQueue();
   return async function alert(event) {
     try {
       const payload = JSON.stringify(event), type = event.type;
       return await Promise.all([
-        ...(command ? [runAlertCommand({ type, command, payload, spawnImpl, log })] : []),
-        ...(webhookUrl ? [deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
+        ...(command ? [commandQueue({ type, channel: 'command', log }, () => runAlertCommand({ type, command, payload, spawnImpl, log }))] : []),
+        ...(webhookUrl ? [webhookQueue({ type, channel: 'webhook', log }, () => deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
           // 'manual' does not follow a redirect either, but reports it as its
           // 3xx status (final); 'error' would look like a network error.
           const response = await fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
             redirect: 'manual', signal: AbortSignal.timeout(5000) });
           try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch { /* the status is what counts */ }
           return response?.status;
-        } })] : []),
+        } }))] : []),
       ]);
     } catch { return []; /* alert failure never affects the gateway */ }
   };

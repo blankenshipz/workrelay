@@ -238,6 +238,23 @@ test('a failing default target is retried, then logged by name only', async t =>
   assert.doesNotMatch(lines.join(''), /SECRET-PATH/);
 });
 
+test('a default target gets a failure before its recovery, resolved when its turn comes', async t => {
+  const notifyEnv = { WR_TEST_ALERT_URL: 'https://old.example.com/hook' }, sent = [];
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const { gateway } = await alertGateway(t, wideTarget, { notifyEnv, alertSleep: () => gate,
+    notifyTransport: async (url, { body }) => { sent.push([new URL(url).hostname, JSON.parse(body).recovered]); return { status: sent.length === 1 ? 503 : 200 }; } });
+  gateway.health.report('tool_audit', 'write_failed');
+  gateway.health.clear('tool_audit');
+  await until(() => sent.length, 'first attempt');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1, 'the recovery waits for the failure');
+  notifyEnv.WR_TEST_ALERT_URL = 'https://new.example.com/hook';
+  release();
+  await until(() => sent.length === 3, 'retry and recovery');
+  assert.deepEqual(sent, [['old.example.com', false], ['old.example.com', false], ['new.example.com', true]]);
+});
+
 test('operator_alerts replaces the operator_approvals channel for alerts only', async t => {
   const approvals = { enabled: true, directories: ['/work/dd'], notify_webhook_url: 'https://approvals.example.test/hook' };
   const alerts = { notify_webhook_url: 'https://alerts.example.test/hook' };

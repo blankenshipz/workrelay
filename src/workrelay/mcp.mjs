@@ -23,7 +23,7 @@ import { createExpiryWatch, EXPIRY_CHECK_INTERVAL_MS, EXPIRY_STATE_FILE } from '
 import { configFailureReason, createHealthReporter, installExitHandlers, reportPreflight } from './gateway_health.mjs';
 import { createUnexposedIssuerPolicy, tokenLifetime, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
-import { createPermissionNotifier, createOperatorAlert, deliverWithRetry, validateNotifySettings, validateOperatorAlerts } from './permission_notify.mjs';
+import { createPermissionNotifier, createOperatorAlert, deliverWithRetry, serialQueue, validateNotifySettings, validateOperatorAlerts } from './permission_notify.mjs';
 import { createSessionNotifier, createDefaultTargets, postNotifyEvent, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON, detectWaitEvent, WAIT_EVENTS } from './session_notify.mjs';
 const loopback = new Set(['127.0.0.1', '::1']);
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
@@ -1013,12 +1013,18 @@ export function createGateway(rawConfig, options = {}) {
     ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
   const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
   const alertTransport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
+  const targetQueues = new Map(wideDefaults.map(name => [name, serialQueue()]));
   const alert = operatorAlert || wideDefaults.length ? event => {
     void operatorAlert?.(event);
-    for (const name of wideDefaults) {
-      const resolved = notifyDefaults.resolve(name);
-      if (resolved.target) void deliverWithRetry({ type: event.type, channel: `target:${name}`, ...alertDelivery,
-        send: () => postNotifyEvent(resolved.target, event, { transport: alertTransport }) });
+    for (const [name, enqueue] of targetQueues) {
+      const channel = `target:${name}`;
+      // Resolved when its turn comes, so a target fixed while an earlier alert
+      // was being retried is used.
+      void enqueue({ type: event.type, channel, log: logLine }, async () => {
+        const { target } = notifyDefaults.resolve(name);
+        if (target) await deliverWithRetry({ type: event.type, channel, ...alertDelivery,
+          send: () => postNotifyEvent(target, event, { transport: alertTransport }) });
+      }).catch(() => { /* alert failure never affects the gateway */ });
     }
   } : null;
   healthAlert = alert;

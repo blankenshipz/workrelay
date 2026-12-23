@@ -319,7 +319,6 @@ test('harnessTaskExtras keeps only well-formed self-reported fields', () => {
 
 test('permission_auto_denied: harness park-log auto-deny is reported as rejected, redacted, once', async t => {
   const { mkdtempSync, writeFileSync, appendFileSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const dir = mkdtempSync(join(tmpdir(), 'park-')); t.after(() => import('node:fs').then(fs => fs.rmSync(dir, { recursive: true, force: true })));
   const parkLogPath = join(dir, 'permission-park.jsonl');
@@ -389,8 +388,7 @@ test('parseAutoDenials: denyID / callID identify id-less hard denies; one call i
 
 test('permission_auto_denied: hook hard deny in a child session fires once; old records are not replayed', async t => {
   const { mkdtempSync, writeFileSync, appendFileSync, rmSync } = await import('node:fs');
-  const { tmpdir: osTmp } = await import('node:os');
-  const dir = mkdtempSync(join(osTmp(), 'park-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), 'park-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const parkLogPath = join(dir, 'permission-park.jsonl');
   let clock = 1_000_000;
   const GRAND = 'ses_grand0000000000000001';
@@ -460,8 +458,8 @@ test('finished event names interrupted children with resume guidance', async () 
   assert.notEqual(third.resume_operation_id, finished.resume_operation_id);
 });
 
-test('interrupted children already resumed by the resume CLI are not suggested again', async () => {
-  const dir = await tmpdir();
+test('interrupted children already resumed by the resume CLI are not suggested again', async t => {
+  const dir = await privateDir(t);
   const stateFile = join(dir, 'resume-after-restart.json');
   await fs.writeFile(stateFile, JSON.stringify({ sent: {}, resumed: { [S]: { [C]: 1 } } }), { mode: 0o600 });
   let clock = 0;

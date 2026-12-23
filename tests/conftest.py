@@ -1,4 +1,13 @@
+from pathlib import Path
+import sys
+
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
+from private_tmp import use_private_tempdir  # noqa: E402
+
+# At import time, before any test module or fixture asks for a temp directory.
+use_private_tempdir()
 
 
 @pytest.fixture(autouse=True)

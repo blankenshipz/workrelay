@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
-from private_tmp import private_tmpdir  # noqa: E402
+from private_tmp import private_tmpdir, use_private_tempdir  # noqa: E402
 
 
 class PrivateTmpTest(unittest.TestCase):
@@ -39,6 +39,18 @@ class PrivateTmpTest(unittest.TestCase):
     def test_world_writable_tmp_is_refused(self):
         with self.assertRaisesRegex(ValueError, "WORKRELAY_TEST_TMP"):
             self.resolve("/tmp")
+
+    def test_bare_tempfile_follows_the_variable(self):
+        with mock.patch.object(tempfile, "tempdir", None):
+            with mock.patch.dict(os.environ, {"WORKRELAY_TEST_TMP": str(self.dir)}):
+                use_private_tempdir()
+                self.assertEqual(Path(tempfile.mkdtemp()).parent, self.dir)
+
+    def test_unset_leaves_tempfile_alone(self):
+        with mock.patch.object(tempfile, "tempdir", "/unchanged"), mock.patch.dict(os.environ):
+            os.environ.pop("WORKRELAY_TEST_TMP", None)
+            use_private_tempdir()
+            self.assertEqual(tempfile.tempdir, "/unchanged")
 
 
 if __name__ == "__main__":
