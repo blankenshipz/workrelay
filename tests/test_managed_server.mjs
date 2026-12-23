@@ -39,12 +39,15 @@ test('credential URLs are redacted for any scheme, other URLs are kept', () => {
   for (const url of ['https://user:hidden@example.test/path', 'postgres://admin:hidden@db/app', 'redis://:hidden@cache:6379/0',
     'mongodb+srv://app:hidden@cluster.example.test/db', 'AMQP://u:hid:hidden@mq', 'DB_postgres://admin:hidden@db/app',
     'postgres://u:hid/den@h', 'postgres://u:hid@den@h/db', 'redis://:12345@h', 'postgres://u:123?hidden@h',
-    'postgres://u[1]:hidden@h', `postgres://u:${'hidden'.repeat(100)}@h`]) {
+    'postgres://u[1]:hidden@h', 'postgres://[u]:hidden@h', 'postgres://[abc]:12345@h', 'postgres://[a:b]@h', `postgres://u:${'hidden'.repeat(100)}@h`]) {
     const { text, redacted } = managedText(`before ${url} after`);
     assert.match(text, /^before (?:DB_)?\[REDACTED_URL\] after$/, url); assert.doesNotMatch(text, /hid|den|123/); assert.equal(redacted, true);
   }
   for (const url of ['http://host:8080/a@b', 'ssh://git@host/repo', 'postgres://db:5432/app', 'https://example.test/path',
-    'http://host:8080/a@b?x=1', 'http://[::1]:8080/a@b', 'https://example.test/p?x=a:b@c'])
+    'http://host:8080/a@b?x=1', 'http://[::1]:8080/a@b', 'https://example.test/p?x=a:b@c',
+    '{"url":"http://host:8080","email":"a@b"}', "['http://h:8080','a@b']", 'file://C:/proj/node_modules/@types/node/index.d.ts',
+    'jdbc:mysql://h:3306,h2:3306/db?x=a@b', '<http://h:8080>,a@b', '[x](http://h:80)[y](mailto:a@b)',
+    'http://[::1]:8080/x@y', 'http://[::1]/x@y'])
     assert.equal(managedText(url).text, url);
 });
 

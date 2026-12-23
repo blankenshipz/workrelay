@@ -40,10 +40,11 @@ export function managedText(value, limit = 4000) {
     .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)(?:["']?)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
     // user:password@ (or :password@) in a URL of any scheme. A password with an
     // unencoded / or @ runs to the last @ within 256 characters; one without either
-    // may have any length. A port (or an [IPv6] host) is not a password, so one of
-    // one to five digits and then / is missed (u:123/x@h). The bounded scheme, the
-    // colon-free user and the 256 limit keep this linear on long hostile text.
-    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?!\[)[^\s/@:]*:(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
+    // may have any length. A port is not a password, so one of one to five digits
+    // and then / " ' , ) > ] is missed (u:123/x@h). A real [IPv6] host and file://
+    // (Windows drive paths) are skipped. The bounded scheme, the colon-free user and
+    // the 256 limit keep this linear on long hostile text.
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?<!(?<![a-z0-9+.-])file:\/\/)(?!\[[0-9a-f.]*:[0-9a-f:.]*\](?::\d|[/?#\s"',)>\]]|$))[^\s/@:]*:(?!\d{1,5}["',)>\]])(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   return { text: safe.slice(0, limit), source: 'untrusted_session_text', redacted: safe !== value,
     ...(safe.length > limit ? { omission: 'text_truncated', truncated: true } : {}) };

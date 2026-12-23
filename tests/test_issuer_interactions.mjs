@@ -1165,3 +1165,72 @@ test('dec23 w7 M1: a refund does not shorten the window of a later attempt, even
     argon2.verify.mock.restore();
   }
 });
+
+// Dec 23 wave 8, N1/N2: the same holds when sign-ins overlap.
+test('dec23 w8 N1: overlapping correct sign-ins restore the window of an earlier wrong guess', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 5 * MINUTE;
+    const first = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now = start + 6 * MINUTE;
+    const second = (await f.open(path))(f.password);
+    await until(() => f.failures() === 3);
+    await release(); assert.equal((await first).status, ok);
+    await release(); assert.equal((await second).status, ok);
+    assert.deepEqual(attemptRow(f), { count: 1, until: start + 15 * MINUTE }, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w8 N2: after a clock step, a refund does not take a later attempt for its own', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  // Only with an earlier wrong guess is there a shorter window to restore by mistake.
+  for (const [path, ok] of SIGN_INS) for (const earlier of [0, 1]) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    if (earlier) {
+      const guess = (await f.open(path))('wrong before');
+      await release(); assert.equal((await guess).status, 403);
+    }
+    clock.now = start + 5 * MINUTE;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === earlier + 1);
+    clock.now -= 5000;
+    const wrong = (await f.open(path))('wrong');
+    await until(() => f.failures() === earlier + 2);
+    clock.now += 5000;
+    const later = (await f.open(path))('wrong later');
+    await until(() => f.failures() === earlier + 3);
+    await release(); assert.equal((await correct).status, ok);
+    const row = attemptRow(f);
+    assert.equal(row.count, earlier + 2, path);
+    assert.ok(row.until >= clock.now + 15 * MINUTE, `${path} earlier ${earlier}`);
+    await release(); assert.equal((await wrong).status, 403);
+    await release(); assert.equal((await later).status, 403);
+    assert.deepEqual(attemptRow(f), row, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w8: a password check that throws stays counted, and a later correct sign-in restores its window', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t);
+    const verify = t.mock.method(argon2, 'verify', async () => { throw Error('argon2 failed'); });
+    const { status } = await (await f.open(path))(f.password);
+    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.equal(verify.mock.callCount(), 1);
+    verify.mock.restore();
+    const row = { count: 1, until: start + 15 * MINUTE };
+    assert.deepEqual(attemptRow(f), row, path);
+    clock.now = start + 5 * MINUTE;
+    assert.equal((await (await f.open(path))(f.password)).status, ok);
+    assert.deepEqual(attemptRow(f), row, path);
+  }
+});

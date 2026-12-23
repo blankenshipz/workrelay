@@ -133,10 +133,14 @@ def redact_text(text, limit=8000):
                   r"\1[REDACTED]", text)
     # user:password@ (or :password@) in a URL of any scheme. A password with an
     # unencoded / or @ runs to the last @ within 256 characters; one without either
-    # may have any length. A port (or an [IPv6] host) is not a password, so one of
-    # one to five digits and then / is missed (u:123/x@h). The bounded scheme, the
-    # colon-free user and the 256 limit keep this linear on long hostile text.
-    text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)(?!\[)[^\s/@:]*:(?:(?![0-9]{1,5}(?:[/?#\s]|\Z))\S{1,256}|[^\s/@]+)@",
+    # may have any length. A port is not a password, so one of one to five digits
+    # and then / " ' , ) > ] is missed (u:123/x@h). A real [IPv6] host and file://
+    # (Windows drive paths) are skipped. The bounded scheme, the colon-free user and
+    # the 256 limit keep this linear on long hostile text.
+    # Also missed: the part of a password after its first 256 characters, if it
+    # contains @, stays in the text. \s here also covers \x1c to \x1f, so those
+    # characters end a URL.
+    text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)(?<!(?<![a-z0-9+.-])file://)(?!\[[0-9a-f.]*:[0-9a-f:.]*\](?::[0-9]|[/?#\s\"',)>\]]|\Z))[^\s/@:]*:(?![0-9]{1,5}[\"',)>\]])(?:(?![0-9]{1,5}(?:[/?#\s]|\Z))\S{1,256}|[^\s/@]+)@",
                   r"\1[REDACTED]@", text)
     return text[:limit]
 

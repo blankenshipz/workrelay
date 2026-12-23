@@ -157,10 +157,17 @@ class SupervisionTests(unittest.TestCase):
                 ("redis://:12345@h", "redis://[REDACTED]@h"),
                 ("postgres://u:123?hidden@h", "postgres://[REDACTED]@h"),
                 ("postgres://u[1]:hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://[u]:hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://[abc]:12345@h", "postgres://[REDACTED]@h"),
+                ("postgres://[a:b]@h", "postgres://[REDACTED]@h"),
                 ("postgres://u:" + "hidden" * 100 + "@h", "postgres://[REDACTED]@h")):
             self.assertEqual(redact_text(f"before {url} after"), f"before {clean} after")
         for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path",
-                    "http://host:8080/a@b?x=1", "http://[::1]:8080/a@b", "https://example.test/p?x=a:b@c"):
+                    "http://host:8080/a@b?x=1", "http://[::1]:8080/a@b", "https://example.test/p?x=a:b@c",
+                    '{"url":"http://host:8080","email":"a@b"}', "['http://h:8080','a@b']",
+                    "file://C:/proj/node_modules/@types/node/index.d.ts",
+                    "jdbc:mysql://h:3306,h2:3306/db?x=a@b", "<http://h:8080>,a@b",
+                    "[x](http://h:80)[y](mailto:a@b)", "http://[::1]:8080/x@y", "http://[::1]/x@y"):
             self.assertEqual(redact_text(url), url)
 
     def test_url_redaction_is_fast_on_long_hostile_text(self):
