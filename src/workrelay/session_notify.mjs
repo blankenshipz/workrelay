@@ -537,24 +537,30 @@ function markerCovers(marker, current) {
   return !Number.isSafeInteger(marker) || !Number.isSafeInteger(current) || current < 0 || current <= marker;
 }
 // A recorded resume send (resume-after-restart.json) is lost when it is the
-// latest one to `root`, older than 15 minutes, and the root never consumed it.
-// `drain` is the root's last finished drain, { idle: time.idle, outcome }:
-// consumed means it ended at or after sent_at and was not itself interrupted
-// (a second restart may have cut off the root while it handled the message).
+// latest one to `root` and the root was cut off after it (lost at once), or it
+// is older than 15 minutes and the root never consumed it.
+// `drain` is the root's last finished drain, { idle: time.idle, outcome }.
+// Cut off: it ended `interrupted` at or after sent_at and at most 6 hours later
+// (a second restart may have stopped the root while it handled the message).
+// Consumed: it ended at or after sent_at and was not cut off; an interruption
+// after the 6 hours is about other work.
 // The caller must know that the root is not running. That includes a root
 // blocked on a permission ask: OpenCode lists it as running in
 // /api/session/active, which is assumed here, not checked. Same rule as the CLI
-// (supervision._consumed, lost_resume); the guarded transport uses this
+// (supervision._cut_off, _consumed, lost_resume); the guarded transport uses this
 // function. Returns { children, attempt } or null.
 export const RESUME_PENDING_LIMIT_MS = 15 * MINUTE;
+export const RESUME_CUT_OFF_WINDOW_MS = 6 * 3600 * 1000;
 export const resumeAttempt = record => Number.isSafeInteger(record?.attempt) && record.attempt >= 1 ? record.attempt : 1;
 export function lostResume(state, root, drain, now = Date.now()) {
   if (!state?.sent || typeof state.sent !== 'object') return null;
   let latest = null;
   for (const [key, record] of Object.entries(state.sent))
     if (key.endsWith(':' + root) && Number.isSafeInteger(record?.sent_at) && (!latest || record.sent_at > latest.sent_at)) latest = record;
-  if (!latest || now - latest.sent_at <= RESUME_PENDING_LIMIT_MS) return null;
-  if (Number.isSafeInteger(drain?.idle) && drain.idle >= latest.sent_at && drain.outcome !== 'interrupted') return null; // consumed
+  if (!latest) return null;
+  const ended = Number.isSafeInteger(drain?.idle) && drain.idle >= latest.sent_at;
+  const cutOff = ended && drain.outcome === 'interrupted' && drain.idle <= latest.sent_at + RESUME_CUT_OFF_WINDOW_MS;
+  if (!cutOff && (ended || now - latest.sent_at <= RESUME_PENDING_LIMIT_MS)) return null; // consumed, or still pending
   return { children: new Set(Array.isArray(latest.children) ? latest.children : []), attempt: resumeAttempt(latest) };
 }
 // Children of `root` the resume CLI already resumed (resume-after-restart.json):

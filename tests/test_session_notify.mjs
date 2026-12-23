@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
-import { createSessionNotifier, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
+import { createSessionNotifier, lostResume, RESUME_CUT_OFF_WINDOW_MS, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
 
 const S = 'ses_root000000000000000001';
 const C = 'ses_child00000000000000001';
@@ -731,7 +731,26 @@ test('dec22 M1: children of a lost resume are suggested again, with an attempt-n
   const cutOff = await finish({ age: 16 * 60000, rootIdle: 'consumed' });
   assert.deepEqual(cutOff.interrupted_child_session_ids, [C], 'the root itself was interrupted after the send');
   assert.equal(cutOff.resume_operation_id, resumeOperationID([C], 2));
-  assert.equal((await finish({ age: 5 * 60000, rootIdle: 'consumed' })).interrupted_child_session_ids, undefined, 'cut off, still pending');
+  const cutOffNow = await finish({ age: 5 * 60000, rootIdle: 'consumed' });
+  assert.deepEqual(cutOffNow.interrupted_child_session_ids, [C], 'cut off: lost without the 15-minute wait');
+  assert.equal(cutOffNow.resume_operation_id, resumeOperationID([C], 2));
+});
+
+test('dec22 N1/N2: lostResume treats an interrupted root as cut off only within 6 hours of the send', () => {
+  const sent = 5_000_000, window = RESUME_CUT_OFF_WINDOW_MS, soon = sent + 900_000, late = soon + 1; // the 15-minute limit and just past it
+  assert.equal(window, 6 * 3600 * 1000);
+  const state = { sent: { ['boot:' + S]: { message_id: 'm', children: [C], sent_at: sent, attempt: 2 } } };
+  for (const [idle, outcome, atSoon, atLate] of [
+    [sent - 1, 'interrupted', false, true],
+    [sent, 'interrupted', true, true],
+    [sent + window, 'interrupted', true, true],
+    [sent + window + 1, 'interrupted', false, false],
+    [sent + 3 * 86400000, 'interrupted', false, false],
+    [sent, 'succeeded', false, false],
+    [undefined, 'interrupted', false, true],
+    ['5000000', 'interrupted', false, true],
+  ]) for (const [now, lost] of [[soon, atSoon], [late, atLate]])
+    assert.deepEqual(lostResume(state, S, { idle, outcome }, now), lost ? { children: new Set([C]), attempt: 2 } : null, `${idle} ${outcome} ${now}`);
 });
 
 // A notifier state file as left behind by a gateway that went down, reloaded `hours` later.

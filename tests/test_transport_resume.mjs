@@ -77,9 +77,15 @@ test('dec22 M1: the guard accepts the re-send of a lost resume, with exactly the
   session.outcome = 'succeeded';
   assert.equal(await send('b'), DENIED);
   assert.equal(posts.length, 3);
-  // Cut off by another restart after the send: not consumed, same 15-minute limit.
+  // Cut off by another restart after the send: lost at once, with the next attempt ID only.
   session.outcome = 'interrupted';
   assert.equal(await send('b'), 0); assert.equal(posts.length, 4);
   session.time = { idle: await record(5) + 1 };
-  assert.equal(await send('b'), DENIED); assert.equal(posts.length, 4);
+  assert.equal(await send('a'), DENIED); assert.equal(await send('a', 3), DENIED); assert.equal(posts.length, 4);
+  assert.equal(await send('a', 2), 0); assert.equal(await send('b'), 0);
+  assert.deepEqual(posts.slice(4), [messageID('a', 2), messageID('b')]);
+  // Interrupted 3 days after the send: that resume was consumed long before.
+  session.time = { idle: await record(3 * 24 * 60 + 5) + 3 * 24 * 60 * MINUTE };
+  assert.equal(await send('a', 2), DENIED); assert.equal(await send('b'), DENIED);
+  assert.equal(posts.length, 6);
 });

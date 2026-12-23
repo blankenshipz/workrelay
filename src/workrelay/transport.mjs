@@ -308,7 +308,7 @@ async function allowResume(input, config, endpoint, headers) {
   if (active === null || [sid, ...listed].some(id => active[id]?.type === 'running')) return false;
   // One resume per interruption, whatever the restart id: refuse a child the
   // resume state already records as resumed (H1), unless that was the latest
-  // send and it is lost (expired and never consumed by this idle root).
+  // send and it is lost (this idle root was cut off after it, or it expired unconsumed).
   const state = privateJSON(`${config.state_dir}/resume-after-restart.json`, 8_000_000);
   const lost = lostResume(state, sid, { idle: root.time?.idle, outcome: root.outcome });
   // Exactly the ID the CLI computes: the next attempt only for a lost re-send.

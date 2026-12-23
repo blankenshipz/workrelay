@@ -341,6 +341,52 @@ class GatewayScripts(unittest.TestCase):
             text = path.read_text()
             return text[text.index('is_gateway() {'):text.index('listening() {')]
         self.assertEqual(functions(START), functions(SUPERVISE))
+        for name in ('is_gateway() {', 'proc_start() {', 'stop_gateway() {'):
+            self.assertIn(name, functions(START))
+
+    def harness(self, body, *args):
+        """Run ``body`` in bash with the scripts' process functions defined."""
+        text = START.read_text()
+        functions = text[text.index('is_gateway() {'):text.index('listening() {')]
+        script = f'set -u\nNODE=node\nCONFIG={self.g}/mcp.json\n{functions}\n{body}\n'
+        return subprocess.run(['bash', '-c', script, 'harness', *map(str, args)], capture_output=True, text=True, timeout=30)
+
+    def ignoring_term(self):
+        proc = subprocess.Popen(['bash', '-c', 'trap "" TERM; echo ready; while :; do sleep 0.2; done'],
+                                stdout=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline(), 'ready\n')
+        return proc
+
+    def test_reused_pid_is_not_killed(self):
+        proc = self.ignoring_term()
+        # Another start time at every call, as if the pid had been reused. (A
+        # file counts the calls: each one runs in a subshell.)
+        calls = self.tmp / 'calls'
+        r = self.harness(f'proc_start() {{ echo x >> "{calls}"; wc -l < "{calls}"; }}\nstop_gateway "$1"', proc.pid)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(calls.read_text().count('x'), 2, 'on entry and before kill -9')
+        self.assertIsNone(proc.poll(), 'the other process survives')
+        # The same process is still killed.
+        self.assertEqual(self.harness('stop_gateway "$1"', proc.pid).returncode, 1)
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+
+    def test_proc_start_reads_past_a_command_name_with_parentheses(self):
+        sleep = self.tmp / 'a) R 1 (b c'
+        shutil.copy(shutil.which('sleep'), sleep)
+        proc = subprocess.Popen([str(sleep), '30'])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        stat = Path(f'/proc/{proc.pid}/stat').read_text()
+        self.assertIn('(a) R 1 (b c)', stat)
+        r = self.harness('proc_start "$1"', proc.pid)
+        self.assertEqual(r.stdout.strip(), stat[stat.rindex(')') + 2:].split()[19])
+        proc.kill()
+        proc.wait()
+        r = self.harness('proc_start "$1"', proc.pid)
+        self.assertEqual((r.returncode, r.stdout), (1, ''))
 
     def test_repair_does_not_go_through_a_symlinked_ancestor(self):
         dirs, files = self.loosen()
@@ -350,11 +396,12 @@ class GatewayScripts(unittest.TestCase):
             r = self.start(WORKRELAY_REPAIR_MODES='1', WORKRELAY_ROOT=root)
             self.assertEqual(r.returncode, 3, 'loose modes are still refused')
             self.assertIn(f'not repaired: {alias} is a symlink', r.stderr)
-        # A symlinked root itself, also when written with a trailing slash,
+        # A symlinked root itself, also when written with trailing slashes,
         # and a symlinked gateway directory.
         link = self.tmp / 'link'
         link.symlink_to(self.root)
         for env in ({'WORKRELAY_ROOT': str(link)}, {'WORKRELAY_ROOT': f'{link}/'},
+                    {'WORKRELAY_ROOT': f'{link}//'}, {'WORKRELAY_ROOT': f'{link}///'},
                     {'WORKRELAY_GATEWAY_DIR': f'{link}/gateway', 'WORKRELAY_ROOT': str(link)}):
             self.assertEqual(self.start(WORKRELAY_REPAIR_MODES='1', **env).returncode, 3)
         self.assertEqual({self.mode(d) for d in dirs}, {0o755}, 'nothing behind a link was changed')

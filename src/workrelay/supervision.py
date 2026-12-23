@@ -362,6 +362,10 @@ def already_resumed(state, root, child):
 # the root is no longer ``resume_pending``, the children that send named no
 # longer count as resumed (``lost_resume``), and the root is resumed again.
 RESUME_PENDING_LIMIT_SECONDS = 900
+# A root drain that ended ``interrupted`` within this long after the send was
+# cut off, possibly while handling the message: the send is lost at once. An
+# interruption later than that is about other work; the send was consumed.
+RESUME_CUT_OFF_WINDOW_SECONDS = 6 * 3600
 
 
 def _latest_send(state, root):
@@ -374,19 +378,30 @@ def _latest_send(state, root):
     return latest
 
 
+def _cut_off(record, session):
+    """The root's last drain ended ``interrupted`` (typically by a second
+    restart) at or after this send and at most ``RESUME_CUT_OFF_WINDOW_SECONDS``
+    later, possibly while handling the message: no evidence that its children
+    were taken care of. A deliberate interrupt looks the same: the root may
+    then get one more resume message, which asks it to re-check state first.
+    A root cut off later than that in one continuous drain counts as having
+    consumed the send; children interrupted again have a newer idle time and
+    are still resumed."""
+    idle = _child_idle(session) if isinstance(session, dict) else None
+    return (idle is not None and session.get("outcome") == "interrupted" and
+            record["sent_at"] <= idle <= record["sent_at"] + RESUME_CUT_OFF_WINDOW_SECONDS * 1000)
+
+
 def _consumed(record, session):
     """The root's last drain ended at or after this send (native ``time.idle``)
-    and was not itself interrupted. ``outcome: interrupted`` means the root was
-    cut off (typically by a second restart), possibly while handling the
-    message, so that is no evidence its children were taken care of. A
-    deliberate interrupt looks the same: the root may then get one more resume
-    message, which asks it to re-check state first."""
+    and was not cut off (``_cut_off``)."""
     idle = _child_idle(session) if isinstance(session, dict) else None
-    return idle is not None and idle >= record["sent_at"] and session.get("outcome") != "interrupted"
+    return idle is not None and idle >= record["sent_at"] and not _cut_off(record, session)
 
 
 def lost_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
-    """The latest send to ``root`` when it is lost, else None: older than
+    """The latest send to ``root`` when it is lost, else None: the root was cut
+    off after it (``_cut_off``; lost at once), or it is older than
     ``limit_seconds`` and never consumed (``_consumed``). The caller must have
     checked that the root is not running. That check relies on OpenCode listing
     a root blocked on a permission ask as running in ``/api/session/active``
@@ -396,6 +411,8 @@ def lost_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDI
     record = _latest_send(state, root)
     if record is None or _consumed(record, session):
         return None
+    if _cut_off(record, session):
+        return record
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     return record if now_ms - record["sent_at"] > limit_seconds * 1000 else None
 
@@ -407,16 +424,18 @@ def _attempt(record):
 
 def pending_resume(state, root, session, *, now_ms=None, limit_seconds=RESUME_PENDING_LIMIT_SECONDS):
     """True when an earlier resume message to ``root`` has not been consumed
-    yet (``_consumed``): a recorded send (``sent_at``, local ms before the POST)
-    and no root drain has ended since, other than an interrupted one. Only
-    records with ``sent_at`` (0.6.2+) count; older records cannot be judged.
+    yet: a recorded send (``sent_at``, local ms before the POST) and no root
+    drain has ended since. A send the root was cut off after (``_cut_off``) is
+    not pending but lost. Only records with ``sent_at`` (0.6.2+) count; older
+    records cannot be judged.
     A send older than ``limit_seconds`` (at ``now_ms``, default the current
     time) no longer counts as pending: the root is resumed again."""
     record = _latest_send(state, root)
     if record is None:
         return False
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    return now_ms - record["sent_at"] <= limit_seconds * 1000 and not _consumed(record, session)
+    return (now_ms - record["sent_at"] <= limit_seconds * 1000 and
+            not _consumed(record, session) and not _cut_off(record, session))
 
 
 def _running(active, sid):
@@ -510,11 +529,14 @@ def resume_interrupted_roots(client, root_ids, state_path, *, restart_id, owner=
     running root -> ``root_running``; a running child keeps its stale
     ``interrupted`` outcome but is not named. A probed root with an earlier
     resume it has not consumed yet -> ``resume_pending``, for at most
-    ``pending_limit_seconds`` after that send; past it the send is treated as
-    lost (``lost_resume``): the children it named count as not resumed and the
-    root is resumed again, also under the same restart id (then with the next
-    attempt number in the message ID). Without a probed session (no ``owner``,
-    unmanaged) consumption cannot be judged and a sent root stays sent.
+    ``pending_limit_seconds`` after that send; past it, or at once when the
+    root was cut off after the send, the send is treated as lost
+    (``lost_resume``): the children it named count as not resumed and the root
+    is resumed again, also under the same restart id once
+    ``pending_limit_seconds`` have passed (then with the next attempt number in
+    the message ID; before that a re-run is ``already_sent``). Without a
+    probed session (no ``owner``, unmanaged) consumption cannot be judged and a
+    sent root stays sent.
     Returns one result per root: resumed | already_sent | already_resumed
     | no_interrupted_children | children_running | root_running | resume_pending
     | not_owned | not_found | out_of_scope | probe_failed | active_failed | list_failed | admission_denied | send_failed

@@ -510,7 +510,7 @@ class ResumeSkipsRunningWorkTest(unittest.TestCase):
 
     def test_root_cut_off_after_the_send_did_not_consume_it(self):
         """A second restart that interrupts the root while it handles the resume
-        is not consumption: pending for 15 minutes, then sent again."""
+        is not consumption: the new restart id sends again at once."""
         from unittest import mock
         from workrelay import supervision
         clock = [1_000_000.0]
@@ -525,20 +525,61 @@ class ResumeSkipsRunningWorkTest(unittest.TestCase):
                 self.assertEqual(self.resume(state, "a")["status"], "resumed")
                 clock[0] += 60
                 self.session.update(time={"idle": int(clock[0] * 1000)}, **({"outcome": outcome} if outcome else {}))
-                self.assertEqual(self.resume(state, "b")["status"],
-                                 "resume_pending" if later == "resumed" else "already_resumed")
-                clock[0] += 900
+                self.assertEqual(self.resume(state, "a")["status"], "already_sent", "same restart id, same send")
                 # A root blocked on a permission ask is listed as running.
                 self.active[self.root] = {"type": "running"}
                 self.assertEqual(self.resume(state, "b")["status"], "root_running")
                 self.active.clear()
+                clock[0] += 1
                 self.assertEqual(self.resume(state, "b")["status"], later)
                 self.assertEqual(len(self.posts), 2 if later == "resumed" else 1)
                 if later == "resumed":  # handled this time: done for good
+                    self.assertEqual(self.resume(state, "c")["status"], "resume_pending", "the re-send is pending in its turn")
                     self.session.update(outcome="succeeded", time={"idle": int(clock[0] * 1000) + 5})
                     clock[0] += 86400
                     self.assertEqual(self.resume(state, "c")["status"], "already_resumed")
                     self.assertEqual(len(self.posts), 2)
+
+    def test_later_interruption_does_not_undo_a_consumed_resume(self):
+        """N1: the root handled the resume; an unrelated interrupt days later
+        must not make that send lost."""
+        from unittest import mock
+        from workrelay import supervision
+        clock = [1_000_000.0]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(supervision.time, "time", lambda: clock[0]):
+            state = Path(tmp) / "r.json"
+            self.assertEqual(self.resume(state, "a")["status"], "resumed")
+            clock[0] += 60
+            self.session.update(outcome="succeeded", time={"idle": int(clock[0] * 1000)})
+            self.assertEqual(self.resume(state, "b")["status"], "already_resumed")
+            clock[0] += 3 * 86400
+            self.session.update(outcome="interrupted", time={"idle": int(clock[0] * 1000)})
+            for later in (0, 901):
+                clock[0] += later
+                self.assertEqual(self.resume(state, "b")["status"], "already_resumed")
+            self.assertEqual(len(self.posts), 1)
+
+    def test_cut_off_window_boundaries(self):
+        from workrelay.supervision import RESUME_CUT_OFF_WINDOW_SECONDS, lost_resume, pending_resume
+        self.assertEqual(RESUME_CUT_OFF_WINDOW_SECONDS, 6 * 3600)
+        sent, window = 5_000_000, RESUME_CUT_OFF_WINDOW_SECONDS * 1000
+        record = {"children": [self.child], "sent_at": sent}
+        state = {"sent": {"a:" + self.root: record}}
+        soon, late = sent + 900_000, sent + 900_001  # the 15-minute limit and just past it
+        # (root idle, outcome) -> (lost, pending) at ``soon``, then at ``late``
+        for idle, outcome, at_soon, at_late in (
+                (sent - 1, "interrupted", (False, True), (True, False)),
+                (sent, "interrupted", (True, False), (True, False)),
+                (sent + window, "interrupted", (True, False), (True, False)),
+                (sent + window + 1, "interrupted", (False, False), (False, False)),
+                (sent, "succeeded", (False, False), (False, False)),
+                (None, "interrupted", (False, True), (True, False)),
+                ("5000000", "interrupted", (False, True), (True, False))):
+            session = {"outcome": outcome, "time": {"idle": idle}}
+            for now, expected in ((soon, at_soon), (late, at_late)):
+                with self.subTest(idle=idle, outcome=outcome, now=now):
+                    self.assertEqual((lost_resume(state, self.root, session, now_ms=now) is record,
+                                      pending_resume(state, self.root, session, now_ms=now)), expected)
 
     def test_lost_resume_same_restart_uses_a_new_message_id(self):
         from unittest import mock

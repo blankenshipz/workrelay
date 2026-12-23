@@ -37,8 +37,8 @@ ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
 alert() { [ -n "$ALERT" ] && "$ALERT" "$1" >/dev/null 2>&1 < /dev/null; return 0; }
 pid_of() { head -c 32 "$G/gateway.pid" 2>/dev/null | tr -dc 0-9; }
-# is_gateway and stop_gateway are the same as in start-gateway.sh. True only
-# when $1 is a live node process (or the $NODE shell wrapper around one; then
+# is_gateway, proc_start and stop_gateway are the same as in start-gateway.sh.
+# True only when $1 is a live node process (or the $NODE shell wrapper around one; then
 # WRAPPED=1) whose last two arguments are mcp.mjs and our config, so a recycled
 # pid is never taken for the gateway.
 is_gateway() {
@@ -57,17 +57,33 @@ is_gateway() {
   [ "${argv[n-3]}" = "$NODE" ] || [ "${argv[n-3]}" = "$(command -v -- "$NODE" 2>/dev/null)" ] || return 1
   WRAPPED=1
 }
+# Print the start time of process $1 (field 22 of its stat; the command name,
+# field 2, may itself contain spaces and parentheses). Nothing if it is gone.
+proc_start() {
+  local stat; local -a f
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  read -ra f <<< "${stat##*) }"  # from field 3 on
+  echo "${f[19]:-}"
+}
 # SIGTERM gateway $1, wait up to 4 s (it saves its state), then kill -9. A
 # wrapper does not pass signals on, so then its own process group is stopped
-# (the start script makes it a group leader), node child included.
+# (the start script makes it a group leader), node child included. The pid is
+# not killed if it was reused by another process during the wait.
 stop_gateway() {
-  local pid=$1 target=$1 stat; local -a f
+  local pid=$1 target=$1 stat started now; local -a f
+  started=$(proc_start "$pid")
   if is_gateway "$pid" && [ "$WRAPPED" = 1 ] && stat=$(cat "/proc/$pid/stat" 2>/dev/null); then
     read -ra f <<< "${stat##*) }"  # state ppid pgrp ...
     [ "${f[2]:-}" = "$pid" ] && target=-$pid
   fi
   kill -- "$target" 2>/dev/null
   for _ in 1 2 3 4 5 6 7 8; do kill -0 -- "$target" 2>/dev/null || return 0; sleep 0.5; done
+  now=$(proc_start "$pid")
+  if [ -n "$now" ]; then
+    [ "$now" = "$started" ] || return 0  # another process: ours has exited
+  elif [ "$target" = "$pid" ]; then
+    return 0  # exited just now
+  fi  # else only group members are left; their group id cannot be reused
   kill -9 -- "$target" 2>/dev/null
   for _ in 1 2 3 4; do kill -0 -- "$target" 2>/dev/null || break; sleep 0.25; done
   return 1  # had to be forced

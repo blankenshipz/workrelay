@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+Nothing here can approve an ask.
+
+- **A resume counts as cut off only within 6 hours (N1, N2).** If the root's last drain ended `interrupted` within 6 hours after a resume was sent, that send is lost at once, so a second restart (a new restart id) resumes the children without waiting 15 minutes; before, it sent nothing. An interruption later than that no longer turns a resume handled long ago into a lost one. The CLI, the guarded transport and the notifier share the rule. Re-running the same restart id within 15 minutes still reports `already_sent`. A root interrupted on purpose within the 6 hours can get one more resume message, now at once.
+- **Mode repair does not follow a symlink written with several trailing slashes (N3).** `WORKRELAY_REPAIR_MODES=1` with a path such as `link//` changed the mode of the link's target.
+- **`kill -9` only hits the process that was asked to stop (N4).** Both gateway scripts compare the process start time before `kill -9`, so a pid reused during the 4 s wait is left alone.
+
 ## 0.7.3 - 2026-12-22
 
 Fixes for the Low findings of the 0.7.2 pre-deploy review. Nothing here can approve an ask.
