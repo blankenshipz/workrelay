@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
-import { createSessionNotifier, lostResume, RESUME_CUT_OFF_WINDOW_MS, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
+import { createSessionNotifier, lostResume, readPrivateJSON, writePrivateJSON, RESUME_CUT_OFF_WINDOW_MS, resumeOperationID, validateNotifyTarget, validateSessionNotifySettings } from '../src/workrelay/session_notify.mjs';
 
 const S = 'ses_root000000000000000001';
 const C = 'ses_child00000000000000001';
@@ -857,4 +858,112 @@ test('dec22 M4: only asks expire after 6 hours; finished and failed are kept for
   const stale = await outage(t, { hours: 100, change: { ...settledTarget(start), expires_at: start + 72 * 3600000, undelivered: kept('permission_asked', start) } });
   await stale.notifier.tick();
   assert.equal(stale.sent.length, 0); assert.deepEqual((await stale.drops()).map(drop => drop.reason), ['undelivered_expired', 'target_expired']);
+});
+
+// Dec 22 wave 5, B1: state that could not be read at start is never overwritten.
+const S2 = 'ses_root000000000000000002', S3 = 'ses_root000000000000000003';
+function plainNotifier(statePath, { now = () => 1_000_000, sent = [] } = {}) {
+  const logs = [];
+  const notifier = createSessionNotifier({ statePath, now, log: line => logs.push(line),
+    watch: async id => ({ session_id: id, title: 'x', directory: '/work/dd', runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, idle_at: null,
+      running_children: 0, failed_children: [], task_outcome: 'no_task_intent', pending: [] }),
+    transport: async (url, { body }) => { sent.push(JSON.parse(body)); return { status: 200, body: '' }; } });
+  return { notifier, logs, sent };
+}
+const saved = async path => JSON.parse(await fs.readFile(path, 'utf8'));
+
+test('dec22 w5 B1: unreadable state is kept, then merged once the directory is private again', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath).notifier;
+  seed.set(S, { url: URL_OK }); seed.clear(S3); seed.rememberAgent(S, 'agent-one', 'client-1');
+  const before = await fs.readFile(statePath, 'utf8');
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath);
+  h.notifier.set(S2, { url: URL_OK }); h.notifier.armed(S2); await h.notifier.tick();
+  assert.equal(await fs.readFile(statePath, 'utf8'), before, 'file untouched while unreadable');
+  assert.deepEqual(h.logs, ['session notify state not saved: existing state unreadable']);
+  await fs.chmod(dir, 0o700);
+  h.notifier.armed(S2);
+  const state = await saved(statePath);
+  assert.deepEqual(Object.keys(state.targets).sort(), [S, S2]); assert.equal(h.notifier.size(), 2);
+  assert.deepEqual(Object.keys(state.opt_out), [S3]); assert.equal(state.agents[S].agent, 'agent-one');
+  assert.equal(h.logs.length, 1);
+});
+
+test('dec22 w5 B1: an idle notifier recovers on its next tick, without any registration', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  plainNotifier(statePath).notifier.set(S, { url: URL_OK });
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath);
+  await h.notifier.tick(); assert.equal(h.notifier.size(), 0);
+  await fs.chmod(dir, 0o700);
+  await h.notifier.tick(); assert.equal(h.notifier.get(S).enabled, true);
+});
+
+test('dec22 w5 B1: what was set or cleared while the state was unreadable wins the merge', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath).notifier;
+  seed.set(S, { url: URL_OK }); seed.set(S2, { url: URL_OK }); seed.clear(S3);
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath);
+  h.notifier.clear(S); h.notifier.set(S2, { url: 'https://other.example.com/x' }); h.notifier.set(S3, { url: URL_OK });
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  const state = await saved(statePath);
+  assert.deepEqual(Object.keys(state.targets).sort(), [S2, S3]); assert.equal(state.targets[S2].url, 'https://other.example.com/x');
+  assert.deepEqual(Object.keys(state.opt_out), [S]);
+});
+
+test('dec22 w5 B1: a target merged after its TTL still gets its one last look', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  plainNotifier(statePath).notifier.set(S, { url: URL_OK });
+  const state = await saved(statePath);
+  Object.assign(state.targets[S], { undelivered: { event: { type: 'workrelay.session.finished', event_id: 'evt_kept', at: new Date(1_000_000).toISOString() }, dropped_at: 1_000_000, reason: 'http_500' } });
+  await fs.writeFile(statePath, JSON.stringify(state));
+  await fs.chmod(dir, 0o755);
+  const late = state.targets[S].expires_at, h = plainNotifier(statePath, { now: () => late });
+  await h.notifier.tick();
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  assert.deepEqual(h.sent.map(event => event.event_id), ['evt_kept']);
+});
+
+test('dec22 w5 B1: corrupt or missing state starts empty and is saved, as before', async t => {
+  const dir = await privateDir(t);
+  await fs.writeFile(join(dir, 'corrupt.json'), '{"version":1,', { mode: 0o600 });
+  for (const name of ['corrupt.json', 'missing.json']) {
+    const h = plainNotifier(join(dir, name));
+    assert.equal(h.notifier.size(), 0); h.notifier.set(S, { url: URL_OK });
+    assert.deepEqual(Object.keys((await saved(join(dir, name))).targets), [S]); assert.deepEqual(h.logs, []);
+  }
+});
+
+// Dec 22 wave 5, B2: private JSON helpers.
+test('dec22 w5 B2: a failed save leaves no temporary file and keeps the old content', async t => {
+  const dir = await privateDir(t), path = join(dir, 'state.json');
+  writePrivateJSON(path, { ok: 1 });
+  const circular = {}; circular.self = circular;
+  assert.throws(() => writePrivateJSON(path, circular), TypeError);
+  assert.deepEqual(await fs.readdir(dir), ['state.json']); assert.deepEqual(readPrivateJSON(path), { ok: 1 });
+  // A write cut short part way (file size limit, like a full disk).
+  const script = `process.on('SIGXFSZ', () => {}); const m = await import(process.argv[1]);
+    try { m.writePrivateJSON(process.argv[2], { big: 'x'.repeat(100000) }); console.log('saved'); } catch (error) { console.log(error.code); }`;
+  const out = execFileSync('bash', ['-c', 'ulimit -f 8; exec "$0" --input-type=module -e "$1" "$2" "$3"', process.execPath, script,
+    new URL('../src/workrelay/session_notify.mjs', import.meta.url).href, path], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(out.trim(), 'EFBIG');
+  assert.deepEqual(await fs.readdir(dir), ['state.json']); assert.deepEqual(readPrivateJSON(path), { ok: 1 });
+});
+
+test('dec22 w5 B2: readers do not block on a FIFO; oversized and missing files keep their error shape', async t => {
+  const dir = await privateDir(t), fifo = join(dir, 'fifo'), path = join(dir, 'big.json');
+  execFileSync('mkfifo', ['-m', '600', fifo]);
+  // In a child: a blocking open would hang this process past any test timeout.
+  const script = `const m = await import(process.argv[1]);
+    try { m.readPrivateJSON(process.argv[2]); } catch (error) { console.log(error.reason); }
+    console.log(m.createSessionNotifier({ statePath: process.argv[2], watch: async () => null }).size());`;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', script, new URL('../src/workrelay/session_notify.mjs', import.meta.url).href, fifo], { encoding: 'utf8', timeout: 20000 });
+  assert.deepEqual(out.trim().split('\n'), ['secrets_file_not_private', '0']);
+  writePrivateJSON(path, 'x'.repeat(98)); // 100 bytes with the quotes
+  assert.equal(readPrivateJSON(path, 100).length, 98);
+  assert.throws(() => readPrivateJSON(path, 99), { reason: 'secrets_file_not_private' });
+  assert.throws(() => readPrivateJSON(join(dir, 'missing.json')), { code: 'ENOENT' });
+  await fs.writeFile(path, '{'); assert.throws(() => readPrivateJSON(path), SyntaxError);
 });

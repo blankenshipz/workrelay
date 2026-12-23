@@ -30,7 +30,7 @@
 // Secrets (URL path, header value, HMAC secret) are never returned by any
 // tool, log line or event payload; tools see only the URL host and flags.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
+import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, writeFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { dirname, basename, join, isAbsolute, resolve as resolvePath } from 'node:path';
 import { isIP } from 'node:net';
 import { createPinnedWebhookTransport } from './events.mjs';
@@ -145,13 +145,24 @@ function privateDirectory(path) {
   const dir = lstatSync(dirname(path));
   return dir.isDirectory() && !dir.isSymbolicLink() && dir.uid === process.getuid() && !(dir.mode & 0o077);
 }
+// O_NONBLOCK: a FIFO at the path must not block the event loop.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 export function readPrivateJSON(path, maxBytes = 65536) {
-  if (!privateDirectory(path)) throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' });
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const refuse = () => { throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' }); };
+  if (!privateDirectory(path)) refuse();
+  const fd = openSync(path, READ_FLAGS);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > maxBytes) throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' });
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > maxBytes) refuse();
+    // The file may grow after the size check: read at most one byte past the limit.
+    const chunks = [];
+    for (let total = 0; ;) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1 - total)), count = readSync(fd, chunk, 0, chunk.length, null);
+      if (!count) break;
+      total += count; chunks.push(chunk.subarray(0, count));
+      if (total > maxBytes) refuse();
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally { closeSync(fd); }
 }
 
@@ -339,22 +350,29 @@ export function createClientDefaults({ file, now = Date.now } = {}) {
 
 export function writePrivateJSON(path, data) {
   if (!privateDirectory(path)) throw Object.assign(Error('directory not private'), { reason: 'directory_not_private' });
+  const text = JSON.stringify(data);
   const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString('hex')}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { writeSync(fd, JSON.stringify(data)); fsyncSync(fd); } finally { closeSync(fd); }
-  try { renameSync(temporary, path); } catch (error) { try { unlinkSync(temporary); } catch { /* ignored */ } throw error; }
+  try {
+    // writeFileSync, not writeSync: a short write (full disk) must fail, not be renamed into place.
+    try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(temporary, path);
+  } catch (error) { try { unlinkSync(temporary); } catch { /* ignored */ } throw error; }
 }
 
 // Private state file: owner-only directory and file, atomic replace, no symlinks.
+// null: a file may exist but cannot be read safely now, so it must not be
+// replaced. A missing or corrupt file, or another version, is an empty state.
 function loadState(path) {
   let fd;
   try {
-    if (!privateDirectory(path)) return {};
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!privateDirectory(path)) return null;
+    fd = openSync(path, READ_FLAGS);
+    if (!fstatSync(fd).isFile()) return null;
     const text = readFileSync(fd, 'utf8');
     const data = JSON.parse(text);
     return data?.version === 1 && data.targets && typeof data.targets === 'object' ? data : {};
-  } catch { return {}; }
+  } catch (error) { return error?.code === 'ENOENT' || error instanceof SyntaxError ? {} : null; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
 function saveState(path, state) { writePrivateJSON(path, { version: 1, ...state }); }
@@ -672,17 +690,45 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
   const maxTargets = settings.max_targets ?? 200;
   const ttl = (settings.ttl_hours ?? 72) * 60 * MINUTE;
-  const loaded = statePath ? loadState(statePath) : {};
-  const targets = new Map(Object.entries(loaded.targets ?? {}).filter(([id, t]) => SID.test(id) && t && typeof t === 'object' &&
-    (typeof t.url === 'string' || typeof t.default_name === 'string' || t.default_pending === true || t.client_default === true && validClientID(t.client_id))));
+  const targets = new Map();
   // Sessions opted out of gateway defaults -> expiry time.
-  const optedOut = new Map(Object.entries(loaded.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until)));
+  const optedOut = new Map();
   // The delegating agent's name per session (create/message/resume `agent`),
   // remembered so later calls need not repeat it: session -> { agent, client_id, until }.
-  const sessionAgents = new Map(Object.entries(loaded.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
-    (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until)));
+  const sessionAgents = new Map();
+  // Sessions whose target came from the state file, until their first tick (see tick).
+  const restored = new Set();
+  // Add saved entries; what was set or cleared in memory meanwhile wins.
+  function merge(state) {
+    const savedTargets = Object.entries(state.targets ?? {}).filter(([id, t]) => SID.test(id) && t && typeof t === 'object' &&
+      (typeof t.url === 'string' || typeof t.default_name === 'string' || t.default_pending === true || t.client_default === true && validClientID(t.client_id)) &&
+      !targets.has(id) && !optedOut.has(id));
+    const savedOptOuts = Object.entries(state.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until) && !targets.has(id) && !optedOut.has(id));
+    const savedAgents = Object.entries(state.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
+      (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until) && !sessionAgents.has(id));
+    for (const [id, t] of savedTargets) { targets.set(id, t); restored.add(id); }
+    for (const [id, until] of savedOptOuts) optedOut.set(id, until);
+    const newer = [...sessionAgents]; // Map order is the eviction order: saved ones are older
+    sessionAgents.clear();
+    for (const [id, a] of [...savedAgents, ...newer]) sessionAgents.set(id, a);
+  }
+  // blocked: the state file could not be read safely yet (for example a restore
+  // reset the directory mode). It is never overwritten until it was loaded.
+  let blocked = Boolean(statePath), blockedLogged = false;
+  function load() {
+    if (!blocked) return true;
+    const state = loadState(statePath);
+    if (!state) return false;
+    merge(state); blocked = false;
+    return true;
+  }
+  load();
   const persist = () => {
     if (!statePath) return;
+    if (!load()) {
+      if (!blockedLogged) log('session notify state not saved: existing state unreadable');
+      blockedLogged = true; return;
+    }
     try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); }
     catch { log('session notify state not saved'); }
   };
@@ -1212,26 +1258,26 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     flushDeferred(t, sessionID);
   }
 
-  // Targets restored from the state file that are already past their TTL on the
-  // first tick: the gateway was down, so their last events were never seen.
+  // Targets restored from the state file that are already past their TTL on
+  // their first tick: the gateway was down, so their last events were never seen.
   // Each is observed and delivered to once before it expires. It stays while
   // the session cannot be read yet (bounded), a just-seen idle still needs its
   // confirming look, or a delivery is being retried (bounded by the outbox
   // retry limits).
-  const restored = new Set(targets.keys()), overdue = new Set();
-  let firstTick = true;
+  const overdue = new Set();
   const overdueDone = t => (t.watch_failures ?? 0) >= OVERDUE_WATCH_FAILURES ||
     !t.watch_failures && !(t.outbox ?? []).length && !(t.saw_work && t.idle_streak === 1);
   let running = false;
   async function tick() {
     if (running) return; running = true;
     try {
+      if (blocked && load()) persist(); // readable again: no registration needed to recover
       const before = JSON.stringify([[...targets], [...optedOut], [...sessionAgents]]);
       for (const [id, until] of [...optedOut]) if (until <= now()) optedOut.delete(id);
       for (const [id, a] of [...sessionAgents]) if (a.until <= now()) sessionAgents.delete(id);
       const live = [];
       for (const [sessionID, t] of [...targets]) {
-        if (firstTick && restored.has(sessionID) && t.expires_at <= now()) {
+        if (restored.delete(sessionID) && t.expires_at <= now()) {
           overdue.add(sessionID); t.watch_failures = 0;
           // A completion given up before the outage gets one more round too,
           // unless it is past its age limit (then dropped and logged here).
@@ -1248,7 +1294,6 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       }
       // One slow receiver must not delay another session's events.
       await Promise.allSettled(live.map(([sessionID, t]) => deliver(sessionID, t)));
-      firstTick = false;
       for (const sessionID of [...overdue]) {
         const t = targets.get(sessionID);
         if (!t || t.expires_at > now()) overdue.delete(sessionID); // gone, or busy/re-armed again
