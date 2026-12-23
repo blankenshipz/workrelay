@@ -157,6 +157,16 @@ class SupervisionTests(unittest.TestCase):
             self.assertEqual(redact_text(text), text)
         self.assertEqual(redact_text('{"cookie": "sid=hidden", "n": 1}'), '{"cookie": [REDACTED], "n": 1}')
 
+    def test_redaction_cases_shared_with_node(self):
+        cases = json.loads(Path(__file__).with_name("redaction_cases.json").read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case["text"]):
+                clean = redact_text(case["text"])
+                self.assertNotIn("hidden", clean.lower())
+                for keep in case["keep"]:
+                    self.assertIn(keep, clean)
+
     def test_redact_credential_urls_of_any_scheme(self):
         for url, clean in (
                 ("https://user:hidden@example.test/path", "https://[REDACTED]@example.test/path"),
@@ -193,12 +203,15 @@ class SupervisionTests(unittest.TestCase):
                     "http://[fe80::1%25eth0]:8080/a@b", "http://[fe80::1%eth0]/a@b"):
             self.assertEqual(redact_text(url), url)
 
-    def test_url_redaction_is_fast_on_long_hostile_text(self):
+    def test_redaction_is_fast_on_long_hostile_text(self):
         for name, unit in (("dots", "a."), ("users", "a://b:"), ("matches", "a://b:x@"),
                            ("long schemes", "a" * 32 + "://:" + "x" * 256),
                            ("open brackets", "a" * 32 + "://["),
                            ("open zones", "a" * 32 + "://[::1%" + "a" * 64),
                            ("colons", "a://" + ":" * 63996),
+                           ("quoted headers", '"Cookie: a'),
+                           ("escaped quotes", 'password="\\"'),
+                           ("open escapes", 'password="\\'),
                            ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
             text = unit * (64000 // len(unit))  # at the size cap; more is omitted unread
             with self.subTest(name):

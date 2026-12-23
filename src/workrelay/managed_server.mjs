@@ -35,9 +35,12 @@ export function checkManagedBinding(binding, claims, expected) {
 export function managedText(value, limit = 4000) {
   if (typeof value !== 'string') return { text: '', omission: 'text_unavailable' };
   const safe = value.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[REDACTED]')
-    .replace(/\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
+    // A header that starts right after a quote ends at the closing quote, if a
+    // space, , ; ) } ] | & or the end follows it; otherwise the whole line goes.
+    // So a value with a stray quote before such a character is cut there.
+    .replace(/(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|$))|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|$))|\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
     .replace(/\b(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|(?:sk-|gh[pousr]_|github_pat_|whsec_)[A-Za-z0-9_+/=-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi, '[REDACTED]')
-    .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)(?:["']?)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
+    .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*)(?:\\["'][^"'\n]*["']|"(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
     // user:password@ (or :password@) in a URL of any scheme. A password with an
     // unencoded / or @ runs to the last @ within 256 characters; one without either
     // may have any length. A port is not a password, so one of one to five digits
@@ -46,7 +49,9 @@ export function managedText(value, limit = 4000) {
     // (file://C:/ or file://C:\) is skipped, so a one-letter user whose password
     // starts with a slash is missed (file://u:/secret@h). The bounded scheme and
     // zone, the colon-free user and the 256 limit keep this linear on long hostile
-    // text. \s here also covers \ufeff, so that character ends a URL.
+    // text. Also missed: a bracketed hex-like user, with or without a %zone, is
+    // taken for a host, so [a:b%25x]:1secret@h is missed. \s here also covers
+    // \ufeff, so that character ends a URL.
     .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?!(?<=(?<![a-z0-9+.-])file:\/\/)[a-z]:[\\/])(?!\[[0-9a-f.]*:[0-9a-f:.]*(?:%[0-9a-z._~%-]{1,64})?\](?::\d|[/?#\s"',)>\]]|$))[^\s/@:]*:(?!\d{1,5}["',)>\]])(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   return { text: safe.slice(0, limit), source: 'untrusted_session_text', redacted: safe !== value,

@@ -125,14 +125,18 @@ def redact_text(text, limit=8000):
         return "[oversized assistant text omitted]"
     text = re.sub(r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)",
                   "[REDACTED PRIVATE KEY]", text, flags=re.S)
-    text = re.sub(r"(?i)\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+", "[REDACTED HEADER]", text)
-    text = re.sub(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", "[REDACTED AUTH]", text)
-    text = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16})\b",
+    # A header that starts right after a quote ends at the closing quote, if a
+    # space, , ; ) } ] | & or the end follows it; otherwise the whole line goes.
+    # So a value with a stray quote before such a character is cut there.
+    text = re.sub(r"""(?i)(?:(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|\Z))"""
+                  r"""|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|\Z))"""
+                  r"""|(?a:\b)(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+)""", "[REDACTED HEADER]", text)
+    text = re.sub(r"(?i)(?a:\b)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", "[REDACTED AUTH]", text)
+    # Same tokens as managedText. ASCII, so a letter such as é or 钥 before one
+    # does not hide it. No trailing \b: a secret can end in =.
+    text = re.sub(r"(?ai)\b(?:(?:sk-|gh[pousr]_|github_pat_|whsec_)[a-z0-9_+/=-]+|AKIA[a-z0-9]{16}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)",
                   "[REDACTED TOKEN]", text)
-    # No trailing \b: a webhook secret can end in =.
-    text = re.sub(r"\bwhsec_[A-Za-z0-9_+/=-]+", "[REDACTED TOKEN]", text)
-    text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", "[REDACTED JWT]", text)
-    text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization|cookie|set-cookie)[\"']?\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s&,;]+)",
+    text = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization|cookie|set-cookie)\\?[\"']?\s*[:=]\s*)(?:\\[\"'][^\"'\n]*[\"']|\"(?:\\[^\n]|[^\"\\\n])*\"|'[^'\n]*'|[^\s&,;]+)",
                   r"\1[REDACTED]", text)
     # user:password@ (or :password@) in a URL of any scheme. A password with an
     # unencoded / or @ runs to the last @ within 256 characters; one without either
@@ -144,8 +148,9 @@ def redact_text(text, limit=8000):
     # zone, the colon-free user and the 256 limit keep this linear on long hostile
     # text.
     # Also missed: the part of a password after its first 256 characters, if it
-    # contains @, stays in the text. \s here also covers \x1c to \x1f and \x85,
-    # so those characters end a URL.
+    # contains @, stays in the text. A bracketed hex-like user, with or without a
+    # %zone, is taken for a host, so [a:b%25x]:1secret@h is missed. \s here also
+    # covers \x1c to \x1f and \x85, so those characters end a URL.
     text = re.sub(r"(?i)([a-z][a-z0-9+.-]{0,31}://)(?!(?a:(?<=(?<![a-z0-9+.-])file://)[a-z]:[\\/]))(?!\[[0-9a-f.]*:[0-9a-f:.]*(?a:%[0-9a-z._~%-]{1,64})?\](?::[0-9]|[/?#\s\"',)>\]]|\Z))[^\s/@:]*:(?![0-9]{1,5}[\"',)>\]])(?:(?![0-9]{1,5}(?:[/?#\s]|\Z))\S{1,256}|[^\s/@]+)@",
                   r"\1[REDACTED]@", text)
     return text[:limit]

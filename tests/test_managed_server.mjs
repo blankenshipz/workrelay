@@ -58,11 +58,22 @@ test('credential URLs are redacted for any scheme, other URLs are kept', () => {
     assert.equal(managedText(url).text, url);
 });
 
-test('URL redaction stays fast on long hostile text', () => {
+test('redaction cases shared with Python hide the secret and keep the rest', async () => {
+  const cases = JSON.parse(await fs.readFile(new URL('./redaction_cases.json', import.meta.url), 'utf8'));
+  assert.ok(cases.length);
+  for (const { text, keep } of cases) {
+    const clean = managedText(text).text;
+    assert.doesNotMatch(clean, /hidden/i, text);
+    for (const part of keep) assert.ok(clean.includes(part), `${text} -> ${clean}`);
+  }
+});
+
+test('redaction stays fast on long hostile text', () => {
   const shapes = { dots: 'a.'.repeat(100000), colons: 'a://' + ':'.repeat(200000), users: 'a://b:'.repeat(33000),
     'long scheme, long tail': 'a'.repeat(64) + '://:' + 'x'.repeat(200000),
     'long schemes': ('a'.repeat(32) + '://:' + 'x'.repeat(256)).repeat(680), matches: 'a://b:x@'.repeat(25000),
-    'open brackets': ('a'.repeat(32) + '://[').repeat(2800) };
+    'open brackets': ('a'.repeat(32) + '://[').repeat(2800), 'quoted headers': '"Cookie: a'.repeat(20000),
+    'escaped quotes': 'password="\\"'.repeat(16667), 'open escapes': 'password="\\'.repeat(18182) };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now(); managedText(text);
     const ms = performance.now() - started;
