@@ -271,7 +271,7 @@ test('notifier fires once per request with summary fields only and never throws'
   assert.deepEqual(spawned.map(entry => entry.data.permission_id), ['per_a', 'per_b']);
   assert.deepEqual(spawned[0].args, ['--x']); assert.deepEqual(spawned[0].options.env, { PATH: '/usr/bin:/bin' });
   assert.deepEqual(Object.keys(spawned[0].data).sort(), ['action', 'approval_url', 'event', 'first_seen_at', 'guidance', 'permission_id', 'session_id']);
-  assert.deepEqual(posted.map(entry => entry.body.permission_id), ['per_a', 'per_b']); assert.equal(posted[0].redirect, 'error');
+  assert.deepEqual(posted.map(entry => entry.body.permission_id), ['per_a', 'per_b']); assert.equal(posted[0].redirect, 'manual');
   assert.doesNotMatch(JSON.stringify([spawned, posted]), /SECRET/);
   const failing = createPermissionNotifier({ command: ['/nope'], spawnImpl: () => { throw Error('boom'); }, fetchImpl: async () => { throw Error('boom'); }, webhookUrl: 'https://x.test' });
   assert.doesNotThrow(() => failing([item]));
@@ -280,6 +280,49 @@ test('notifier fires once per request with summary fields only and never throws'
     { enabled: true, directories: ['/'] }, { enabled: true, poll_interval_ms: 10 }, { enabled: true, extra: 1 }])
     assert.throws(() => validateNotifySettings(bad));
   validateNotifySettings({ enabled: true, directories: ['/work/dd'], notify_command: ['/bin/true'], notify_webhook_url: 'http://127.0.0.1:9/x', poll_interval_ms: 5000 });
+});
+
+test('a pending-permission notification that is not delivered is retried (webhook) and logged without details', async () => {
+  const url = 'https://hooks.example.test/SECRET-PATH', item = { permission_id: 'per_secret1', session_id: helper, action: 'shell', first_seen_at: '2026-11-19T00:00:00.000Z' };
+  const settle = async () => { for (let n = 0; n < 5; n++) await new Promise(resolve => setImmediate(resolve)); };
+  const line = (channel, reason, attempts) => [`operator alert not delivered: type=workrelay.permission.pending channel=${channel} reason=${reason} attempts=${attempts}`];
+  // One scripted answer per post, the last one repeated: a status, or an Error to throw.
+  async function post(...answers) {
+    const bodies = [], lines = [], waits = [];
+    const notify = createPermissionNotifier({ webhookUrl: url, log: text => lines.push(text), sleep: async ms => { waits.push(ms); },
+      fetchImpl: async (_url, init) => { const answer = answers[Math.min(bodies.push(init.body), answers.length) - 1];
+        if (answer instanceof Error) throw answer; return { status: answer }; } });
+    assert.equal(notify([item]), undefined, 'fire and forget');
+    await settle(); notify([item]); await settle();
+    return { bodies, lines, waits };
+  }
+  const retried = await post(503, 200);
+  assert.equal(retried.bodies.length, 2); assert.equal(retried.bodies[0], retried.bodies[1]);
+  assert.deepEqual(retried.waits, [5000]); assert.deepEqual(retried.lines, []);
+  const refused = await post(404);
+  assert.equal(refused.bodies.length, 1); assert.deepEqual(refused.lines, line('webhook', 'http_404', 1));
+  assert.deepEqual((await post(302)).lines, line('webhook', 'http_302', 1), 'a redirect is final');
+  const down = await post(Error(`connect failed ${url}`));
+  assert.equal(down.bodies.length, 3); assert.deepEqual(down.waits, [5000, 30000]);
+  assert.deepEqual(down.lines, line('webhook', 'network', 3));
+
+  const run = command => new Promise(done => createPermissionNotifier({ command, log: done })([item]));
+  assert.deepEqual([await run(['/bin/sh', '-c', 'exit 1 # SECRET-ARG'])], line('command', 'exit_1', 1));
+  assert.deepEqual([await run(['/nonexistent/SECRET-ARG'])], line('command', 'spawn_failed', 1));
+  // A log that throws reaches neither the caller nor the other channel.
+  let posts = 0;
+  createPermissionNotifier({ command: ['/x'], webhookUrl: url, log() { throw Error('log'); }, spawnImpl() { throw Error('spawn'); },
+    fetchImpl: async () => { posts++; return { status: 404 }; } })([item]);
+  await settle(); assert.equal(posts, 1);
+});
+
+test('a burst of pending permissions is neither queued nor dropped while the webhook is down', async () => {
+  const posted = new Set(), lines = [];
+  const notify = createPermissionNotifier({ webhookUrl: 'https://hooks.example.test/x', log: text => lines.push(text), sleep: () => new Promise(() => {}),
+    fetchImpl: async (_url, init) => { posted.add(JSON.parse(init.body).permission_id); return { status: 503 }; } });
+  notify(Array.from({ length: 60 }, (_, n) => ({ permission_id: `per_${n}`, session_id: helper, action: 'shell' })));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(posted.size, 60); assert.deepEqual(lines, []);
 });
 
 test('gateway config validates operator approvals and harness state dir', () => {

@@ -916,7 +916,8 @@ export function createGateway(rawConfig, options = {}) {
   const approvals = config.operator_approvals?.enabled === true ? config.operator_approvals : null;
   const readManagedBinding = () => privateIssuerFile(dirname(config.managed_supervisor_file), basename(config.managed_supervisor_file));
   const localOperatorPort = approvals && config.issuer_mode === 'self-hosted' ? approvals.local_listen?.port : undefined;
-  const notifyPending = approvals ? createPermissionNotifier({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url,
+  const alertDelivery = { log: logLine, ...(options.alertSleep ? { sleep: options.alertSleep } : {}) };
+  const notifyPending = approvals ? createPermissionNotifier({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url, ...alertDelivery,
     approvalUrl: config.issuer_mode !== 'self-hosted' ? undefined : localOperatorPort ?
       `http://127.0.0.1:${localOperatorPort}/operator/permissions` : `${config.public_origin}/operator/permissions` }) : null;
   const operatorReader = approvals ? createManagedReader(config, readManagedBinding, { operatorActions: true,
@@ -1008,19 +1009,18 @@ export function createGateway(rawConfig, options = {}) {
   // not scoped to directories or clients. Used by the chain/grant expiry
   // warning and gateway health; otherwise gateway.log only.
   const alertChannel = config.operator_alerts ?? approvals;
-  const alertDelivery = { log: logLine, ...(options.alertSleep ? { sleep: options.alertSleep } : {}) };
   const operatorAlert = alertChannel ? createOperatorAlert({ command: alertChannel.notify_command, webhookUrl: alertChannel.notify_webhook_url, ...alertDelivery,
     ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
   const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
   const alertTransport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
   const targetQueues = new Map(wideDefaults.map(name => [name, alertQueue()]));
-  const alert = operatorAlert || wideDefaults.length ? event => {
-    void operatorAlert?.(event);
+  const alert = operatorAlert || wideDefaults.length ? (event, hint) => {
+    void operatorAlert?.(event, hint);
     for (const [name, enqueue] of targetQueues) {
       const channel = `target:${name}`;
       // Resolved when its turn comes, so a target fixed while an earlier alert
       // was being retried is used.
-      void enqueue({ type: event.type, channel, stream: alertStream(event), log: logLine }, async () => {
+      void enqueue({ type: event.type, channel, stream: alertStream(event, hint?.scope), log: logLine }, async () => {
         const { target } = notifyDefaults.resolve(name);
         if (target) await deliverWithRetry({ type: event.type, channel, ...alertDelivery,
           send: () => postNotifyEvent(target, event, { transport: alertTransport }) });

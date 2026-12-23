@@ -3,12 +3,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createUnexposedIssuerPolicy, tokenLifetime, refreshTokenTTL, renewGrantExpiry,
   TOKEN_LIFETIME_DEFAULTS } from '../src/workrelay/issuer_policy.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
-import { createOperatorAlert, deliverWithRetry, alertQueue } from '../src/workrelay/permission_notify.mjs';
+import { createOperatorAlert, deliverWithRetry, alertQueue, alertStream } from '../src/workrelay/permission_notify.mjs';
 import { TLS_CERT_FAILURE_REASONS } from '../src/workrelay/events.mjs';
 import { postNotifyEvent } from '../src/workrelay/session_notify.mjs';
 import { validateConfig } from '../src/workrelay/mcp.mjs';
@@ -389,14 +390,42 @@ test('operator alert command: one attempt, outcome from its exit', async () => {
   assert.deepEqual((await run(['/nonexistent/SECRET-ARG'])).lines, line('spawn_failed'));
 });
 
-test('operator alert command: no answer within 11 s is unknown and is not logged', async t => {
+const commandLine = reason => [`operator alert not delivered: type=workrelay.oauth.expiring channel=command reason=${reason} attempts=1`];
+
+test('operator alert command: one still running after 11 s is killed and logged as timeout', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const lines = [];
-  const pending = createOperatorAlert({ command: ['/usr/bin/true'], log: line => lines.push(line),
-    spawnImpl: () => ({ on() {}, stdin: { on() {}, end() {} } }) })(EXPIRING);
+  const timedOut = [{ channel: 'command', outcome: 'failed', reason: 'timeout', attempts: 1 }];
+  const run = async child => {
+    const lines = [];
+    const pending = createOperatorAlert({ command: ['/usr/bin/true'], log: line => lines.push(line), spawnImpl: () => child })(EXPIRING);
+    t.mock.timers.tick(10999); assert.deepEqual(lines, []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await pending, timedOut);
+    assert.deepEqual(lines, commandLine('timeout'));
+  };
+  const stdin = { on() {}, end() {} }, kills = [];
+  // The exit the kill causes does not change the reason.
+  let onExit;
+  await run({ stdin, on(name, done) { if (name === 'exit') onExit = done; }, kill(signal) { kills.push(signal); onExit(null, signal); } });
+  assert.deepEqual(kills, ['SIGKILL']);
+  await run({ stdin, on() {} });
+  await run({ stdin, on() {}, kill() { throw Error('gone'); } });
+});
+
+test('operator alert command: a real process that ignores SIGTERM is gone afterwards', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let child, ready;
+  const started = new Promise(done => { ready = done; });
+  const pending = createOperatorAlert({ command: ['/bin/sh', '-c', 'trap "" TERM; echo ready; while :; do read x </dev/zero; done'],
+    spawnImpl: (file, args, options) => { child = spawn(file, args, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }); child.stdout.once('data', ready); return child; } })(EXPIRING);
+  t.after(() => child.kill('SIGKILL'));
+  await started;
+  const exited = new Promise(done => child.once('exit', (_code, signal) => done(signal)));
+  child.kill('SIGTERM');
   t.mock.timers.tick(11000);
-  assert.deepEqual(await pending, [{ channel: 'command', outcome: 'unknown', attempts: 1 }]);
-  assert.deepEqual(lines, []);
+  assert.equal((await pending)[0].reason, 'timeout');
+  assert.equal(await exited, 'SIGKILL');
+  assert.throws(() => process.kill(child.pid, 0), { code: 'ESRCH' });
 });
 
 test('operator alert never rejects, and one failing channel does not affect the other', async () => {
@@ -499,6 +528,61 @@ test('alert queue: a task that throws or rejects does not block the next one', a
   const enqueue = alertQueue(), at = { type: 'x', channel: 'webhook' };
   const results = await Promise.allSettled([enqueue(at, () => { throw Error('sync'); }), enqueue(at, async () => { throw Error('async'); }), enqueue(at, () => 'ran')]);
   assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected', 'fulfilled']);
+});
+
+test('alert stream: a scope separates expiry warnings per chain; health streams are unchanged', () => {
+  const warning = { type: 'workrelay.oauth.expiring', kind: 'grant' };
+  assert.equal(alertStream(health('a', 1)), '["workrelay.gateway.health","private_file","a"]');
+  assert.equal(alertStream(warning), '["workrelay.oauth.expiring","grant",null]');
+  for (const none of [undefined, null, '', 7, {}]) assert.equal(alertStream(warning, none), alertStream(warning));
+  assert.equal(alertStream(warning, 'aa11'), '["workrelay.oauth.expiring","grant",null,"aa11"]');
+  assert.notEqual(alertStream(warning, 'aa11'), alertStream(warning, 'bb22'));
+});
+
+test('alert queue: an expiry warning is replaced by a later one for its own chain, not for another', async () => {
+  const waitingAfter = async (...added) => {
+    const enqueue = alertQueue({ limit: 1, streams: 1 }), ran = [];
+    let open;
+    const all = [enqueue({ type: 'x', channel: 'webhook', stream: 'busy' }, () => new Promise(done => { open = done; }))];
+    for (const [chain, band] of added) all.push(enqueue({ type: EXPIRING.type, channel: 'webhook', stream: alertStream({ ...EXPIRING, kind: 'grant' }, chain) }, () => { ran.push(`${chain} ${band}`); }));
+    open(); await Promise.all(all);
+    return ran;
+  };
+  assert.deepEqual(await waitingAfter(['aa11', '24h'], ['aa11', '1h']), ['aa11 1h']);
+  // With room for two, the superseded warning goes and the other chain's stays, although it is older.
+  const lines = [], ran = [];
+  const enqueue = alertQueue({ limit: 2, streams: 1 });
+  let open;
+  const all = [enqueue({ type: 'x', channel: 'webhook', stream: 'busy' }, () => new Promise(done => { open = done; }))];
+  for (const [chain, band] of [['aa11', '1h'], ['bb22', '24h'], ['bb22', '1h']])
+    all.push(enqueue({ type: EXPIRING.type, channel: 'webhook', log: line => lines.push(line), stream: alertStream({ ...EXPIRING, kind: 'grant' }, chain) }, () => { ran.push(`${chain} ${band}`); }));
+  open(); await Promise.all(all);
+  assert.deepEqual(ran, ['aa11 1h', 'bb22 1h']);
+  assert.deepEqual(lines, [QUEUE_FULL(EXPIRING.type)]);
+});
+
+test('expiry watch: the chain key goes to the alert as a hint, never into the event, body or log', async () => {
+  let sec = 1_800_000_000, answer = { refresh_expires: sec + 2 * 3600, grant_expires: null, chain: 'aa11bb22cc33dd44' };
+  const lines = [], calls = [], bodies = [];
+  const send = createOperatorAlert({ webhookUrl: HOOK, log: line => lines.push(line), fetchImpl: async (_url, init) => { bodies.push(init.body); return { status: 404 }; } });
+  const watch = createExpiryWatch({ query: async () => answer, warnSeconds: 72 * 3600, now: () => sec * 1000, log: line => lines.push(line),
+    alert: (event, hint) => { calls.push([event.band, hint]); void send(event, hint); } });
+  await watch.check();
+  sec += 3 * 3600; answer = { refresh_expires: null, grant_expires: null, chain: null };
+  await watch.check(); await settle();
+  assert.deepEqual(calls, [['24h', { scope: 'aa11bb22cc33dd44' }], ['expired', { scope: 'aa11bb22cc33dd44' }]]);
+  assert.equal(bodies.length, 2); assert.equal(lines.length, 4);
+  assert.doesNotMatch(JSON.stringify([bodies, lines]), /aa11bb22cc33dd44/);
+});
+
+test('operator alert webhook: a warning for another chain does not wait for the retries of the first', async () => {
+  const { alert, bodies, release } = blockedAlert();
+  const first = alert(numbered(1), { scope: 'aa11' }); await settle();
+  const same = alert(numbered(2), { scope: 'aa11' });
+  await alert(numbered(3), { scope: 'bb22' });
+  assert.deepEqual(bodies, ['e1', 'e3']);
+  release(); await Promise.all([first, same]);
+  assert.deepEqual(bodies, ['e1', 'e3', 'e1', 'e2']);
 });
 
 test('operator_alerts: optional, same command and URL rules as operator_approvals', () => {
