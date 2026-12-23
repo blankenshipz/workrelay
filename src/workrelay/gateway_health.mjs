@@ -48,12 +48,23 @@ export function sensitiveFiles(config, { configPath, sessionNotifyPaths } = {}) 
   add('bridge_config', config.bridge_config, false);
   add('managed_supervisor_file', config.managed_supervisor_file, false);
   add('revocation_file', config.revocation_file, false);
+  // All absent until first used. With loose modes on the state file or its lock
+  // every events transaction fails (unsafe_state_file) and event delivery stops;
+  // loose authorization markers are refused by mcp.mjs, which stops events too.
+  if (config.events_enabled === true && typeof config.events_state_path === 'string') {
+    add('events_state_path', config.events_state_path);
+    add('events_state_path', config.events_state_path + '.lock');
+    add('events_state_path', config.events_state_path + '.revoke');
+    add('events_state_path', config.events_state_path + '.auth');
+  }
   const notify = config.session_notify;
   if (notify?.enabled !== false && notify) {
     add('session_notify.secrets_file', notify.secrets_file, false);
     const paths = sessionNotifyPaths?.(config);
     add('session_notify.state_file', paths?.statePath);
     add('session_notify.clients_file', paths?.clientsPath);
+    add('session_notify.drop_log', paths?.dropLogPath);
+    if (paths?.dropLogPath) add('session_notify.drop_log', paths.dropLogPath + '.1'); // rotated
   }
   if (config.issuer_mode === 'self-hosted' && typeof config.issuer_state_dir === 'string') {
     add('issuer_state_dir', join(config.issuer_state_dir, 'issuer.json'), false);
@@ -149,15 +160,12 @@ export function createHealthReporter({ log = () => {}, alert, now = Date.now } =
   };
 }
 
-// Saves the notifier's in-memory state. A notifier without its own flush() has
-// rememberAgent(), which saves the whole state even when, as here, it is given
-// nothing to remember. An empty notifier is skipped: there is nothing to lose.
+// Saves the notifier's in-memory state. flush() says when it could not:
+// `blocked` (the existing state file is unreadable), `failed` or `nothing_to_save`.
 async function flushNotifier(notifier) {
   if (!notifier) return 'none';
-  if (typeof notifier.flush === 'function') await notifier.flush();
-  else if (typeof notifier.rememberAgent === 'function' && notifier.size?.() > 0) notifier.rememberAgent();
-  else return 'nothing_to_save';
-  return 'flushed';
+  const outcome = await notifier.flush();
+  return ['blocked', 'failed', 'nothing_to_save'].includes(outcome) ? outcome : 'flushed';
 }
 // Where an uncaught error came from: up to five `file:line` pairs, no message
 // text (it can quote request data) and no directories.

@@ -70,3 +70,17 @@ test('AAAA-only endpoint retains bounded timeout without duplicate POST', async 
   const transport = createPinnedWebhookTransport({ timeoutMs: 10, resolve: async () => [{ address: '2606:4700:4700::1111', family: 6 }], request: () => { calls++; const req = new EventEmitter(); req.end = () => {}; req.destroy = () => { destroyed++; }; return req; } });
   await assert.rejects(transport(destination, wire), error => error.data.reason === 'timeout'); assert.equal(calls, 1); assert.equal(destroyed, 1);
 });
+
+test('a request Node refuses to build is REQUEST_INVALID, without private text', async () => {
+  const refuse = code => createPinnedWebhookTransport({ resolve: publicDNS, request: () => { throw Object.assign(new TypeError('SYNTHETIC_PRIVATE'), { code }); } });
+  for (const code of ['ERR_INVALID_CHAR', 'ERR_HTTP_INVALID_HEADER_VALUE'])
+    await assert.rejects(refuse(code)(destination, wire), error => safe(error, 'connect', 'REQUEST_INVALID'));
+  await assert.rejects(refuse('ERR_INVALID_IP_ADDRESS')(destination, wire), error => safe(error, 'connect', 'ERR_INVALID_IP_ADDRESS'));
+  // The real https.request refuses the header before it connects.
+  await assert.rejects(createPinnedWebhookTransport({ resolve: publicDNS })(destination, { body: '{}', headers: { 'X-A': 'SYNTHETIC_PRIVATE\r\n' } }),
+    error => safe(error, 'connect', 'REQUEST_INVALID'));
+  // Once connected, the same code is about the connection, not the request.
+  const late = createPinnedWebhookTransport({ resolve: publicDNS, request: () => { const req = new EventEmitter(); req.destroy = () => {};
+    req.end = () => queueMicrotask(() => { const socket = new EventEmitter(); req.emit('socket', socket); socket.emit('connect'); req.emit('error', Object.assign(new Error('SYNTHETIC_PRIVATE'), { code: 'ERR_INVALID_CHAR' })); }); return req; } });
+  await assert.rejects(late(destination, wire), error => safe(error, 'tls', 'OTHER_NETWORK_ERROR'));
+});

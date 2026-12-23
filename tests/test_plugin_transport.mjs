@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, mkdir, realpath } from 'node:fs/promises';
+import { mkdtemp, writeFile, mkdir, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
@@ -8,14 +8,22 @@ import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { fixtureParent } from './support/private_tmp.mjs';
 
-test('real transport stdin/client discovery and native HTTP path', async () => {
-  // Retain synthetic files outside the candidate, under the owner-home trust
-  // chain. A candidate in a sticky temporary directory is not a trusted client
-  // registration location; do not weaken the production ancestor checks.
-  const receipts = join(homedir(), '.workrelay-test-receipts');
+// Synthetic files stay outside the candidate, under the owner-home trust chain
+// (or WORKRELAY_TEST_TMP), and are removed after each test. A candidate in a
+// sticky temporary directory is not a trusted client registration location; do
+// not weaken the production ancestor checks.
+async function fixtureRoot(t, prefix) {
+  const receipts = fixtureParent(join(homedir(), '.workrelay-test-receipts'));
   await mkdir(receipts, { recursive: true, mode: 0o700 });
-  const root = await realpath(await mkdtemp(join(receipts, 'plugin-transport-fixture-')));
+  const root = await realpath(await mkdtemp(join(receipts, prefix)));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('real transport stdin/client discovery and native HTTP path', async t => {
+  const root = await fixtureRoot(t, 'plugin-transport-fixture-');
   const directory = root + '/workspace~*'; await mkdir(directory, { mode: 0o700 });
   const calls = [];
   const server = createServer((req, res) => {
@@ -54,9 +62,8 @@ test('real transport stdin/client discovery and native HTTP path', async () => {
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('managed location reads require a durable bound create body', async () => {
-  const receipts = join(homedir(), '.workrelay-test-receipts'); await mkdir(receipts, { recursive: true, mode: 0o700 });
-  const root = await realpath(await mkdtemp(join(receipts, 'managed-location-fixture-')));
+test('managed location reads require a durable bound create body', async t => {
+  const root = await fixtureRoot(t, 'managed-location-fixture-');
   const directory = root + '/workspace~*'; await mkdir(directory, { mode: 0o700 });
   let locations = 0, posts = 0, nativeProject = 'current';
   const server = createServer(async (req, res) => {
@@ -105,9 +112,8 @@ test('managed location reads require a durable bound create body', async () => {
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 
-test('managed create model is the target agent default, independently re-resolved before POST', async () => {
-  const receipts = join(homedir(), '.workrelay-test-receipts'); await mkdir(receipts, { recursive: true, mode: 0o700 });
-  const root = await realpath(await mkdtemp(join(receipts, 'managed-agent-model-fixture-')));
+test('managed create model is the target agent default, independently re-resolved before POST', async t => {
+  const root = await fixtureRoot(t, 'managed-agent-model-fixture-');
   const directory = root + '/workspace'; await mkdir(directory, { mode: 0o700 });
   const other = root + '/other'; await mkdir(other, { mode: 0o700 });
   const profileModel = { providerID: 'anthropic', id: 'claude-haiku-5-5', variant: 'default' };

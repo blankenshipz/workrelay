@@ -157,6 +157,55 @@ class GatewayScripts(unittest.TestCase):
     def test_default_start_wait_is_15_seconds(self):
         self.assertIn('WAIT=${WORKRELAY_START_WAIT:-15}', START.read_text())
 
+    def test_invalid_start_waits_mean_the_default(self):
+        r = self.start(WORKRELAY_START_WAIT='15s', WORKRELAY_START_LOCK_WAIT='5s')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(listening(self.port))
+        warning = 'invalid setting ignored, using: WORKRELAY_START_WAIT=15 WORKRELAY_START_LOCK_WAIT=25\n'
+        self.assertEqual(r.stderr, f'WARNING: {warning}')  # all of it, so no rejected value
+        log = (self.g / 'gateway.log').read_text()
+        self.assertEqual(log.count(warning), 1, log)
+        self.assertNotIn('5s', log)
+
+    def assert_port_refused(self, r, log, prefix=''):
+        # The whole output and log line, so the rejected value is in neither.
+        self.assertEqual((r.returncode, r.stdout, r.stderr),
+                         (2, '', 'ERROR: WORKRELAY_GATEWAY_PORT must be a whole number from 1 to 65535\n'))
+        self.assertEqual(log.read_text().splitlines()[-1].split(' ', 1)[1],
+                         f'{prefix}invalid WORKRELAY_GATEWAY_PORT; nothing done')
+
+    def test_invalid_port_leaves_a_live_gateway_alone(self):
+        self.assertEqual(self.start().returncode, 0)
+        pid, log = self.pid(), self.g / 'supervise.log'
+        for args in (('--once',), ()):
+            for port in ('49380x', 'abc', '0', '65536'):
+                with self.subTest(args=args, port=port):
+                    log.unlink(missing_ok=True)
+                    self.assert_port_refused(self.supervise(*args, WORKRELAY_GATEWAY_PORT=port), log)
+                    self.assertEqual(len(log.read_text().splitlines()), 1)
+                    self.assertEqual(self.pid(), pid)
+                    self.assertEqual(self.gateways(), [pid])
+                    self.assertTrue(listening(self.port))
+
+    def test_start_refuses_an_invalid_port(self):
+        self.root.chmod(0o755)
+        for port in ('49380x', 'abc', '0', '65536', '049380'):
+            with self.subTest(port=port):
+                r = self.start(WORKRELAY_GATEWAY_PORT=port, WORKRELAY_REPAIR_MODES='1')
+                self.assert_port_refused(r, self.g / 'gateway.log', 'start-gateway: ')
+                self.assertFalse((self.g / 'gateway.pid').exists())
+                self.assertEqual(self.gateways(), [])
+        self.assertEqual(self.mode(self.root), 0o755, 'refused before the mode repair')
+        self.assertFalse((self.g / 'start-gateway.lock').exists())
+
+    def test_supervise_rejects_unknown_arguments(self):
+        for args in (('--onec',), ('--help',), ('--once', 'extra')):
+            with self.subTest(args=args):
+                r = self.supervise(*args)
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (2, '', 'usage: gateway-supervise.sh [--once]\n'))
+                self.assertFalse((self.g / 'supervise.log').exists())
+                self.assertIsNone(self.pid())
+
     def loosen(self):
         """The modes a restore leaves behind."""
         issuer = self.g / 'issuer'
@@ -501,6 +550,99 @@ class GatewayScripts(unittest.TestCase):
         self.assertEqual(len(alerts()), 4)
         self.assertIn('running again', alerts()[3])
 
+    def test_supervise_alert_command_is_time_limited(self):
+        hook = self.tmp / 'alert.sh'
+        hook.write_text('#!/bin/sh\nsleep 30\n')
+        hook.chmod(0o700)
+        self.assertEqual(self.start().returncode, 0)
+        # The gateway is up, so only the "running again" alert takes time.
+        (self.g / 'supervise.state').write_text('failed\n')
+        started = time.monotonic()
+        r = self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=str(hook), WORKRELAY_SUPERVISE_ALERT_TIMEOUT='1')
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = (self.g / 'supervise.log').read_text()
+        self.assertEqual(log.count('alert command failed: exit=124'), 1, log)
+        self.assertNotIn(str(hook), log)
+
+    def path_without_timeout(self):
+        shim = self.tmp / 'bin'
+        shim.mkdir()
+        for directory in os.get_exec_path():
+            if not os.path.isdir(directory):
+                continue
+            for name in os.listdir(directory):
+                target, link = os.path.abspath(os.path.join(directory, name)), shim / name
+                if name != 'timeout' and not link.is_symlink() and os.path.isfile(target) and os.access(target, os.X_OK):
+                    link.symlink_to(target)  # the first one on PATH wins
+        self.assertIsNone(shutil.which('timeout', path=str(shim)))
+        return str(shim)
+
+    def test_supervise_alerts_without_timeout_command(self):
+        hook, alerts = self.alert_hook()
+        path = self.path_without_timeout()
+        self.assertEqual(self.start().returncode, 0)
+        (self.g / 'supervise.state').write_text('failed\n')
+        r = self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT=hook)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(alerts(), ['workrelay gateway is running again'])
+        log = (self.g / 'supervise.log').read_text()
+        self.assertEqual(log.count('alert command not time-limited: timeout not found\n'), 1, log)
+        self.assertNotIn('alert command failed', log)
+        self.assertNotIn(hook, log)
+        # Its exit code is still logged.
+        Path(hook).write_text('#!/bin/sh\nexit 7\n')
+        (self.g / 'supervise.state').write_text('failed\n')
+        self.assertEqual(self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertIn('alert command failed: exit=7\n', (self.g / 'supervise.log').read_text())
+
+    def test_supervise_alert_name_starting_with_a_dash_without_timeout(self):
+        hook, alerts = self.alert_hook()
+        private = self.tmp / 'dash'
+        private.mkdir(mode=0o700)
+        shutil.copy(hook, private / '-alert')
+        path = f'{private}{os.pathsep}{self.path_without_timeout()}'
+        self.assertEqual(self.start().returncode, 0)
+        (self.g / 'supervise.state').write_text('failed\n')
+        r = self.supervise('--once', PATH=path, WORKRELAY_SUPERVISE_ALERT='-alert')
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(alerts(), ['workrelay gateway is running again'])
+        log = (self.g / 'supervise.log').read_text()
+        self.assertIn('alert command not time-limited: timeout not found\n', log)
+        self.assertNotIn('alert command failed', log)
+
+    def test_supervise_logs_a_missing_timeout_once_per_process(self):
+        hook, alerts = self.alert_hook()
+        proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'PATH': self.path_without_timeout(),
+                                'WORKRELAY_SUPERVISE_ALERT': hook, 'WORKRELAY_SUPERVISE_INTERVAL': '1'},
+                                start_new_session=True)
+        try:
+            for count in (1, 2):  # two restarts, so two alerts from one supervisor
+                deadline = time.monotonic() + 60
+                while len(alerts()) < count and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertEqual(len(alerts()), count, alerts())
+                if count == 1:
+                    os.kill(self.pid(), signal.SIGKILL)
+        finally:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        self.assertEqual((self.g / 'supervise.log').read_text().count('not time-limited'), 1)
+
+    def test_supervise_logs_only_failed_alert_commands(self):
+        hook, alerts = self.alert_hook()
+        self.assertEqual(self.start().returncode, 0)
+        for value in ('5', 'abc', '0', '301', '08', ''):  # invalid values mean the default
+            (self.g / 'supervise.state').write_text('failed\n')
+            r = self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook, WORKRELAY_SUPERVISE_ALERT_TIMEOUT=value)
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertEqual(len(alerts()), 6)
+        self.assertNotIn('alert command failed', (self.g / 'supervise.log').read_text())
+        Path(hook).write_text('#!/bin/sh\nexit 7\n')
+        (self.g / 'supervise.state').write_text('failed\n')
+        self.assertEqual(self.supervise('--once', WORKRELAY_SUPERVISE_ALERT=hook).returncode, 0)
+        self.assertIn('alert command failed: exit=7\n', (self.g / 'supervise.log').read_text())
+
     def test_supervise_loop_backs_off(self):
         hook, alerts = self.alert_hook()
         proc = subprocess.Popen(['bash', str(SUPERVISE)], env={**self.env, 'FAKE_MODE': 'exit',
@@ -518,6 +660,89 @@ class GatewayScripts(unittest.TestCase):
         self.assertIn('next attempt in 1s', log)
         self.assertIn('next attempt in 2s', log)
         self.assertEqual(len(alerts()), 1, 'one alert for the whole outage')
+        self.assertNotIn('invalid setting ignored', log)
+
+    def test_supervise_invalid_interval_and_backoff_mean_the_default(self):
+        start = self.tmp / 'failing-start.sh'
+        start.write_text('#!/bin/sh\nexit 4\n')
+        start.chmod(0o700)
+        loops = []
+        try:
+            both = 'WORKRELAY_SUPERVISE_INTERVAL=60 WORKRELAY_SUPERVISE_BACKOFF_MAX=600'
+            cases = [(value, '2s', both, 60) for value in ('1s', 'abc', '0', '08', '86401')] + [
+                ('86400', '2s', 'WORKRELAY_SUPERVISE_BACKOFF_MAX=600', 86400),  # the upper limit is valid
+                ('1s', '86400', 'WORKRELAY_SUPERVISE_INTERVAL=60', 60)]
+            for i, (value, backoff, ignored, interval) in enumerate(cases):
+                g = self.tmp / f'gateway-{i}'
+                g.mkdir(mode=0o700)
+                loops.append(((value, backoff), ignored, interval, g / 'supervise.log', subprocess.Popen(
+                    ['bash', str(SUPERVISE)], start_new_session=True, text=True, stderr=subprocess.PIPE,
+                    env={**self.env, 'WORKRELAY_GATEWAY_DIR': str(g), 'WORKRELAY_START_SCRIPT': str(start),
+                         'WORKRELAY_SUPERVISE_INTERVAL': value, 'WORKRELAY_SUPERVISE_BACKOFF_MAX': backoff})))
+            deadline = time.monotonic() + 60
+            for _, _, interval, log, proc in loops:
+                while time.monotonic() < deadline and proc.poll() is None and not (
+                        log.exists() and f'next attempt in {interval}s' in log.read_text()):
+                    time.sleep(0.1)
+            time.sleep(0.5)  # a loop that cannot sleep would exit or log again by now
+            for value, ignored, interval, log, proc in loops:
+                with self.subTest(value=value):
+                    self.assertIsNone(proc.poll(), 'still supervising')
+                    # The whole log, so the rejected value is nowhere in it.
+                    self.assertEqual([line.split(' ', 1)[1].rstrip() for line in log.read_text().splitlines()], [
+                        f'invalid setting ignored, using: {ignored}',
+                        f'supervisor started interval={interval}s port={self.port}',
+                        'restart reason=not_running result=failed exit=4:',
+                        f'next attempt in {interval}s'])
+        finally:
+            for *_, proc in loops:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass  # it had exited, which the assertions report
+            errors = [(value, proc.communicate()[1]) for value, *_, proc in loops]
+        self.assertEqual(errors, [(value, '') for value, *_ in loops])
+
+    def test_supervise_once_ignores_invalid_loop_settings(self):
+        self.assertEqual(self.start().returncode, 0)
+        r = self.supervise('--once', WORKRELAY_SUPERVISE_INTERVAL='1s', WORKRELAY_SUPERVISE_BACKOFF_MAX='2s',
+                           WORKRELAY_SUPERVISE_DEAF_CHECKS='abc')
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertFalse((self.g / 'supervise.log').exists())
+
+    def test_supervise_invalid_deaf_checks_do_not_restart_at_the_first_failed_check(self):
+        start = self.tmp / 'stub-start.sh'
+        start.write_text('#!/bin/sh\nexit 0\n')
+        start.chmod(0o700)
+        log = self.g / 'supervise.log'
+        proc = None
+        deaf = subprocess.Popen(['node', str(self.root / 'workrelay/src/workrelay/mcp.mjs'), str(self.g / 'mcp.json')],
+                                env={**self.env, 'FAKE_MODE': 'deaf'})
+        try:
+            (self.g / 'gateway.pid').write_text(f'{deaf.pid}\n')
+            proc = subprocess.Popen(['bash', str(SUPERVISE)], start_new_session=True,
+                                    env={**self.env, 'WORKRELAY_START_SCRIPT': str(start),
+                                         'WORKRELAY_SUPERVISE_INTERVAL': '3', 'WORKRELAY_SUPERVISE_DEAF_CHECKS': 'abc'})
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and not (log.exists() and 'restart reason=' in log.read_text()):
+                deaf.poll()  # reap it at once: a zombie would delay the restart line by itself
+                time.sleep(0.1)
+        finally:
+            if proc:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            deaf.kill()
+            deaf.wait()
+            (self.g / 'gateway.pid').write_text('')  # reaped: tearDown must not signal that pid
+        lines = log.read_text().splitlines()
+        self.assertIn('invalid setting ignored, using: WORKRELAY_SUPERVISE_DEAF_CHECKS=2', lines[0])
+        self.assertNotIn('abc', log.read_text())
+
+        def at(text):
+            line = next((entry for entry in lines if text in entry), None)
+            self.assertIsNotNone(line, lines)
+            return time.mktime(time.strptime(line.split(' ', 1)[0], '%Y-%m-%dT%H:%M:%SZ'))
+        self.assertGreaterEqual(at('restart reason=not_listening') - at('supervisor started'), 2, lines)
 
 
 if __name__ == '__main__':

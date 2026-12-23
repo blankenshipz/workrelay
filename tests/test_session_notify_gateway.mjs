@@ -16,7 +16,7 @@ const listen = s => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
 const close = s => new Promise(resolve => { s.close(resolve); s.closeAllConnections(); });
 const HOOK = 'https://hooks.grok.example.com/routines/r1/trigger';
 
-async function setup(t, notifyExtra = () => ({}), gatewayOptions = {}) {
+async function setup(t, notifyExtra = () => ({}), gatewayOptions = {}, configExtra = () => ({})) {
   const dir = await fs.mkdtemp(join(tmpdir(), 'workrelay-notify-gw-')); await fs.chmod(dir, 0o700);
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -46,7 +46,7 @@ async function setup(t, notifyExtra = () => ({}), gatewayOptions = {}) {
   const config = validateConfig({ public_origin: 'https://workrelay.test', issuer: origin, jwks_uri: origin + '/jwks', audience: 'https://workrelay.test/mcp',
     principal: 'alice', owner: 'alice', bridge_config: join(dir, 'bridge.json'), port, managed_supervisor_file: capability,
     managed_server: { server: origin, service_registration: registration, client_service_module: module },
-    session_notify: { enabled: true, stall_minutes: 10, ...notifyExtra(dir) } }, { testIssuer: true });
+    session_notify: { enabled: true, stall_minutes: 10, ...notifyExtra(dir) }, ...configExtra(dir) }, { testIssuer: true });
   await fs.writeFile(capability, JSON.stringify({ ...config.managed_server, enabled: true, revoked: false, issuer: origin, audience: config.audience, subject: 'alice', client_id: client }), { mode: 0o600 });
   await fs.writeFile(config.bridge_config, JSON.stringify({ directory: dir, managed_allowed_directories: [dir] }), { mode: 0o600 });
   const invoked = [], delivered = [];
@@ -123,6 +123,28 @@ test('MCP create/message register a per-session webhook; events reach it; notify
   assert.equal((await call('workrelay_server_notify', { session_id: root, action: 'set', url: HOOK })).result.structuredContent.enabled, true);
   // Unknown session: denied by the managed session check, nothing registered.
   assert.equal((await call('workrelay_server_notify', { session_id: 'ses_unknown0000000000001', action: 'set', url: HOOK })).result.isError, true);
+});
+
+test('a pending-permission notification that is lost is retried and leaves a gateway.log line', async t => {
+  const posts = [], waits = [], logged = [];
+  const hook = createServer((req, res) => { let body = ''; req.on('data', chunk => { body += chunk; }).on('end', () => { posts.push(body); res.writeHead(503).end(); }); });
+  await listen(hook); t.after(() => close(hook));
+  const write = process.stderr.write;
+  process.stderr.write = function (chunk, ...rest) { logged.push(String(chunk)); return write.call(this, chunk, ...rest); };
+  t.after(() => { process.stderr.write = write; });
+  const { dir, call, native } = await setup(t, undefined, { alertSleep: async ms => { waits.push(ms); } }, dir => ({ operator_alerts: {},
+    operator_approvals: { enabled: true, directories: [dir], notify_webhook_url: `http://127.0.0.1:${hook.address().port}/SECRET-PATH` } }));
+  native.active = { [root]: { type: 'running' }, [child]: { type: 'running' } };
+  native.child = { id: child, parentID: root, projectID: 'project', agent: 'harness-builder', location: { directory: dir }, time: { updated: 5 } };
+  native.permissions = [{ id: 'per_abc', sessionID: child, action: 'shell', resources: ['true'] }];
+  const read = await call('workrelay_server_read', { session_id: root });
+  assert.notEqual(read.result.isError, true, JSON.stringify(read.result));
+  const lost = () => logged.filter(line => line.includes('type=workrelay.permission.pending'));
+  for (let i = 0; i < 200 && !lost().length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(posts.length, 3); assert.equal(new Set(posts).size, 1); assert.equal(JSON.parse(posts[0]).permission_id, 'per_abc');
+  assert.deepEqual(waits, [5000, 30000]);
+  assert.equal(lost().length, 1);
+  assert.match(lost()[0], /^\S+Z operator alert not delivered: type=workrelay\.permission\.pending channel=webhook reason=http_503 attempts=3\n$/);
 });
 
 test('without session_notify the notify tool and argument do not exist', async () => {

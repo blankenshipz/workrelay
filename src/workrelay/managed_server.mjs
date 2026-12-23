@@ -30,15 +30,46 @@ export function checkManagedBinding(binding, claims, expected) {
   }
 }
 
+// key=value and "key": value secrets. A quoted value may contain escaped quotes,
+// but never runs over the opening quote of a further secret (password="C:\" token="x y"):
+// it then ends at its first quote, and the next secret is matched on its own.
+// A single-quoted value goes on only through the shell joins '\'' and '"'"', so a
+// command after it (password='a'&&rm) stays visible. An unquoted value stops at a
+// further secret only if that one has a value (password=mysecret= does not stop).
+const secretKey = String.raw`(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)\\?["']?\s*[:=]\s*`;
+const noNextSecret = String.raw`(?!${secretKey}\\?["'])`;
+const unquoted = String.raw`(?:(?!${secretKey}[^\s,;])[^\s,;])`;
+const secretPair = new RegExp(String.raw`(["']?${secretKey})(?:` + [
+  String.raw`\\"(?:${noNextSecret}(?:\\\\\\"|\\[^"\n]|[^"\\\n]))*\\"${unquoted}*`,
+  String.raw`\\'(?:${noNextSecret}(?:\\\\\\'|\\[^'\n]|[^'\\\n]))*\\'${unquoted}*`,
+  String.raw`"(?:${noNextSecret}(?:\\[^\n]|[^"\\\n]))*"(?!\w)`,
+  String.raw`"[^"\n]*"${unquoted}*|'[^'\n]*'(?:(?:\\'|"'")'[^'\n]*')*(?:(?=\\?')${unquoted}+)?|${unquoted}+`,
+].join('|') + ')', 'gi');
+
 // Source text is data, never instructions. Redact before truncation so a split
 // credential cannot escape; do not copy arbitrary message/metadata fields.
 export function managedText(value, limit = 4000) {
   if (typeof value !== 'string') return { text: '', omission: 'text_unavailable' };
   const safe = value.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[REDACTED]')
-    .replace(/\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
+    // A header that starts right after a quote ends at the closing quote, if a
+    // space, , ; ) } ] | & or the end follows it; otherwise the whole line goes.
+    // So a value with a stray quote before such a character is cut there.
+    // (?!\s) keeps a long run of spaces after the colon linear.
+    .replace(/(?<=(?<!\\)")(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^"\\\r\n])+(?="(?:[\s,;)}\]|&]|$))|(?<=(?<!\\)')(?:cookie|set-cookie|authorization)\s*:\s*(?!\s)(?:\\[^\r\n]|[^'\\\r\n])+(?='(?:[\s,;)}\]|&]|$))|\b(?:cookie|set-cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED_HEADER]')
     .replace(/\b(?:(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|(?:sk-|gh[pousr]_|github_pat_|whsec_)[A-Za-z0-9_+/=-]+|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/gi, '[REDACTED]')
-    .replace(/((?:["']?)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|set-cookie)(?:["']?)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '$1[REDACTED]')
-    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@[^\s]+/gi, '[REDACTED_URL]')
+    .replace(secretPair, '$1[REDACTED]')
+    // user:password@ (or :password@) in a URL of any scheme. A password with an
+    // unencoded / or @ runs to the last @ within 256 characters; one without either
+    // may have any length. A port is not a password, so one of one to five digits
+    // and then / " ' , ) > ] is missed (u:123/x@h). A real [IPv6] host, with or
+    // without a %zone, is skipped. Of file:// URLs only the Windows drive form
+    // (file://C:/ or file://C:\) is skipped, so a one-letter user whose password
+    // starts with a slash is missed (file://u:/secret@h). The bounded scheme and
+    // zone, the colon-free user and the 256 limit keep this linear on long hostile
+    // text. Also missed: a bracketed hex-like user, with or without a %zone, is
+    // taken for a host, so [a:b%25x]:1secret@h is missed. \s here also covers
+    // \ufeff, so that character ends a URL.
+    .replace(/[a-z][a-z0-9+.-]{0,31}:\/\/(?!(?<=(?<![a-z0-9+.-])file:\/\/)[a-z]:[\\/])(?!\[[0-9a-f.]*:[0-9a-f:.]*(?:%[0-9a-z._~%-]{1,64})?\](?::\d|[/?#\s"',)>\]]|$))[^\s/@:]*:(?!\d{1,5}["',)>\]])(?:(?!\d{1,5}(?:[/?#\s]|$))\S{1,256}|[^\s/@]+)@\S*/gi, '[REDACTED_URL]')
     .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
   return { text: safe.slice(0, limit), source: 'untrusted_session_text', redacted: safe !== value,
     ...(safe.length > limit ? { omission: 'text_truncated', truncated: true } : {}) };

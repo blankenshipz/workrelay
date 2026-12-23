@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -142,6 +143,90 @@ class SupervisionTests(unittest.TestCase):
             self.assertNotIn(hidden, clean)
         self.assertEqual(len(redact_text("x" * 100, 10)), 10)
         self.assertEqual(redact_text("x" * 64001), "[oversized assistant text omitted]")
+
+    def test_redact_headers_and_secrets_like_session_text(self):
+        for secret, clean in (
+                ("Cookie: session=hidden; second=hidden", "[REDACTED HEADER]"),
+                ("Set-Cookie: sid=hidden; Path=/; HttpOnly", "[REDACTED HEADER]"),
+                ('Authorization: Digest username="hidden", response="hidden"', "[REDACTED HEADER]"),
+                ("whsec_hidden+hid/den==", "[REDACTED TOKEN]"),
+                ("passwd=hidden", "passwd=[REDACTED]")):
+            with self.subTest(secret):
+                self.assertEqual(redact_text(f"before\n{secret}\nnext line"), f"before\n{clean}\nnext line")
+        for text in ("Fix the cookie banner", "see token bucket docs"):
+            self.assertEqual(redact_text(text), text)
+        self.assertEqual(redact_text('{"cookie": "sid=hidden", "n": 1}'), '{"cookie": [REDACTED], "n": 1}')
+
+    def test_redaction_cases_shared_with_node(self):
+        cases = json.loads(Path(__file__).with_name("redaction_cases.json").read_text(encoding="utf-8"))
+        self.assertTrue(cases)
+        for case in cases:
+            with self.subTest(case["text"]):
+                clean = redact_text(case["text"])
+                self.assertNotIn("hidden", clean.lower())
+                for keep in case["keep"]:
+                    self.assertIn(keep, clean)
+
+    def test_redact_value_that_ends_like_a_key(self):
+        for text in ("password=mysecret=", "password=secret:"):
+            with self.subTest(text):
+                self.assertEqual(redact_text(text), "password=[REDACTED]")
+
+    def test_redact_credential_urls_of_any_scheme(self):
+        for url, clean in (
+                ("https://user:hidden@example.test/path", "https://[REDACTED]@example.test/path"),
+                ("postgres://admin:hidden@db/app", "postgres://[REDACTED]@db/app"),
+                ("redis://:hidden@cache:6379/0", "redis://[REDACTED]@cache:6379/0"),
+                ("mongodb+srv://app:hidden@cluster.example.test/db", "mongodb+srv://[REDACTED]@cluster.example.test/db"),
+                ("AMQP://u:hid:hidden@mq", "AMQP://[REDACTED]@mq"),
+                ("DB_postgres://admin:hidden@db/app", "DB_postgres://[REDACTED]@db/app"),
+                ("postgres://u:hid/den@h", "postgres://[REDACTED]@h"),
+                ("postgres://u:hid@den@h/db", "postgres://[REDACTED]@h/db"),
+                ("redis://:12345@h", "redis://[REDACTED]@h"),
+                ("postgres://u:123?hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://u[1]:hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://[u]:hidden@h", "postgres://[REDACTED]@h"),
+                ("postgres://[abc]:12345@h", "postgres://[REDACTED]@h"),
+                ("postgres://[a:b]@h", "postgres://[REDACTED]@h"),
+                ("postgres://u:" + "hidden" * 100 + "@h", "postgres://[REDACTED]@h"),
+                ("file://u:hidden@h/share", "file://[REDACTED]@h/share"),
+                ("file://user:hidden@host/x", "file://[REDACTED]@host/x"),
+                ("_file://u:hidden@h", "_file://[REDACTED]@h"),
+                ("file://C:hidden@h", "file://[REDACTED]@h"),
+                ("fıle://u:hidden@h", "fıle://[REDACTED]@h"),
+                ("fıle://C:/x@y", "fıle://[REDACTED]@y"),
+                ("postgres://[a:b%25x]@h", "postgres://[REDACTED]@h"),
+                ("http://u:hidden@[fe80::1%25eth0]:80/", "http://[REDACTED]@[fe80::1%25eth0]:80/")):
+            self.assertEqual(redact_text(f"before {url} after"), f"before {clean} after")
+        for url in ("http://host:8080/a@b", "ssh://git@host/repo", "postgres://db:5432/app", "https://example.test/path",
+                    "http://host:8080/a@b?x=1", "http://[::1]:8080/a@b", "https://example.test/p?x=a:b@c",
+                    '{"url":"http://host:8080","email":"a@b"}', "['http://h:8080','a@b']",
+                    "file://C:/proj/node_modules/@types/node/index.d.ts",
+                    "jdbc:mysql://h:3306,h2:3306/db?x=a@b", "<http://h:8080>,a@b",
+                    "[x](http://h:80)[y](mailto:a@b)", "http://[::1]:8080/x@y", "http://[::1]/x@y",
+                    "file://c:\\p\\a@b", "file:///C:/p/@types/x",
+                    "http://[fe80::1%25eth0]:8080/a@b", "http://[fe80::1%eth0]/a@b"):
+            self.assertEqual(redact_text(url), url)
+
+    def test_redaction_is_fast_on_long_hostile_text(self):
+        for name, unit in (("dots", "a."), ("users", "a://b:"), ("matches", "a://b:x@"),
+                           ("long schemes", "a" * 32 + "://:" + "x" * 256),
+                           ("open brackets", "a" * 32 + "://["),
+                           ("open zones", "a" * 32 + "://[::1%" + "a" * 64),
+                           ("colons", "a://" + ":" * 63996),
+                           ("quoted headers", '"Cookie: a'),
+                           ("spaces after a quoted header", '"Cookie:' + " " * 63990 + "x"),
+                           ("spaces after a single-quoted header", "'Cookie:" + " " * 63990 + "x"),
+                           ("escaped quotes", 'password="\\"'),
+                           ("open escapes", 'password="\\'),
+                           ("joined quotes", "password='a" + "'\\''b" * 12797),
+                           ("open joins", "password='a'\\'"),
+                           ("long scheme, long tail", "a" * 64 + "://:" + "x" * 63932)):
+            text = unit * (64000 // len(unit))  # at the size cap; more is omitted unread
+            with self.subTest(name):
+                started = time.monotonic()
+                self.assertNotIn("oversized", redact_text(text))
+                self.assertLess(time.monotonic() - started, 1)
 
     def test_missing_and_stale_session_fail_closed(self):
         self.client.session = None

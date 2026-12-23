@@ -39,3 +39,9 @@ def private_tmpdir():
     local.mkdir(mode=0o700, exist_ok=True)
     os.chmod(local, 0o700)
     return local
+
+
+def use_private_tempdir():
+    """Send bare tempfile calls to WORKRELAY_TEST_TMP; does nothing when it is unset."""
+    if "WORKRELAY_TEST_TMP" in os.environ:
+        tempfile.tempdir = str(private_tmpdir())

@@ -35,7 +35,8 @@ const MAX_CSRF = 128;
 //   passwords locks OAuth login and the public page for 15 minutes. That is
 //   the brute-force limit itself; behind the TLS proxy all callers share one
 //   IP, so it cannot be split per caller. Signed-in operators and the loopback
-//   page are unaffected.
+//   page are unaffected. A correct password, or one that was not checked
+//   because the verify queue was full, does not count (refundAttempt).
 const MAX_OPERATOR_CSRF = 64;
 const OPERATOR_PREFIX = Object.freeze({ public: 'op_', loopback: 'lo_' });
 const operatorRows = prefix => `uid LIKE '${prefix.replace('_', '\\_')}%' ESCAPE '\\'`;
@@ -456,17 +457,80 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
   // Read-only; reserveAttempt still decides under the write lock.
   const accountLocked = accountId => db.prepare('SELECT locked FROM attempts WHERE account=?').get(accountId)?.locked > Date.now();
   const checkablePassword = value => Boolean(value) && Buffer.byteLength(value) <= 256;
+  // Charge one attempt before its password is checked. Returns null when the
+  // account is locked, else what refundAttempt needs to undo the charge: the
+  // window end it wrote, and the one it replaced (null if none was active).
+  // Reservations whose password is still being checked are also kept here, so
+  // that overlapping correct sign-ins restore the earlier window in any order.
+  // The list is per process and never saved; the verify queue bounds it. With
+  // several processes on one database, overlapping correct sign-ins can keep
+  // earlier wrong guesses counted up to 15 minutes longer.
+  // Known limit, which only locks sooner or longer, never less: an earlier
+  // wrong guess that expires while a correct password is being checked stays
+  // counted if another attempt arrives before that check ends.
+  const liveAttempts = new Map(); // account -> Set of reservations
+  const liveOthers = (accountId, reservation) => [...liveAttempts.get(accountId) ?? []].filter(other => other !== reservation);
   function reserveAttempt(accountId) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
       const row = db.prepare('SELECT count,until,locked FROM attempts WHERE account=?').get(accountId);
-      if (row?.locked > now) { db.exec('COMMIT'); return false; }
-      const count = row && row.until > now ? row.count + 1 : 1;
+      if (row?.locked > now) { db.exec('COMMIT'); return null; }
+      const prevUntil = row && row.until > now ? row.until : null;
+      const count = prevUntil === null ? 1 : row.count + 1;
+      // refundAttempt recognizes its own window end by value, so attempts in
+      // the same millisecond, or after a clock step, must not write the same one.
+      let setUntil = now + 900000;
+      if (prevUntil >= setUntil && prevUntil < setUntil + 1000) setUntil = prevUntil + 1;
+      const live = liveOthers(accountId);
+      while (setUntil === prevUntil || live.some(other => other.setUntil === setUntil)) setUntil++;
       db.prepare('INSERT INTO attempts(account,count,until,locked) VALUES(?,?,?,?) ON CONFLICT(account) DO UPDATE SET count=excluded.count,until=excluded.until,locked=excluded.locked')
-        .run(accountId, count, now + 900000, count >= 5 ? now + 900000 : 0);
-      db.exec('COMMIT'); return count <= 5;
+        .run(accountId, count, setUntil, count >= 5 ? setUntil : 0);
+      db.exec('COMMIT');
+      if (count > 5) return null;
+      const reservation = { prevUntil, setUntil };
+      if (!liveAttempts.has(accountId)) liveAttempts.set(accountId, new Set());
+      liveAttempts.get(accountId).add(reservation);
+      return reservation;
     } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  // Give back one reservation whose password was correct or never checked.
+  // Only the caller's own reservation: earlier wrong guesses stay counted, and
+  // expire when they would have without it. If a later attempt has moved the
+  // window end since, that one stands, and an attempt still being checked that
+  // would restore this one's end gets the end before it instead. A failed
+  // refund hands nothing over: the attempt stays counted and its window stands.
+  // Known limit, which only locks sooner or longer, never less: after a
+  // backward clock step between overlapping correct sign-ins, the window can
+  // end later than the last wrong guess's own.
+  // Best effort, never fails a sign-in.
+  function refundAttempt(accountId, reservation) {
+    const { prevUntil, setUntil } = reservation;
+    try {
+      let moved = false;
+      db.exec('BEGIN IMMEDIATE');
+      const now = Date.now();
+      const row = db.prepare('SELECT count,until FROM attempts WHERE account=?').get(accountId);
+      if (row && row.until > now && row.count > 0) {
+        moved = row.until !== setUntil;
+        const count = row.count - 1;
+        // Never move the end later (prevUntil can be ahead after a clock step).
+        const until = prevUntil !== null && row.until === setUntil ? Math.min(prevUntil, setUntil) : row.until;
+        if (count === 0 || until <= now) db.prepare('DELETE FROM attempts WHERE account=?').run(accountId);
+        else db.prepare('UPDATE attempts SET count=?,until=?,locked=CASE WHEN ?<5 THEN 0 ELSE locked END WHERE account=?').run(count, until, count, accountId);
+      }
+      db.exec('COMMIT');
+      if (moved) for (const other of liveOthers(accountId, reservation)) if (other.prevUntil === setUntil) other.prevUntil = prevUntil;
+    } catch { try { db.exec('ROLLBACK'); } catch { /* no transaction or storage unavailable */ } }
+  }
+  // Every reservation ends here once its password check is over, also when the
+  // check threw (not refunded). Never throws; the loopback page has none (null).
+  function settleAttempt(accountId, reservation, refund) {
+    if (!reservation) return;
+    if (refund) refundAttempt(accountId, reservation);
+    const live = liveAttempts.get(accountId);
+    live?.delete(reservation);
+    if (live?.size === 0) liveAttempts.delete(accountId);
   }
   async function body(req, allowed = ['csrf', 'password', 'decision']) {
     if (!/^application\/x-www-form-urlencoded(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '') ||
@@ -627,11 +691,14 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (!cookie || !consumeSigninCsrf(fields.get('flow'), cookie, fields.get('csrf'), site)) { send(res, 403); return true; }
       res.setHeader('set-cookie', `${site.flowCookie}=; ${site.attributes}; Max-Age=0`);
       const human = readHuman();
+      let reservation = null;
       if (loopback) {
         const wait = reserveLoopbackAttempt(human.accountId);
         if (wait > 0) await sleep(wait);
-      } else if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
-      const verified = await verifyPassword(human.verifier, fields.get('password'));
+      } else if (!(reservation = reserveAttempt(human.accountId))) { send(res, 429); return true; }
+      let verified = false;
+      try { verified = await verifyPassword(human.verifier, fields.get('password')); }
+      finally { settleAttempt(human.accountId, reservation, verified === true || verified === null); }
       if (!verified) { send(res, verified === null ? 503 : 403); return true; }
       if (loopback) clearLoopbackAttempts(human.accountId);
       const token = startOperatorSession();
@@ -726,8 +793,11 @@ export function createLocalInteractions({ provider, directory, origin, clientId,
       if (name === 'login') {
         if (fields.has('decision') || !checkablePassword(fields.get('password'))) { send(res, 403); return true; }
         const human = readHuman();
-        if (!reserveAttempt(human.accountId)) { send(res, 429); return true; }
-        const verified = await verifyPassword(human.verifier, fields.get('password'));
+        const reservation = reserveAttempt(human.accountId);
+        if (!reservation) { send(res, 429); return true; }
+        let verified = false;
+        try { verified = await verifyPassword(human.verifier, fields.get('password')); }
+        finally { settleAttempt(human.accountId, reservation, verified === true || verified === null); }
         if (!verified) { send(res, verified === null ? 503 : 403); return true; }
         await provider.interactionFinished(req, res, { login: { accountId: human.accountId, remember: false, amr: ['pwd'] } }, { mergeWithLastSubmission: false });
         return true;

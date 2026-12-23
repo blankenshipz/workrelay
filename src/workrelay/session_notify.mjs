@@ -30,7 +30,7 @@
 // Secrets (URL path, header value, HMAC secret) are never returned by any
 // tool, log line or event payload; tools see only the URL host and flags.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
+import { openSync, closeSync, readSync, writeSync, fsyncSync, fstatSync, renameSync, readFileSync, writeFileSync, lstatSync, unlinkSync, constants } from 'node:fs';
 import { dirname, basename, join, isAbsolute, resolve as resolvePath } from 'node:path';
 import { isIP } from 'node:net';
 import { createPinnedWebhookTransport } from './events.mjs';
@@ -145,13 +145,24 @@ function privateDirectory(path) {
   const dir = lstatSync(dirname(path));
   return dir.isDirectory() && !dir.isSymbolicLink() && dir.uid === process.getuid() && !(dir.mode & 0o077);
 }
+// O_NONBLOCK: a FIFO at the path must not block the event loop.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 export function readPrivateJSON(path, maxBytes = 65536) {
-  if (!privateDirectory(path)) throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' });
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const refuse = () => { throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' }); };
+  if (!privateDirectory(path)) refuse();
+  const fd = openSync(path, READ_FLAGS);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > maxBytes) throw Object.assign(Error('not private'), { reason: 'secrets_file_not_private' });
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.mode & 0o077 || stat.size > maxBytes) refuse();
+    // The file may grow after the size check: read at most one byte past the limit.
+    const chunks = [];
+    for (let total = 0; ;) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1 - total)), count = readSync(fd, chunk, 0, chunk.length, null);
+      if (!count) break;
+      total += count; chunks.push(chunk.subarray(0, count));
+      if (total > maxBytes) refuse();
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } finally { closeSync(fd); }
 }
 
@@ -339,22 +350,29 @@ export function createClientDefaults({ file, now = Date.now } = {}) {
 
 export function writePrivateJSON(path, data) {
   if (!privateDirectory(path)) throw Object.assign(Error('directory not private'), { reason: 'directory_not_private' });
+  const text = JSON.stringify(data);
   const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString('hex')}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { writeSync(fd, JSON.stringify(data)); fsyncSync(fd); } finally { closeSync(fd); }
-  try { renameSync(temporary, path); } catch (error) { try { unlinkSync(temporary); } catch { /* ignored */ } throw error; }
+  try {
+    // writeFileSync, not writeSync: a short write (full disk) must fail, not be renamed into place.
+    try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(temporary, path);
+  } catch (error) { try { unlinkSync(temporary); } catch { /* ignored */ } throw error; }
 }
 
 // Private state file: owner-only directory and file, atomic replace, no symlinks.
+// null: a file may exist but cannot be read safely now, so it must not be
+// replaced. A missing or corrupt file, or another version, is an empty state.
 function loadState(path) {
   let fd;
   try {
-    if (!privateDirectory(path)) return {};
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!privateDirectory(path)) return null;
+    fd = openSync(path, READ_FLAGS);
+    if (!fstatSync(fd).isFile()) return null;
     const text = readFileSync(fd, 'utf8');
     const data = JSON.parse(text);
     return data?.version === 1 && data.targets && typeof data.targets === 'object' ? data : {};
-  } catch { return {}; }
+  } catch (error) { return error?.code === 'ENOENT' || error instanceof SyntaxError ? {} : null; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
 function saveState(path, state) { writePrivateJSON(path, { version: 1, ...state }); }
@@ -608,15 +626,21 @@ export function renderNotifyBody(event, format = 'json') {
 
 // One POST of an event to a resolved target. Standard Webhooks headers when
 // the target has an hmac_secret: stable id (event_id), fresh timestamp and
-// signature per attempt. Resolves to the HTTP status; throws on network errors.
+// signature per attempt. Resolves to the HTTP status; throws on network errors,
+// and with reason build_failed (never the original error, which may quote the
+// target) when the body or headers cannot be built: nothing was sent.
 export async function postNotifyEvent(target, event, { transport, now = Date.now }) {
-  const { body, contentType } = renderNotifyBody(event, target.format);
-  const timestamp = String(Math.floor(now() / 1000));
-  const response = await transport(target.url, { body, headers: { 'Content-Type': contentType,
-    'User-Agent': 'workrelay-notify/1', 'X-Workrelay-Event': event.type, 'X-Workrelay-Event-Id': event.event_id,
-    ...(target.hmac_secret ? { 'webhook-id': event.event_id, 'webhook-timestamp': timestamp,
-      'webhook-signature': signStandardWebhook(target.hmac_secret, event.event_id, timestamp, body) } : {}),
-    ...(target.header_name ? { [target.header_name]: target.header_value } : {}) } });
+  let wire;
+  try {
+    const { body, contentType } = renderNotifyBody(event, target.format);
+    const timestamp = String(Math.floor(now() / 1000));
+    wire = { body, headers: { 'Content-Type': contentType,
+      'User-Agent': 'workrelay-notify/1', 'X-Workrelay-Event': event.type, 'X-Workrelay-Event-Id': event.event_id,
+      ...(target.hmac_secret ? { 'webhook-id': event.event_id, 'webhook-timestamp': timestamp,
+        'webhook-signature': signStandardWebhook(target.hmac_secret, event.event_id, timestamp, body) } : {}),
+      ...(target.header_name ? { [target.header_name]: target.header_value } : {}) } };
+  } catch { throw Object.assign(Error('notify event could not be built'), { data: { reason: 'build_failed' } }); }
+  const response = await transport(target.url, wire);
   return response?.status ?? null;
 }
 
@@ -642,6 +666,14 @@ export async function sendTestEvent(target, event, { transport, now = Date.now }
 
 const BUSY = new Set(['running', 'blocked_on_permission']);
 const COMPLETION_MAX_AGE_MS = 72 * 60 * MINUTE;
+const DAY = 24 * 60 * MINUTE;
+const YEAR = 365 * DAY;
+const MAX_FAILURE_KINDS = 8;
+// The rate-limited event types (enqueue with limited: true), the only ones ever deferred.
+const DEFERRABLE = new Set(['stalled', 'child_failed', 'unobservable']);
+// Saved state: a time that Date can represent, and a plain object.
+const validTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8.64e15;
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // Failed session reads tolerated before an overdue restored target expires
 // anyway (the service may still be starting after the same outage).
 const OVERDUE_WATCH_FAILURES = 10;
@@ -666,20 +698,123 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   const minInterval = settings.min_interval_ms ?? 2 * MINUTE;
   const maxTargets = settings.max_targets ?? 200;
   const ttl = (settings.ttl_hours ?? 72) * 60 * MINUTE;
-  const loaded = statePath ? loadState(statePath) : {};
-  const targets = new Map(Object.entries(loaded.targets ?? {}).filter(([id, t]) => SID.test(id) && t && typeof t === 'object' &&
-    (typeof t.url === 'string' || typeof t.default_name === 'string' || t.default_pending === true || t.client_default === true && validClientID(t.client_id))));
+  const targets = new Map();
   // Sessions opted out of gateway defaults -> expiry time.
-  const optedOut = new Map(Object.entries(loaded.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until)));
+  const optedOut = new Map();
   // The delegating agent's name per session (create/message/resume `agent`),
   // remembered so later calls need not repeat it: session -> { agent, client_id, until }.
-  const sessionAgents = new Map(Object.entries(loaded.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
-    (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until)));
+  const sessionAgents = new Map();
+  // Sessions whose target came from the state file, until their first tick (see tick).
+  const restored = new Set();
+  // Sessions given an automatic default while the state file was unreadable
+  // (a saved opt-out or per-call target was not known then).
+  const automatic = new Set();
+  const maxAgents = Math.max(1000, maxTargets * 5);
+  const trimAgents = () => { while (sessionAgents.size > maxAgents) sessionAgents.delete(sessionAgents.keys().next().value); };
+  // A target is "settled" after its finished event until new work is seen.
+  const settled = t => t.finished_sent && !t.saw_work;
+  // Every removal goes through here, so `restored` and `automatic` never hold
+  // more than the sessions in `targets` (at most maxTargets).
+  function remove(id) { restored.delete(id); automatic.delete(id); return targets.delete(id); }
+  // Expiry extended to at least a full TTL from `at`; a missing or invalid one counts as none.
+  const extended = (t, at) => Math.max(Number.isFinite(t.expires_at) ? t.expires_at : 0, at + ttl);
+  // Evict down to `limit`: settled targets first (oldest), then the oldest
+  // registrations. Returns how many were removed.
+  function evict(limit) {
+    const excess = targets.size - limit;
+    if (excess <= 0) return 0;
+    const order = [...targets].sort((a, b) => Number(settled(b[1])) - Number(settled(a[1])) || a[1].registered_at - b[1].registered_at);
+    for (const [id] of order.slice(0, excess)) remove(id);
+    return excess;
+  }
+  // Repairs a saved target in place and returns whether anything changed. It can
+  // lack valid times (NaN is saved as null; past 8.64e15 is no date), lists or
+  // whole events, each of which would make a later check or status read throw.
+  // A valid expiry in the past is kept: such a target gets its last look (see tick).
+  // One further ahead than any TTL gives (a year, or a longer ttl) counts as invalid.
+  function normalize(t) {
+    let changed = false;
+    const put = (object, key, value) => { object[key] = value; changed = true; };
+    const drop = key => { delete t[key]; changed = true; };
+    if (!validTime(t.registered_at)) put(t, 'registered_at', now());
+    // min: a registration time in the future must not give an invalid expiry again.
+    if (!validTime(t.expires_at) || t.expires_at > now() + Math.max(ttl, YEAR)) put(t, 'expires_at', Math.min(t.registered_at, now()) + ttl);
+    for (const key of ['outbox', 'notified']) if (!Array.isArray(t[key])) put(t, key, []);
+    // The trim to 20 writes no drop-log entry and keeps no undelivered copy:
+    // push never leaves more, so only a hand-edited file can hold them.
+    const items = t.outbox.filter(item => isObject(item) && isObject(item.event)).slice(-20);
+    if (items.length !== t.outbox.length) put(t, 'outbox', items);
+    for (const item of t.outbox) {
+      // 5 minutes is the longest retry delay (see deliver); a later time would hold the event back.
+      if (!Number.isFinite(item.next_at) || item.next_at > now() + 5 * MINUTE) put(item, 'next_at', now());
+      if (!Number.isSafeInteger(item.attempts) || item.attempts < 0) put(item, 'attempts', 0);
+    }
+    if (t.undelivered !== undefined) {
+      if (!isObject(t.undelivered) || !isObject(t.undelivered.event)) drop('undelivered');
+      else if (!validTime(t.undelivered.dropped_at)) put(t.undelivered, 'dropped_at', now());
+    }
+    // Any other type is never deferred; its summary could throw on every check.
+    const d = t.deferred;
+    if (d !== undefined && !(isObject(d) && DEFERRABLE.has(d.type) && isObject(d.fields) &&
+        (d.type !== 'child_failed' || Array.isArray(d.fields.child_session_ids)))) drop('deferred');
+    return changed;
+  }
+  // Add saved entries. What was set or cleared in memory meanwhile wins, but an
+  // automatic default gives way to a saved opt-out or a saved per-call target.
+  function merge(state) {
+    const savedTargets = Object.entries(state.targets ?? {}).filter(([id, t]) => SID.test(id) && t && typeof t === 'object' &&
+      (typeof t.url === 'string' || typeof t.default_name === 'string' || t.default_pending === true || t.client_default === true && validClientID(t.client_id)) &&
+      !optedOut.has(id) && (!targets.has(id) || automatic.has(id) && typeof t.url === 'string'));
+    const savedOptOuts = Object.entries(state.opt_out ?? {}).filter(([id, until]) => SID.test(id) && Number.isSafeInteger(until) &&
+      !optedOut.has(id) && (!targets.has(id) || automatic.has(id) && until > now()));
+    const savedAgents = Object.entries(state.agents ?? {}).filter(([id, a]) => SID.test(id) && a && validAgentName(a.agent) &&
+      (a.client_id === undefined || validClientID(a.client_id)) && Number.isSafeInteger(a.until) && !sessionAgents.has(id));
+    let repaired = 0;
+    for (const [id, t] of savedTargets) {
+      if (normalize(t)) repaired++;
+      const replaced = targets.get(id);
+      if (replaced) arm(t, replaced.armed_at); // work started meanwhile is reported to the saved target
+      targets.set(id, t); restored.add(id);
+    }
+    for (const [id, until] of savedOptOuts) { remove(id); optedOut.set(id, until); }
+    automatic.clear();
+    const newer = [...sessionAgents]; // Map order is the eviction order: saved ones are older
+    sessionAgents.clear();
+    for (const [id, a] of [...savedAgents, ...newer]) sessionAgents.set(id, a);
+    const evicted = evict(maxTargets);
+    if (repaired) log(`session notify state repaired: targets=${repaired}`);
+    if (evicted) log(`session notify state merged: targets_evicted=${evicted} max_targets=${maxTargets}`);
+    if (repaired || evicted) dirty = true;
+    trimAgents();
+  }
+  // blocked: the state file could not be read safely yet (for example a restore
+  // reset the directory mode). It is never overwritten until it was loaded.
+  let blocked = Boolean(statePath), blockedLogged = false;
+  // dirty: loading repaired or evicted targets, so the file differs from memory.
+  let dirty = false;
+  function load() {
+    if (!blocked) return true;
+    const state = loadState(statePath);
+    if (!state) {
+      if (!blockedLogged) log('session notify state not saved: existing state unreadable');
+      blockedLogged = true; return false;
+    }
+    merge(state); blocked = false;
+    return true;
+  }
+  load();
+  // Returns the outcome as the gateway exit line reports it.
   const persist = () => {
-    if (!statePath) return;
-    try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); }
-    catch { log('session notify state not saved'); }
+    if (!statePath) return 'nothing_to_save';
+    if (!load()) return 'blocked';
+    dirty = false;
+    try { saveState(statePath, { targets: Object.fromEntries(targets), opt_out: Object.fromEntries(optedOut), agents: Object.fromEntries(sessionAgents) }); return 'flushed'; }
+    catch { log('session notify state not saved'); return 'failed'; }
   };
+  // Saved at once, so the next restart does not repair, trim and log it again.
+  if (dirty) persist();
+  // Last save before exit. An empty state is skipped: there is nothing to lose.
+  const flush = () => !blocked && !targets.size && !optedOut.size && !sessionAgents.size ? 'nothing_to_save' : persist();
   // The session's agent for this client (a remembered name applies only to the
   // client that set it). Expired entries are dropped.
   function agentOf(sessionID, clientID) {
@@ -697,7 +832,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (previous !== undefined && previous !== agent && clients.lookupExact(clientID, agent).state !== 'present') agent = previous;
     sessionAgents.delete(sessionID); // re-insert: Map order is the eviction order
     sessionAgents.set(sessionID, { agent, ...(validClientID(clientID) ? { client_id: clientID } : {}), until: at + ttl });
-    while (sessionAgents.size > Math.max(1000, maxTargets * 5)) sessionAgents.delete(sessionAgents.keys().next().value);
+    trimAgents();
   }
   const isOptedOut = (sessionID, at = now()) => {
     const until = optedOut.get(sessionID);
@@ -731,18 +866,14 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       reason: u.reason, ...(u.status ? { status: u.status } : {}), will_resend: 'after the next successful delivery to this target' } : null;
   }
 
-  // A target is "settled" after its finished event until new work is seen.
-  const settled = t => t.finished_sent && !t.saw_work;
-  function ensure(sessionID, at) {
+  // `auto`: attached by default, not asked for by the caller (see `automatic`).
+  function ensure(sessionID, at, { auto = false } = {}) {
+    if (auto && blocked) automatic.add(sessionID); else automatic.delete(sessionID);
     let t = targets.get(sessionID);
-    if (!t && targets.size >= maxTargets) {
-      // Evict a settled target first (oldest), else the oldest registration.
-      const order = [...targets].sort((a, b) => Number(settled(b[1])) - Number(settled(a[1])) || a[1].registered_at - b[1].registered_at);
-      targets.delete(order[0][0]);
-    }
+    if (!t) evict(maxTargets - 1);
     if (!t) { t = { notified: [], saw_work: false, outbox: [], armed_at: at, denials_since: at }; targets.set(sessionID, t); }
     if (!t.armed_at && !t.saw_work) t.armed_at = at; // a run ending after registration is reported
-    t.registered_at = at; t.expires_at = Math.max(t.expires_at ?? 0, at + ttl);
+    t.registered_at = at; t.expires_at = extended(t, at);
     return t;
   }
   const CALL_FIELDS = ['url', 'header_name', 'header_value', 'hmac_secret', 'format', 'stall_ms', 'default_name', 'default_pending', 'client_id', 'client_default', 'listener_agent'];
@@ -804,18 +935,21 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       const t = ensure(sessionID, at); applyDefault(t, entry, clientID); optedOut.delete(sessionID); persist();
       return publicStatus(sessionID, t);
     }
-    const free = () => { const t = targets.get(sessionID); if (stale(t)) { targets.delete(sessionID); persist(); return true; } return !t; };
+    // Saving can merge a state file that is readable again, which may replace
+    // the automatic target or opt the session out: report what is there now.
+    const attached = () => targets.has(sessionID) ? publicStatus(sessionID, targets.get(sessionID)) : null;
+    const free = () => { const t = targets.get(sessionID); if (stale(t)) { remove(sessionID); persist(); } return !targets.has(sessionID); };
     if (!free()) {
       const t = targets.get(sessionID);
       // An automatic target follows the delegating client's own listener;
       // a per-call target is never replaced.
       if (!t.url && own.state === 'present' && !sameListener(t, clientID, own)) { applyClient(t, clientID, own); persist(); }
-      return publicStatus(sessionID, t);
+      return attached();
     }
     if (isOptedOut(sessionID, at)) return null;
     if (own.state === 'present') {
-      const t = ensure(sessionID, at); applyClient(t, clientID, own); persist();
-      return publicStatus(sessionID, t);
+      const t = ensure(sessionID, at, { auto: true }); applyClient(t, clientID, own); persist();
+      return attached();
     }
     if (!defaults.size || !defaults.mayMatch(clientID)) return null;
     // Match BEFORE creating an entry, so a session in an unmatched directory
@@ -826,15 +960,15 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (view) {
       const entry = defaults.match({ directory: view.directory, client_id: clientID });
       if (!entry) return null;
-      const t = ensure(sessionID, at); applyDefault(t, entry, clientID); persist();
-      return publicStatus(sessionID, t);
+      const t = ensure(sessionID, at, { auto: true }); applyDefault(t, entry, clientID); persist();
+      return attached();
     }
     // Native read unavailable: resolve on a later tick, but never evict for it.
     if (targets.size >= maxTargets) return null;
-    const t = ensure(sessionID, at);
+    const t = ensure(sessionID, at, { auto: true });
     Object.assign(t, { default_pending: true, client_id: clientID });
     persist();
-    return publicStatus(sessionID, t);
+    return attached();
   }
   async function resolvePending(sessionID, t, view) {
     if (!t?.default_pending) return;
@@ -843,12 +977,12 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     const own = clients.lookup(t.client_id, agentOf(sessionID, t.client_id));
     const entry = own.state === 'present' ? null : defaults.match({ directory: view.directory, client_id: t.client_id });
     if (own.state === 'present') applyClient(t, t.client_id, own);
-    else if (entry) applyDefault(t, entry, t.client_id); else targets.delete(sessionID);
+    else if (entry) applyDefault(t, entry, t.client_id); else remove(sessionID);
     persist();
   }
   const hasDefaults = () => defaults.size > 0 || clients.any();
   function clear(sessionID, { optOut = true } = {}) {
-    const had = targets.delete(sessionID);
+    const had = remove(sessionID);
     // Sticky even when no default exists yet, so a listener registered later
     // is not attached to a session that opted out.
     const out = optOut;
@@ -924,10 +1058,13 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // tool returns still has idle_at > armed_at and is reported.
   function armed(sessionID, at = now()) {
     const t = targets.get(sessionID); if (!t) return;
+    arm(t, at); persist();
+  }
+  function arm(t, at) {
     // Not yet "saw work": a queued message may not have started. Completion
     // needs an observed busy tree or a root idle transition after `at`.
     t.saw_work = false; t.armed_at = at; t.finished_sent = false; t.last_progress_at = now(); t.output_at = now(); t.stall_sent = false; t.tool_stall_sent = false; t.last_observed_at = 0;
-    t.expires_at = Math.max(t.expires_at, now() + ttl); persist();
+    t.expires_at = extended(t, now());
   }
 
   const IMPORTANT = new Set(['permission_asked', 'permission_auto_denied', 'finished', 'failed']);
@@ -957,7 +1094,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // A target past its TTL: every event it still holds is logged as dropped
   // (`target_expired`), or one line without an event when it holds none.
   function expire(sessionID, t) {
-    targets.delete(sessionID);
+    remove(sessionID);
     const items = [...(t.outbox ?? []), ...(t.undelivered && !(t.outbox ?? []).some(item => item.event.event_id === t.undelivered.event.event_id) ? [{ event: t.undelivered.event }] : [])];
     if (t.deferred) items.push({ event: { type: `workrelay.session.${t.deferred.type}` } });
     for (const item of items.length ? items : [{ event: {} }]) logDrop(sessionID, t, item, 'target_expired');
@@ -1048,6 +1185,8 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
           if (status >= 400 && status < 500 && !retryable) { dropped(sessionID, t, item, `http_${status}`, { status }); continue; }
         } catch (error) {
           t.last_delivery = { at: new Date(now()).toISOString(), event: item.event.type, ok: false, error: error?.data?.reason ?? 'network_error' };
+          // Building the same event again would fail the same way.
+          if (error?.data?.reason === 'build_failed') { dropped(sessionID, t, item, 'build_failed'); continue; }
         }
       }
       // Asks and completion retry 10 times (~22 minutes); other events 3 times.
@@ -1082,10 +1221,10 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
       if (own.state === 'present') { if (!sameListener(t, t.client_id, own) || stallOf(own.entry) !== t.stall_ms) applyClient(t, t.client_id, own); }
       // A gateway-default target persisted before client ids were recorded
       // cannot be re-matched by client: keep it while its entry exists.
-      else if (!t.client_default && t.client_id === undefined) { if (!defaults.has(t.default_name)) { targets.delete(sessionID); return; } }
+      else if (!t.client_default && t.client_id === undefined) { if (!defaults.has(t.default_name)) { remove(sessionID); return; } }
       else if (!(own.state === 'error' && t.client_default)) {
         const entry = defaults.match({ directory: view.directory, client_id: t.client_id });
-        if (!entry) { targets.delete(sessionID); return; }
+        if (!entry) { remove(sessionID); return; }
         if (t.client_default || entry.name !== t.default_name || stallOf(entry) !== t.stall_ms) applyDefault(t, entry, t.client_id);
       }
     }
@@ -1154,7 +1293,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     if (busy) {
       // A new run (also one started outside workrelay) re-opens completion.
       if (t.finished_sent) { t.finished_sent = false; t.failed_children = []; }
-      t.saw_work = true; t.expires_at = Math.max(t.expires_at, at + ttl);
+      t.saw_work = true; t.expires_at = extended(t, at);
     } else if (t.armed_at && Number.isSafeInteger(view.idle_at) && view.idle_at > t.armed_at) t.saw_work = true;
     // 2) Completion: the tree was busy since registration/arming and is now
     // not. A truncated tree (unknown aggregate) counts when the root is not
@@ -1204,26 +1343,51 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
     flushDeferred(t, sessionID);
   }
 
-  // Targets restored from the state file that are already past their TTL on the
-  // first tick: the gateway was down, so their last events were never seen.
+  // Targets restored from the state file that are already past their TTL on
+  // their first tick: the gateway was down, so their last events were never seen.
   // Each is observed and delivered to once before it expires. It stays while
   // the session cannot be read yet (bounded), a just-seen idle still needs its
   // confirming look, or a delivery is being retried (bounded by the outbox
   // retry limits).
-  const restored = new Set(targets.keys()), overdue = new Set();
-  let firstTick = true;
+  const overdue = new Set();
   const overdueDone = t => (t.watch_failures ?? 0) >= OVERDUE_WATCH_FAILURES ||
     !t.watch_failures && !(t.outbox ?? []).length && !(t.saw_work && t.idle_streak === 1);
+  // Checks that throw are logged once per kind of error (name and code; one
+  // line each, also when several are new in one tick, at most
+  // MAX_FAILURE_KINDS), then again when more targets fail than before, or once
+  // a day (one line, naming the first error); a tick without any failure starts
+  // over. The highest count is kept, not the last
+  // one, so a flapping count does not log on every tick. Closed shape: no
+  // message text, session id or URL. `targets` counts the targets whose own
+  // check failed (0: the tick failed outside them).
+  const noFailures = () => ({ seen: new Set(), high: 0, at: undefined });
+  let checkFailures = noFailures();
+  function logCheckFailed(errors, count) {
+    const closed = (value, pattern, fallback) => typeof value === 'string' && pattern.test(value) ? value : fallback;
+    const kinds = errors.map(error => `error=${closed(error?.name, /^[A-Za-z]{1,40}$/, 'unknown')} code=${closed(error?.code, /^[A-Z][A-Z0-9_]{1,40}$/, 'none')}`);
+    const { seen, high, at } = checkFailures;
+    let time; try { time = now(); } catch { /* the clock itself may be what failed */ }
+    // Past MAX_FAILURE_KINDS a new kind is not logged on its own.
+    const fresh = [];
+    for (const kind of kinds) if (!seen.has(kind) && seen.size < MAX_FAILURE_KINDS) { seen.add(kind); fresh.push(kind); }
+    checkFailures.high = Math.max(high, count);
+    if (!fresh.length && count <= high && !(time - (at ?? time) >= DAY)) { checkFailures.at ??= time; return; }
+    checkFailures.at = time;
+    for (const kind of fresh.length ? fresh : [kinds[0]]) log(`session notify check failed: ${kind} targets=${count}`);
+  }
   let running = false;
   async function tick() {
     if (running) return; running = true;
+    const failed = new Map(); // session -> its first error in this tick
+    const fail = (sessionID, error) => { if (!failed.has(sessionID)) failed.set(sessionID, error); };
     try {
+      if (blocked && load()) persist(); // readable again: no registration needed to recover
       const before = JSON.stringify([[...targets], [...optedOut], [...sessionAgents]]);
       for (const [id, until] of [...optedOut]) if (until <= now()) optedOut.delete(id);
       for (const [id, a] of [...sessionAgents]) if (a.until <= now()) sessionAgents.delete(id);
       const live = [];
       for (const [sessionID, t] of [...targets]) {
-        if (firstTick && restored.has(sessionID) && t.expires_at <= now()) {
+        if (restored.delete(sessionID) && t.expires_at <= now()) {
           overdue.add(sessionID); t.watch_failures = 0;
           // A completion given up before the outage gets one more round too,
           // unless it is past its age limit (then dropped and logged here).
@@ -1235,19 +1399,20 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
         }
         if (t.expires_at <= now() && !overdue.has(sessionID)) { expire(sessionID, t); continue; }
         liveUndelivered(sessionID, t); // expire a stale kept event even with no delivery
-        try { await observe(sessionID, t); } catch { /* never let one target stop the loop */ }
+        try { await observe(sessionID, t); } catch (error) { fail(sessionID, error); /* never let one target stop the loop */ }
         if (targets.get(sessionID) === t) live.push([sessionID, t]);
       }
       // One slow receiver must not delay another session's events.
-      await Promise.allSettled(live.map(([sessionID, t]) => deliver(sessionID, t)));
-      firstTick = false;
+      await Promise.all(live.map(([sessionID, t]) => deliver(sessionID, t).catch(error => fail(sessionID, error))));
       for (const sessionID of [...overdue]) {
         const t = targets.get(sessionID);
         if (!t || t.expires_at > now()) overdue.delete(sessionID); // gone, or busy/re-armed again
         else if (overdueDone(t)) { overdue.delete(sessionID); expire(sessionID, t); }
       }
       if (JSON.stringify([[...targets], [...optedOut], [...sessionAgents]]) !== before) persist();
-    } finally { running = false; }
+      if (failed.size) logCheckFailed([...failed.values()], failed.size); else checkFailures = noFailures();
+    } catch (error) { logCheckFailed([error, ...failed.values()], failed.size); throw error; }
+    finally { running = false; }
   }
   let timer;
   const undelivered = sessionID => undeliveredView(targets.get(sessionID));
@@ -1255,7 +1420,7 @@ export function createSessionNotifier({ watch, settings = {}, approvalUrl, serve
   // hold an undelivered important event (bounded).
   const undeliveredFor = (clientID, agent) => [...targets].filter(([, t]) => t.undelivered && t.client_default && t.client_id === clientID && t.listener_agent === agent)
     .slice(-10).map(([id, t]) => ({ session_id: id, ...undeliveredView(t) }));
-  return { set, clear, get, status, test, attachDefault, armed, undelivered, undeliveredFor, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
+  return { set, clear, get, status, test, attachDefault, armed, undelivered, undeliveredFor, rememberAgent: (sessionID, agent, clientID) => { rememberAgent(sessionID, agent, clientID); persist(); }, flush, tick, hasDefaults, hasGatewayDefaults: () => defaults.size > 0, clients,
     size: () => targets.size,
     start() { if (!timer) { timer = setInterval(() => { void tick().catch(() => {}); }, settings.poll_interval_ms ?? 30000); timer.unref?.(); } },
     stop() { clearInterval(timer); timer = undefined; } };

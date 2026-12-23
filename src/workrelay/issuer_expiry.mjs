@@ -82,7 +82,8 @@ export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = ()
       saveFailed = true; // tried again at the next check
     }
   }
-  function announce(kind, expires, instant, band) {
+  // The chain key goes to alert() as a hint only, never into the event or the log.
+  function announce(chain, kind, expires, instant, band) {
     const left = expires - instant;
     const expired = band === 'expired';
     const hoursLeft = expired ? 0 : Math.max(0, Math.floor(left / 3600));
@@ -97,7 +98,7 @@ export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = ()
     const event = { type: 'workrelay.oauth.expiring', schema_version: 2, event_id: 'evt_' + randomBytes(12).toString('hex'), source: 'workrelay',
       at: new Date(now()).toISOString(), kind, expires_at: expiresAt, hours_left: hoursLeft, band, expired, summary,
       guidance: 'A human must re-authorize the client (sign in on the issuer and consent) to start a fresh chain. Agents cannot do this.' };
-    try { alert?.(event); } catch { /* ignored */ }
+    try { alert?.(event, { scope: chain }); } catch { /* ignored */ }
     return event;
   }
   const pause = ms => new Promise(done => { wake = done; retryTimer = setTimeout(done, ms); });
@@ -121,10 +122,10 @@ export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = ()
       // (also when that happened while the gateway was down). If it is gone
       // earlier it was revoked: a warned chain waits for that time, one that
       // was never near expiry is forgotten.
-      const entry = current === null ? undefined : entries.get(current);
+      const gone = current, entry = gone === null ? undefined : entries.get(gone);
       if (!entry || instant < entry.expires && entry.band !== null) return null;
-      entries.delete(current); current = null;
-      return instant < entry.expires || entry.band === 0 ? null : announce(entry.kind, entry.expires, instant, 'expired');
+      entries.delete(gone); current = null;
+      return instant < entry.expires || entry.band === 0 ? null : announce(gone, entry.kind, entry.expires, instant, 'expired');
     }
     const [kind, expires] = candidates.reduce((soonest, next) => next[1] < soonest[1] ? next : soonest);
     const left = expires - instant;
@@ -140,7 +141,7 @@ export function createExpiryWatch({ query, warnSeconds, now = Date.now, log = ()
     const band = left <= 0 ? 0 : bands.filter(limit => left <= limit).at(-1);
     if (entry.band !== null && band >= entry.band) return null; // this band (or a more urgent one) already announced
     entry.band = band;
-    return announce(kind, expires, instant, band === 0 ? 'expired' : `${Math.round(band / 3600)}h`);
+    return announce(chain, kind, expires, instant, band === 0 ? 'expired' : `${Math.round(band / 3600)}h`);
   }
   async function check() {
     if (running) return null;

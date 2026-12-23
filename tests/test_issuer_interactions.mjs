@@ -1037,7 +1037,8 @@ test('public operator sign-in: the account lock holds, but refused sign-ins use 
   const session = signedIn.cookies.find(cookie => cookie.startsWith('__Host-workrelay-operator=')).split(';')[0];
   const page = { flow: /name="flow" value="([^"]+)"/.exec(signedIn.text)[1], csrf: /name="csrf" value="([^"]+)"/.exec(signedIn.text)[1] };
   // A client that fetches the form first can still lock the account (documented)...
-  for (let i = 0; i < 4; i++) assert.equal((await (await f.open(f.OPERATOR))('wrong password ' + i)).status, 403);
+  // (the correct sign-in above does not count, so it takes five wrong ones).
+  for (let i = 0; i < 5; i++) assert.equal((await (await f.open(f.OPERATOR))('wrong password ' + i)).status, 403);
   assert.equal(f.failures(), 5);
   const spent = f.budget(), submit = await f.open(f.OPERATOR);
   // ...but not extend that by filling the page's budget (120) meanwhile.
@@ -1047,4 +1048,208 @@ test('public operator sign-in: the account lock holds, but refused sign-ins use 
   assert.equal((await f.call(f.OPERATOR, { method: 'POST', cookie: session, fields: page })).status, 200, 'a signed-in operator is unaffected');
   f.db.prepare("UPDATE attempts SET until=1, locked=1 WHERE account='person1'").run(); // 15 minutes later
   assert.equal((await submit(f.password)).status, 200, 'the waiting form signs in once the lock ends');
+});
+
+// Dec 23 wave 7, A1: only wrong passwords count toward the account lock.
+const locked = f => f.db.prepare("SELECT locked FROM attempts WHERE account='person1'").get()?.locked ?? 0;
+
+test('dec23 w7 A1: correct sign-ins never lock the account, on the public page or OAuth login', async t => {
+  const f = await signInFixture(t);
+  for (let i = 0; i < 6; i++) assert.equal((await (await f.open(f.OPERATOR))(f.password)).status, 200, `public ${i}`);
+  assert.equal(f.failures(), 0);
+  for (let i = 0; i < 6; i++) assert.equal((await (await f.open('/interaction/ok' + i))(f.password)).status, 303, `oauth ${i}`);
+  assert.equal(f.failures(), 0);
+});
+
+test('dec23 w7 A1: a correct sign-in gives back only its own attempt; the fifth wrong password still locks', async t => {
+  for (const [path, ok] of [['/operator/permissions', 200], ['/interaction/login', 303]]) {
+    const f = await signInFixture(t);
+    const attempt = async secret => (await (await f.open(path))(secret)).status;
+    for (let i = 0; i < 4; i++) assert.equal(await attempt('wrong ' + i), 403);
+    assert.equal(await attempt(f.password), ok);
+    assert.deepEqual([f.failures(), locked(f)], [4, 0], path);
+    assert.equal(await attempt('wrong again'), 403, 'checked, and sets the lock');
+    assert.equal(await attempt(f.password), 429);
+    assert.equal(f.failures(), 5);
+  }
+});
+
+test('dec23 w7 A1: a password that was never checked is not counted, and a failed refund does not fail the sign-in', async t => {
+  const f = await signInFixture(t);
+  const verify = t.mock.method(argon2, 'verify', async () => null); // as when the verify queue is full
+  for (let i = 0; i < 6; i++) for (const path of [f.OPERATOR, '/interaction/full' + i]) assert.equal((await (await f.open(path))(f.password)).status, 503);
+  assert.equal(verify.mock.callCount(), 12); assert.equal(f.failures(), 0);
+  verify.mock.restore();
+  f.db.exec("CREATE TRIGGER keep_attempts BEFORE DELETE ON attempts BEGIN SELECT RAISE(ABORT, 'refused'); END");
+  assert.equal((await (await f.open(f.OPERATOR))(f.password)).status, 200);
+  assert.equal(f.failures(), 1);
+  assert.equal((await (await f.open('/interaction/next'))('wrong')).status, 403, 'no transaction is left open');
+});
+
+// Dec 23 wave 7, M1: a correct sign-in does not keep earlier wrong guesses alive.
+const MINUTE = 60000;
+const attemptRow = f => { const row = f.db.prepare("SELECT count,until FROM attempts WHERE account='person1'").get(); return row && { ...row }; };
+function fakeClock(t) {
+  const clock = { now: Date.now() };
+  t.mock.method(Date, 'now', () => clock.now);
+  return clock;
+}
+// Password checks wait until released, one at a time in arrival order.
+function heldVerify(t, password) {
+  const held = [];
+  t.mock.method(argon2, 'verify', (_hash, secret) => new Promise(resolve => held.push(() => resolve(secret === password))));
+  return async () => { await until(() => held.length > 0); held.shift()(); };
+}
+async function until(done) {
+  for (let i = 0; i < 1000; i++) { if (done()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
+  assert.fail('condition not reached');
+}
+const SIGN_INS = [['/operator/permissions', 200], ['/interaction/login', 303]];
+
+test('dec23 w7 M1: correct sign-ins leave the window of earlier wrong guesses unchanged, so they expire on time', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t);
+    const attempt = async secret => (await (await f.open(path))(secret)).status;
+    for (let i = 0; i < 4; i++) assert.equal(await attempt('wrong ' + i), 403);
+    const { until: end } = attemptRow(f);
+    assert.ok(end >= start + 15 * MINUTE && end < start + 15 * MINUTE + 10, path);
+    for (const minutes of [5, 10, 14]) {
+      clock.now = start + minutes * MINUTE;
+      assert.equal(await attempt(f.password), ok);
+      assert.deepEqual(attemptRow(f), { count: 4, until: end }, `${path} at ${minutes} min`);
+    }
+    clock.now = end;
+    assert.equal(await attempt('a typo'), 403);
+    assert.deepEqual([f.failures(), locked(f)], [1, 0], 'the old guesses are gone, so one typo does not lock');
+  }
+});
+
+test('dec23 w7 M1: guesses that expire while a correct password is checked are removed', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 15 * MINUTE - 1000;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now = start + 15 * MINUTE + 1000;
+    await release(); assert.equal((await correct).status, ok);
+    assert.equal(attemptRow(f), undefined, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w7 M1: a refund does not shorten the window of a later attempt, even one in the same millisecond', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) for (const gap of [MINUTE, 0]) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 5 * MINUTE;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now += gap;
+    const later = (await f.open(path))('wrong later');
+    await until(() => f.failures() === 3);
+    const { until: end } = attemptRow(f);
+    assert.ok(end >= clock.now + 15 * MINUTE);
+    await release(); assert.equal((await correct).status, ok);
+    assert.deepEqual(attemptRow(f), { count: 2, until: end }, `${path} gap ${gap}`);
+    await release(); assert.equal((await later).status, 403);
+    assert.deepEqual(attemptRow(f), { count: 2, until: end });
+    argon2.verify.mock.restore();
+  }
+});
+
+// Dec 23 wave 8, N1/N2: the same holds when sign-ins overlap.
+test('dec23 w8 N1: overlapping correct sign-ins restore the window of an earlier wrong guess', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    const wrong = (await f.open(path))('wrong');
+    await release(); assert.equal((await wrong).status, 403);
+    clock.now = start + 5 * MINUTE;
+    const first = (await f.open(path))(f.password);
+    await until(() => f.failures() === 2);
+    clock.now = start + 6 * MINUTE;
+    const second = (await f.open(path))(f.password);
+    await until(() => f.failures() === 3);
+    await release(); assert.equal((await first).status, ok);
+    await release(); assert.equal((await second).status, ok);
+    assert.deepEqual(attemptRow(f), { count: 1, until: start + 15 * MINUTE }, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w8 N2: after a clock step, a refund does not take a later attempt for its own', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  // Only with an earlier wrong guess is there a shorter window to restore by mistake.
+  for (const [path, ok] of SIGN_INS) for (const earlier of [0, 1]) {
+    clock.now = start;
+    const f = await signInFixture(t), release = heldVerify(t, f.password);
+    if (earlier) {
+      const guess = (await f.open(path))('wrong before');
+      await release(); assert.equal((await guess).status, 403);
+    }
+    clock.now = start + 5 * MINUTE;
+    const correct = (await f.open(path))(f.password);
+    await until(() => f.failures() === earlier + 1);
+    clock.now -= 5000;
+    const wrong = (await f.open(path))('wrong');
+    await until(() => f.failures() === earlier + 2);
+    clock.now += 5000;
+    const later = (await f.open(path))('wrong later');
+    await until(() => f.failures() === earlier + 3);
+    await release(); assert.equal((await correct).status, ok);
+    const row = attemptRow(f);
+    assert.equal(row.count, earlier + 2, path);
+    assert.ok(row.until >= clock.now + 15 * MINUTE, `${path} earlier ${earlier}`);
+    await release(); assert.equal((await wrong).status, 403);
+    await release(); assert.equal((await later).status, 403);
+    assert.deepEqual(attemptRow(f), row, path);
+    argon2.verify.mock.restore();
+  }
+});
+
+test('dec23 w8: a password check that throws stays counted, and a later correct sign-in restores its window', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path, ok] of SIGN_INS) {
+    clock.now = start;
+    const f = await signInFixture(t);
+    const verify = t.mock.method(argon2, 'verify', async () => { throw Error('argon2 failed'); });
+    const { status } = await (await f.open(path))(f.password);
+    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.equal(verify.mock.callCount(), 1);
+    verify.mock.restore();
+    const row = { count: 1, until: start + 15 * MINUTE };
+    assert.deepEqual(attemptRow(f), row, path);
+    clock.now = start + 5 * MINUTE;
+    assert.equal((await (await f.open(path))(f.password)).status, ok);
+    assert.deepEqual(attemptRow(f), row, path);
+  }
+});
+
+// Dec 23 wave 9, L1: a reservation left behind would push the next window end
+// 1 ms later, because no two live reservations may write the same one.
+test('dec23 w9 L1: a password check that throws leaves no reservation behind', async t => {
+  const clock = fakeClock(t), start = clock.now;
+  for (const [path] of SIGN_INS) {
+    const f = await signInFixture(t);
+    const verify = t.mock.method(argon2, 'verify', async () => { throw Error('argon2 failed'); });
+    const { status } = await (await f.open(path))(f.password);
+    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.equal(verify.mock.callCount(), 1);
+    verify.mock.restore();
+    const row = { count: 1, until: start + 15 * MINUTE };
+    assert.deepEqual(attemptRow(f), row, path);
+    f.db.prepare("DELETE FROM attempts WHERE account='person1'").run();
+    assert.equal((await (await f.open(path))('wrong')).status, 403);
+    assert.deepEqual(attemptRow(f), row, path);
+  }
 });

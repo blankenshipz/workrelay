@@ -1,10 +1,11 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, writeFile, chmod, symlink, link, readFile, stat, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, chmod, symlink, link, readFile, stat, readdir, rm } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { privateTmpdir as tmpdir } from './support/private_tmp.mjs';
+import { sessionNotifyPaths } from '../src/workrelay/session_notify.mjs';
 import { privateFileReason, privateDirReason, privateFilePreflight, reportPreflight, createHealthReporter, configFailureReason, installExitHandlers } from '../src/workrelay/gateway_health.mjs';
 import { createToolAudit } from '../src/workrelay/tool_audit.mjs';
 import { createExpiryWatch } from '../src/workrelay/issuer_expiry.mjs';
@@ -14,7 +15,11 @@ import { createGateway } from '../src/workrelay/mcp.mjs';
 
 const SECRET = 'SECRET-VALUE-never-logged';
 const MCP = join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'workrelay', 'mcp.mjs');
-const privateDir = async () => { const dir = await mkdtemp(join(tmpdir(), 'wr-health-')); await chmod(dir, 0o700); return dir; };
+// Removed after the whole file, once every gateway using them is closed (t.after
+// hooks run in registration order, so a per-test one would run before the close).
+const privateDirs = [];
+const privateDir = async () => { const dir = await mkdtemp(join(tmpdir(), 'wr-health-')); privateDirs.push(dir); await chmod(dir, 0o700); return dir; };
+after(() => Promise.all(privateDirs.map(dir => rm(dir, { recursive: true, force: true }))));
 const file = async (path, mode, body = JSON.stringify({ secret: SECRET })) => { await writeFile(path, body); await chmod(path, mode); return path; };
 
 test('privateFileReason: closed reasons for mode, owner type, links and absence', async () => {
@@ -56,6 +61,42 @@ test('privateFilePreflight covers bridge json, capability, revocation, notify se
     { key: 'issuer_state_dir', file: 'oidc.sqlite', reason: 'group_or_other_access' },
   ]);
   assert.ok(!JSON.stringify(failures).includes(SECRET));
+});
+
+test('preflight covers the events state file, its lock and markers, and the notifier drop log with its rotated copy', async () => {
+  const dir = await privateDir();
+  const events = join(dir, 'events.json'), drops = join(dir, 'drops.jsonl');
+  const config = { bridge_config: await file(join(dir, 'bridge.json'), 0o600), managed_supervisor_file: await file(join(dir, 'capability.json'), 0o600),
+    revocation_file: await file(join(dir, 'revocation.json'), 0o600), events_enabled: true, events_state_path: events,
+    session_notify: { enabled: true, secrets_file: await file(join(dir, 'notify-secrets.json'), 0o600), drop_log: drops } };
+  const options = { configPath: await file(join(dir, 'mcp.json'), 0o600), sessionNotifyPaths };
+  assert.deepEqual(privateFilePreflight(config, options), [], 'absent files are fine');
+  const loose = [events, `${events}.lock`, `${events}.revoke`, `${events}.auth`, drops, `${drops}.1`];
+  for (const path of loose) await file(path, 0o644);
+  const reason = 'group_or_other_access';
+  assert.deepEqual(privateFilePreflight(config, options), [
+    { key: 'events_state_path', file: 'events.json', reason },
+    { key: 'events_state_path', file: 'events.json.lock', reason },
+    { key: 'events_state_path', file: 'events.json.revoke', reason },
+    { key: 'events_state_path', file: 'events.json.auth', reason },
+    { key: 'session_notify.drop_log', file: 'drops.jsonl', reason },
+    { key: 'session_notify.drop_log', file: 'drops.jsonl.1', reason },
+  ]);
+  assert.deepEqual(privateFilePreflight({ ...config, events_enabled: false, session_notify: { ...config.session_notify, enabled: false } }, options), [],
+    'files of a disabled feature are not checked');
+  const { drop_log: _, ...defaults } = config.session_notify;
+  await file(join(dir, 'session-notify-drops.jsonl'), 0o640);
+  assert.deepEqual(privateFilePreflight({ ...config, events_enabled: false, session_notify: defaults }, options), [
+    { key: 'session_notify.drop_log', file: 'session-notify-drops.jsonl', reason }], 'the default drop log is covered');
+  const alerts = [];
+  const health = createHealthReporter({ alert: event => alerts.push(`${event.recovered} ${event.subject}`) });
+  reportPreflight(health, config, options);
+  const subjects = ['events_state_path:events.json', 'events_state_path:events.json.lock', 'events_state_path:events.json.revoke',
+    'events_state_path:events.json.auth', 'session_notify.drop_log:drops.jsonl', 'session_notify.drop_log:drops.jsonl.1'];
+  assert.deepEqual(alerts.splice(0), subjects.map(subject => `false ${subject}`));
+  for (const path of loose) await chmod(path, 0o600);
+  reportPreflight(health, config, options); reportPreflight(health, config, options);
+  assert.deepEqual(alerts, subjects.map(subject => `true ${subject}`), 'one recovery each');
 });
 
 test('health reporter: one log line and one alert per distinct failure, re-armed by recovery', () => {
@@ -236,6 +277,41 @@ test('a failing default target is retried, then logged by name only', async t =>
   assert.equal(lost().length, 1);
   assert.match(lost()[0], /^\S+Z operator alert not delivered: type=workrelay\.gateway\.health channel=target:ops reason=http_503 attempts=3\n$/);
   assert.doesNotMatch(lines.join(''), /SECRET-PATH/);
+});
+
+test('a default target gets a failure before its recovery, resolved when its turn comes', async t => {
+  const notifyEnv = { WR_TEST_ALERT_URL: 'https://old.example.com/hook' }, sent = [];
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const { gateway } = await alertGateway(t, wideTarget, { notifyEnv, alertSleep: () => gate,
+    notifyTransport: async (url, { body }) => { sent.push([new URL(url).hostname, JSON.parse(body).recovered]); return { status: sent.length === 1 ? 503 : 200 }; } });
+  gateway.health.report('tool_audit', 'write_failed');
+  gateway.health.clear('tool_audit');
+  await until(() => sent.length, 'first attempt');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1, 'the recovery waits for the failure');
+  notifyEnv.WR_TEST_ALERT_URL = 'https://new.example.com/hook';
+  release();
+  await until(() => sent.length === 3, 'retry and recovery');
+  assert.deepEqual(sent, [['old.example.com', false], ['old.example.com', false], ['new.example.com', true]]);
+});
+
+test('a default target: another check is not held behind retries, and a full queue keeps the last recovery', async t => {
+  const sent = [];
+  let release;
+  const gate = new Promise(done => { release = done; });
+  const { gateway, lines } = await alertGateway(t, wideTarget, { notifyEnv: { WR_TEST_ALERT_URL: 'https://alerts.example.com/hook' }, alertSleep: () => gate,
+    notifyTransport: async (_url, { body }) => { const event = JSON.parse(body); sent.push([event.check, event.recovered]); return { status: sent.length === 1 ? 503 : 200 }; } });
+  for (let n = 0; n < 9; n++) { gateway.health.report('tool_audit', 'write_failed'); gateway.health.clear('tool_audit'); }
+  await until(() => sent.length, 'first attempt');
+  gateway.health.report('issuer_store', 'expiry_query_failed:timeout');
+  await until(() => sent.length === 2, 'the other check is sent during the retry wait');
+  assert.deepEqual(sent, [['tool_audit', false], ['issuer_store', false]]);
+  assert.deepEqual(lines.filter(line => line.includes('operator alert not delivered')).map(line => line.replace(/^\S+ /, '')),
+    ['operator alert not delivered: type=workrelay.gateway.health channel=target:ops reason=queue_full attempts=0\n']);
+  release();
+  await until(() => sent.length === 19, 'retry and the 16 kept alerts');
+  assert.deepEqual(sent.at(-1), ['tool_audit', true]);
 });
 
 test('operator_alerts replaces the operator_approvals channel for alerts only', async t => {
@@ -434,8 +510,10 @@ test('exit handlers save the notifier state, log one line without error text and
   };
   let saved = 0;
   assert.deepEqual(await run('SIGTERM', [], { flush: async () => { saved++; } }), [143, 'gateway exit: signal=SIGTERM notifier_state=flushed']);
-  assert.deepEqual(await run('SIGINT', [], { size: () => 1, rememberAgent: () => { saved++; } }), [130, 'gateway exit: signal=SIGINT notifier_state=flushed']);
+  assert.deepEqual(await run('SIGINT', [], { flush: () => { saved++; return 'flushed'; } }), [130, 'gateway exit: signal=SIGINT notifier_state=flushed']);
   assert.equal(saved, 2);
+  for (const outcome of ['blocked', 'failed', 'nothing_to_save'])
+    assert.deepEqual(await run('SIGTERM', [], { flush: () => outcome }), [143, `gateway exit: signal=SIGTERM notifier_state=${outcome}`]);
   assert.deepEqual(await run('SIGTERM', [], undefined), [143, 'gateway exit: signal=SIGTERM notifier_state=none']);
   assert.match((await run('SIGTERM', [], { flush: () => new Promise(() => {}) }, { flushMs: 10 }))[1], /notifier_state=timeout$/);
   assert.match((await run('SIGTERM', [], { flush: () => { throw Error(SECRET); } }))[1], /notifier_state=failed$/);

@@ -3,21 +3,32 @@
 # (default 60) check that gateway.pid names a live mcp.mjs for our config and
 # that 127.0.0.1:<port> accepts connections; otherwise run start-gateway.sh,
 # with exponential backoff (WORKRELAY_SUPERVISE_BACKOFF_MAX, default 600 s)
-# while starts keep failing. A live gateway that stops listening is given one
-# more interval, then stopped and restarted. Every restart is logged to
-# $WORKRELAY_GATEWAY_DIR/supervise.log (timestamped, no config contents).
+# while starts keep failing. A live gateway that stops listening is stopped and
+# restarted after WORKRELAY_SUPERVISE_DEAF_CHECKS failed port checks in a row
+# (default 2, so it gets one more interval; always 1 with --once). All three are
+# whole numbers from 1 to 86400; anything else means the default and is logged
+# once, without the rejected value. Every restart is logged to $WORKRELAY_GATEWAY_DIR/supervise.log
+# (timestamped, no config contents).
 # Optional WORKRELAY_SUPERVISE_ALERT: a command run (no shell) with the event
 # text as its single argument when the state changes: the gateway was restarted,
 # a restart failed (once, not for every further failed attempt), or it is back
 # after failed attempts. The state is kept in $WORKRELAY_GATEWAY_DIR/supervise.state
-# so --once from cron does not repeat an alert either.
+# so --once from cron does not repeat an alert either. The command is stopped
+# after WORKRELAY_SUPERVISE_ALERT_TIMEOUT seconds (1-300, default 30); a failed or
+# stopped one is logged with its exit code only (124 = timed out). Without
+# timeout(1) it runs with no time limit, which is logged once.
 # start-gateway.sh is run with WORKRELAY_REPAIR_MODES=1 (tighten-only repair of
 # private modes, e.g. after a restore).
 #   gateway-supervise.sh           run forever (systemd user unit / nohup)
 #   gateway-supervise.sh --once    one check (cron); exit 0 healthy or restarted, 1 restart failed
+# Either way exit 2, with nothing started or stopped: unknown arguments, or a
+# WORKRELAY_GATEWAY_PORT that is not a whole number from 1 to 65535.
 # Environment as for start-gateway.sh. Not enabled anywhere automatically.
 set -u
 umask 077
+if [ $# -gt 1 ] || { [ -n "${1:-}" ] && [ "$1" != --once ]; }; then
+  echo "usage: gateway-supervise.sh [--once]" >&2; exit 2
+fi
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=${WORKRELAY_ROOT:-$(dirname "$here")}
 G=${WORKRELAY_GATEWAY_DIR:-$ROOT/gateway}
@@ -27,7 +38,19 @@ START=${WORKRELAY_START_SCRIPT:-$G/start-gateway.sh}
 NODE=${WORKRELAY_NODE:-node}
 INTERVAL=${WORKRELAY_SUPERVISE_INTERVAL:-60}
 BACKOFF_MAX=${WORKRELAY_SUPERVISE_BACKOFF_MAX:-600}
+DEAF_CHECKS=${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}
 ALERT=${WORKRELAY_SUPERVISE_ALERT:-}
+ALERT_TIMEOUT=${WORKRELAY_SUPERVISE_ALERT_TIMEOUT:-30}
+[[ "$ALERT_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$ALERT_TIMEOUT" -le 300 ] || ALERT_TIMEOUT=30
+INVALID=
+whole() {  # $1 variable name, $2 default: a whole number from 1 to 86400, else the default
+  [[ "${!1}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${!1}" -le 86400 ] && return 0
+  INVALID="$INVALID WORKRELAY_SUPERVISE_$1=$2"; printf -v "$1" %s "$2"
+}
+whole INTERVAL 60
+whole BACKOFF_MAX 600
+whole DEAF_CHECKS 2
+TIMEOUT_BIN=$(command -v timeout 2>/dev/null || true)
 CONFIG=$G/mcp.json
 LOG=$G/supervise.log
 STATE_FILE=$G/supervise.state
@@ -35,7 +58,28 @@ export WORKRELAY_ROOT=$ROOT WORKRELAY_GATEWAY_DIR=$G WORKRELAY_SRC=$SRC WORKRELA
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log() { echo "$(ts) $*" >> "$LOG"; }
-alert() { [ -n "$ALERT" ] && "$ALERT" "$1" >/dev/null 2>&1 < /dev/null; return 0; }
+# Refused, not defaulted: the default may not be the port in mcp.json, and with a
+# wrong port a live gateway looks dead. The rejected value is never printed.
+if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ]; then
+  echo "ERROR: WORKRELAY_GATEWAY_PORT must be a whole number from 1 to 65535" >&2
+  log "invalid WORKRELAY_GATEWAY_PORT; nothing done"; exit 2
+fi
+unlimited_logged=0
+alert() {  # time-limited (given timeout(1)), so a hung command cannot stop supervision
+  local rc=0
+  [ -n "$ALERT" ] || return 0
+  if [ -n "$TIMEOUT_BIN" ]; then
+    "$TIMEOUT_BIN" -k 2 "$ALERT_TIMEOUT" "$ALERT" "$1" >/dev/null 2>&1 < /dev/null || rc=$?
+  else
+    [ "$unlimited_logged" = 1 ] || log "alert command not time-limited: timeout not found"
+    unlimited_logged=1
+    # exec, so that (as with timeout) $ALERT never names a function or builtin.
+    # --: a name starting with - is no option of exec (timeout needs no --).
+    (exec -- "$ALERT" "$1") >/dev/null 2>&1 < /dev/null || rc=$?
+  fi
+  [ "$rc" -eq 0 ] || log "alert command failed: exit=$rc"
+  return 0
+}
 pid_of() { head -c 32 "$G/gateway.pid" 2>/dev/null | tr -dc 0-9; }
 # is_gateway, proc_start and stop_gateway are the same as in start-gateway.sh.
 # True only when $1 is a live node process (or the $NODE shell wrapper around one; then
@@ -112,7 +156,7 @@ needs_restart() {
   if ! is_gateway "$pid"; then REASON=not_running; deaf=0; return 0; fi
   if listening; then deaf=0; return 1; fi
   deaf=$((deaf + 1))
-  if [ "$deaf" -lt "${WORKRELAY_SUPERVISE_DEAF_CHECKS:-2}" ]; then return 1; fi
+  if [ "$deaf" -lt "$DEAF_CHECKS" ]; then return 1; fi
   REASON="not_listening pid=$pid"; stop_gateway "$pid"
   deaf=0; return 0
 }
@@ -131,11 +175,12 @@ restart() {  # $1 reason
 }
 
 if [ "${1:-}" = "--once" ]; then
-  WORKRELAY_SUPERVISE_DEAF_CHECKS=1
+  DEAF_CHECKS=1
   needs_restart || { healthy; exit 0; }
   restart "$REASON"; exit $?
 fi
 
+[ -z "$INVALID" ] || log "invalid setting ignored, using:$INVALID"
 log "supervisor started interval=${INTERVAL}s port=$PORT"
 backoff=$INTERVAL
 while :; do

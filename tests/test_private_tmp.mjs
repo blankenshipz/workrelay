@@ -38,3 +38,16 @@ test('WORKRELAY_TEST_TMP=/tmp is refused where /tmp is world-writable', async t 
   if (!((await fs.stat('/tmp')).mode & 0o002)) return t.skip('/tmp is not world-writable here');
   assert.match(run('/tmp').stderr, /WORKRELAY_TEST_TMP must be/);
 });
+
+// Lines that put a fixture in the shared temp directory or the real home.
+const escapes = text => text.split('\n').filter(line => !line.trimStart().startsWith('//') &&
+  (/\btmpdir\b.*['"](?:node:)?os['"]/.test(line) || /\bos\.tmpdir\b/.test(line) || /\bhomedir\(\)/.test(line) && !/\bfixtureParent\(/.test(line)));
+
+test('no test uses the shared temp directory or the real home directly', async () => {
+  for (const bad of ["import { tmpdir } from 'node:os';", "  const { tmpdir: osTmp } = await import('node:os');", 'mkdtemp(os.tmpdir())', "join(homedir(), 'x')"])
+    assert.equal(escapes(bad).length, 1, bad);
+  assert.deepEqual(escapes("import { homedir } from 'node:os';\nfixtureParent(join(homedir(), 'x'))"), []);
+  const dir = new URL('./', import.meta.url);
+  for (const name of (await fs.readdir(dir)).filter(name => name.endsWith('.mjs') && name !== 'test_private_tmp.mjs'))
+    assert.deepEqual(escapes(await fs.readFile(new URL(name, dir), 'utf8')), [], name);
+});
