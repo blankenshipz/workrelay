@@ -3,6 +3,18 @@
 // Payload is a fixed set of non-secret summary fields; command/resource text
 // from the native request is deliberately excluded.
 import { spawn } from 'node:child_process';
+import { constants } from 'node:os';
+
+const validCommand = value => value === undefined || Array.isArray(value) && value.length >= 1 && value.length <= 32 &&
+  value.every(arg => typeof arg === 'string' && arg.length <= 4096 && !/[\x00]/.test(arg)) && value[0].startsWith('/');
+// https, or http on loopback; no credentials in the URL.
+function validWebhookUrl(value) {
+  if (value === undefined) return true;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  return (url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) &&
+    !url.username && !url.password;
+}
 
 export function validateNotifySettings(value) {
   if (value === undefined) return;
@@ -11,20 +23,23 @@ export function validateNotifySettings(value) {
     value.enabled === true &&
     (value.directories === undefined || Array.isArray(value.directories) && value.directories.length >= 1 && value.directories.length <= 100 &&
       value.directories.every(dir => typeof dir === 'string' && dir.startsWith('/') && dir !== '/' && !dir.endsWith('/') && !dir.split('/').some(part => part === '.' || part === '..'))) &&
-    (value.notify_command === undefined || Array.isArray(value.notify_command) && value.notify_command.length >= 1 && value.notify_command.length <= 32 &&
-      value.notify_command.every(arg => typeof arg === 'string' && arg.length <= 4096 && !/[\x00]/.test(arg)) && value.notify_command[0].startsWith('/')) &&
+    validCommand(value.notify_command) &&
     (value.poll_interval_ms === undefined || Number.isSafeInteger(value.poll_interval_ms) && value.poll_interval_ms >= 5000 && value.poll_interval_ms <= 3600000) &&
     // Optional loopback-only operator page listener: exactly { port }, off by default.
     (value.local_listen === undefined || value.local_listen !== null && typeof value.local_listen === 'object' && !Array.isArray(value.local_listen) &&
       Object.keys(value.local_listen).length === 1 && Number.isSafeInteger(value.local_listen.port) &&
       value.local_listen.port >= 1024 && value.local_listen.port <= 65535);
-  if (!ok) throw Error('invalid operator_approvals configuration');
-  if (value.notify_webhook_url !== undefined) {
-    let url;
-    try { url = new URL(value.notify_webhook_url); } catch { throw Error('invalid operator_approvals configuration'); }
-    if (!(url.protocol === 'https:' || url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) || url.username || url.password)
-      throw Error('invalid operator_approvals configuration');
-  }
+  if (!ok || !validWebhookUrl(value.notify_webhook_url)) throw Error('invalid operator_approvals configuration');
+}
+
+// Optional top-level operator_alerts: the alert channel on its own, without
+// operator approvals. Same command and URL rules as operator_approvals.
+export function validateOperatorAlerts(value) {
+  if (value === undefined) return;
+  const ok = value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).every(key => ['notify_command', 'notify_webhook_url'].includes(key)) &&
+    validCommand(value.notify_command) && validWebhookUrl(value.notify_webhook_url);
+  if (!ok) throw Error('invalid operator_alerts configuration');
 }
 
 export function createPermissionNotifier({ command, webhookUrl, approvalUrl, spawnImpl = spawn, fetchImpl = fetch, maxTracked = 5000 } = {}) {
@@ -54,23 +69,78 @@ export function createPermissionNotifier({ command, webhookUrl, approvalUrl, spa
   };
 }
 
-// Operator alert over the same operator_approvals channel (notify_command and/or
-// notify_webhook_url). The event is a fixed, non-secret JSON object built by the
-// caller (e.g. workrelay.oauth.expiring); fire-and-forget, never throws.
-export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fetchImpl = fetch } = {}) {
-  if (!command && !webhookUrl) return null;
-  return function alert(event) {
+export const ALERT_RETRY_DELAYS_MS = Object.freeze([5000, 30000]);
+// Just past the command's own 10 s limit, for a child that never reports back.
+const COMMAND_OUTCOME_MS = 11000;
+// Unref'd: a pending retry never keeps the gateway running.
+const unrefSleep = ms => new Promise(done => { setTimeout(done, ms).unref?.(); });
+
+// One gateway.log line per lost alert. Never the URL, argv or body.
+function logUndelivered(log, type, { channel, reason, attempts }) {
+  try { log?.(`operator alert not delivered: type=${type} channel=${channel} reason=${reason} attempts=${attempts}`); } catch { /* ignored */ }
+}
+
+// Sends one alert over an HTTP channel. `send` makes one attempt and resolves to
+// the response status; anything but a number counts as delivered. A thrown
+// error, 408, 429 or 5xx is tried again after each delay. Never rejects:
+// { channel, outcome: 'delivered' | 'failed', reason?, attempts }.
+export async function deliverWithRetry({ type, channel, send, log, retryDelaysMs = ALERT_RETRY_DELAYS_MS, sleep = unrefSleep }) {
+  for (let attempts = 1; ; attempts++) {
+    let reason = 'network', retry = true;
     try {
-      const payload = JSON.stringify(event);
-      if (command) {
-        const child = spawnImpl(command[0], command.slice(1), { stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: '/usr/bin:/bin' }, timeout: 10000 });
-        child.on?.('error', () => {}); child.stdin?.on?.('error', () => {});
-        child.stdin?.end(payload);
-      }
-      if (webhookUrl) {
-        Promise.resolve().then(() => fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
-          redirect: 'error', signal: AbortSignal.timeout(5000) })).then(response => response?.body?.cancel?.()).catch(() => {});
-      }
-    } catch { /* alert failure never affects the gateway */ }
+      const status = await send();
+      if (typeof status !== 'number' || status >= 200 && status < 300) return { channel, outcome: 'delivered', attempts };
+      reason = `http_${status}`;
+      retry = status === 408 || status === 429 || status >= 500;
+    } catch { /* network */ }
+    if (retry && attempts <= retryDelaysMs.length) {
+      try { await sleep(retryDelaysMs[attempts - 1]); continue; } catch { /* no way to wait: give up */ }
+    }
+    const result = { channel, outcome: 'failed', reason, attempts };
+    logUndelivered(log, type, result);
+    return result;
+  }
+}
+
+// One attempt: a command may have acted before it failed. A command ended by a
+// signal is reported like a shell does (exit_143 for the 10 s SIGTERM).
+async function runAlertCommand({ type, command, payload, spawnImpl, log }) {
+  const channel = 'command';
+  const result = await new Promise(done => {
+    const timer = setTimeout(() => done({ channel, outcome: 'unknown', attempts: 1 }), COMMAND_OUTCOME_MS);
+    timer.unref?.();
+    const settle = reason => { clearTimeout(timer); done({ channel, outcome: reason ? 'failed' : 'delivered', ...(reason ? { reason } : {}), attempts: 1 }); };
+    try {
+      const child = spawnImpl(command[0], command.slice(1), { stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: '/usr/bin:/bin' }, timeout: 10000 });
+      child.on?.('error', () => settle('spawn_failed'));
+      child.on?.('exit', (code, signal) => settle(code === 0 ? null : `exit_${code ?? 128 + (constants.signals[signal] ?? 0)}`));
+      child.stdin?.on?.('error', () => {}); // a command need not read its input
+      child.stdin?.end(payload);
+    } catch { settle('spawn_failed'); }
+  });
+  if (result.outcome === 'failed') logUndelivered(log, type, result);
+  return result;
+}
+
+// Operator alert over a notify command and/or webhook (operator_alerts, else
+// operator_approvals). The event is a fixed, non-secret JSON object built by
+// the caller (e.g. workrelay.oauth.expiring). Returns a promise of one outcome
+// per channel that never rejects, so callers may ignore it. Retries send the
+// same body, so receivers can de-duplicate on event_id.
+export function createOperatorAlert({ command, webhookUrl, spawnImpl = spawn, fetchImpl = fetch, log, retryDelaysMs = ALERT_RETRY_DELAYS_MS, sleep = unrefSleep } = {}) {
+  if (!command && !webhookUrl) return null;
+  return async function alert(event) {
+    try {
+      const payload = JSON.stringify(event), type = event.type;
+      return await Promise.all([
+        ...(command ? [runAlertCommand({ type, command, payload, spawnImpl, log })] : []),
+        ...(webhookUrl ? [deliverWithRetry({ type, channel: 'webhook', log, retryDelaysMs, sleep, send: async () => {
+          const response = await fetchImpl(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload,
+            redirect: 'error', signal: AbortSignal.timeout(5000) });
+          try { void Promise.resolve(response?.body?.cancel?.()).catch(() => {}); } catch { /* the status is what counts */ }
+          return response?.status;
+        } })] : []),
+      ]);
+    } catch { return []; /* alert failure never affects the gateway */ }
   };
 }

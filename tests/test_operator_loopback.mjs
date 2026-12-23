@@ -246,6 +246,20 @@ test('gateway expiry watch: one gateway.log line and one operator alert when the
   assert.equal(spawned.length, 1);
 });
 
+test('gateway expiry watch: operator_alerts alone delivers the expiry event', async t => {
+  const directory = await issuerState(t);
+  const mainPort = await freePort();
+  const now = 1_900_000_000_000, posts = [];
+  const gateway = createGateway(validateConfig({ ...baseConfig(directory, mainPort), managed_supervisor_file: undefined,
+    operator_alerts: { notify_webhook_url: 'https://alerts.example.test/hook' } }), { now: () => now,
+    issuerExpiryQuery: async () => ({ refresh_expires: now / 1000 + 30 * 3600, grant_expires: now / 1000 + 80 * 86400 }),
+    operatorAlertFetch: async (url, init) => { posts.push({ url, event: JSON.parse(init.body) }); return { status: 200 }; } });
+  await new Promise(resolve => gateway.listen(mainPort, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  for (let i = 0; i < 50 && !posts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(posts.map(post => [post.url, post.event.type]), [['https://alerts.example.test/hook', 'workrelay.oauth.expiring']]);
+});
+
 test('gateway expiry watch without an operator notify target logs only, and real store yields no warning', async t => {
   const directory = await issuerState(t);
   const mainPort = await freePort();

@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { SignJWT, importJWK, jwtVerify, createLocalJWKSet } from 'jose';
@@ -15,7 +16,7 @@ import { CHATGPT_CIMD_ID, CHATGPT_CIMD_REDIRECT } from '../src/workrelay/issuer_
 async function privateFixture(prefix) {
   // The generated path must be outside the project and reject writable
   // ancestors; macOS tmpdir and the repo's .runtime are unsuitable.
-  const sibling = fileURLToPath(new URL('../../', import.meta.url));
+  const sibling = fixtureParent(fileURLToPath(new URL('../../', import.meta.url)));
   return fs.mkdtemp(join(sibling, `.workrelay-test-${prefix}`));
 }
 

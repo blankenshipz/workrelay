@@ -7,6 +7,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "support"))
+from private_tmp import private_tmpdir  # noqa: E402
 from workrelay import oidc_store  # noqa: E402
 
 DAY = 86400
@@ -14,10 +16,7 @@ DAY = 86400
 
 def private_root():
     # /tmp is world-writable, which the store rightly refuses as an ancestor.
-    base = Path(__file__).resolve().parent / ".private-tmp"
-    base.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(base, 0o700)
-    root = Path(tempfile.mkdtemp(dir=base))
+    root = Path(tempfile.mkdtemp(dir=private_tmpdir()))
     os.chmod(root, 0o700)
     return root
 

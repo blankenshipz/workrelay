@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { createMcpObservation, catalogShape, readShape } from '../src/workrelay/mcp_observation.mjs';
 
 test('finite observer shapes exclude hostile names, text, IDs and values', () => {
@@ -16,7 +17,7 @@ test('finite observer shapes exclude hostile names, text, IDs and values', () =>
 });
 
 test('actual Response observation is bounded, one-shot, private and expiring', async t => {
-  const dir = await fs.mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.workrelay-head-observation-'));
+  const dir = await fs.mkdtemp(join(fixtureParent(dirname(fileURLToPath(import.meta.url))), '.workrelay-head-observation-'));
   await fs.chmod(dir, 0o700); t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const arm = join(dir, 'mcp-observation.arm'), receipt = join(dir, 'mcp-observation.receipt.json');
   const data = { target: 'mcp-catalog', attemptId: 'a'.repeat(32), issuedAt: 100, expiresAt: 1000 };

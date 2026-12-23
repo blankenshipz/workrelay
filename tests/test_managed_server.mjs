@@ -11,6 +11,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 
 const client = 'https://chatgpt.com/oauth/client.json';
 const root = 'ses_ec3ddf9ebffe9cDFhA0VKjmkRn';
@@ -190,7 +191,7 @@ test('native activity uses native streaming state fields and bounds projection',
 });
 
 test('real MCP facade passes verified client identity to opt-in managed reads', async t => {
-  const dir = await fs.mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.workrelay-head-managed-'));
+  const dir = await fs.mkdtemp(join(fixtureParent(dirname(fileURLToPath(import.meta.url))), '.workrelay-head-managed-'));
   await fs.chmod(dir, 0o700); t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwk = { ...await exportJWK(keys.publicKey), kid: 'test', alg: 'RS256', use: 'sig' };

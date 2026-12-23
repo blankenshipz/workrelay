@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { createServer } from 'node:http';
 import { generateKeyPairSync, createHmac } from 'node:crypto';
 import { exportJWK, SignJWT } from 'jose';
@@ -14,7 +15,7 @@ const client = 'https://chatgpt.com/oauth/client.json', session = 'ses_existing_
 const secret = 'whsec_' + Buffer.alloc(32, 9).toString('base64');
 const listen = s => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
 const close = s => new Promise(resolve => { s.close(resolve); s.closeAllConnections(); });
-async function directory(t) { const path = await fs.mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.workrelay-managed-events-')); await fs.chmod(path, 0o700); t.after(() => fs.rm(path, { recursive: true, force: true })); return path; }
+async function directory(t) { const path = await fs.mkdtemp(join(fixtureParent(dirname(fileURLToPath(import.meta.url))), '.workrelay-managed-events-')); await fs.chmod(path, 0o700); t.after(() => fs.rm(path, { recursive: true, force: true })); return path; }
 function callback(calls, status = () => 200) { return async (_url, request) => {
   const body = JSON.parse(request.body), h = request.headers;
   assert.equal(h['webhook-signature'], 'v1,' + createHmac('sha256', Buffer.from(secret.slice(6), 'base64')).update(`${h['webhook-id']}.${h['webhook-timestamp']}.${request.body}`).digest('base64'));

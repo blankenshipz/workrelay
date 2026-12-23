@@ -210,6 +210,56 @@ test('gateway re-runs the preflight on a timer and says once that no alert chann
   assert.equal(lines.filter(line => line.includes('recovered')).length, 1);
 });
 
+// A gateway with stubbed alert channels; health.report() triggers one alert.
+async function alertGateway(t, extra, options = {}) {
+  const dir = await privateDir();
+  const lines = [], write = process.stderr.write;
+  process.stderr.write = function (chunk, ...rest) { lines.push(String(chunk)); return write.call(this, chunk, ...rest); };
+  t.after(() => { process.stderr.write = write; });
+  const posts = [];
+  const gateway = createGateway({ ...baseConfig(dir, 1), managed_supervisor_file: join(dir, 'capability.json'), ...extra }, { testIssuer: true,
+    alertSleep: async () => {}, operatorAlertFetch: async (url, init) => { posts.push({ url, event: JSON.parse(init.body) }); return { status: 200 }; }, ...options });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { gateway.close(resolve); gateway.closeAllConnections(); }));
+  return { gateway, lines, posts };
+}
+const wideTarget = { managed_server: { server: 'http://127.0.0.1:9' }, session_notify: { enabled: true, default_targets: [{ name: 'ops', env: { url: 'WR_TEST_ALERT_URL' } }] } };
+
+test('a failing default target is retried, then logged by name only', async t => {
+  const url = 'https://alerts.example.com/SECRET-PATH', ids = [];
+  const { gateway, lines } = await alertGateway(t, wideTarget, { notifyEnv: { WR_TEST_ALERT_URL: url },
+    notifyTransport: async (_url, { headers }) => { ids.push(headers['X-Workrelay-Event-Id']); return { status: 503 }; } });
+  gateway.health.report('tool_audit', 'write_failed');
+  const lost = () => lines.filter(line => line.includes('operator alert not delivered'));
+  await until(() => lost().length, 'undelivered line');
+  assert.equal(ids.length, 3); assert.equal(new Set(ids).size, 1, 'same event_id on every attempt');
+  assert.equal(lost().length, 1);
+  assert.match(lost()[0], /^\S+Z operator alert not delivered: type=workrelay\.gateway\.health channel=target:ops reason=http_503 attempts=3\n$/);
+  assert.doesNotMatch(lines.join(''), /SECRET-PATH/);
+});
+
+test('operator_alerts replaces the operator_approvals channel for alerts only', async t => {
+  const approvals = { enabled: true, directories: ['/work/dd'], notify_webhook_url: 'https://approvals.example.test/hook' };
+  const alerts = { notify_webhook_url: 'https://alerts.example.test/hook' };
+  const targeted = [];
+  const both = await alertGateway(t, { operator_approvals: approvals, operator_alerts: alerts, ...wideTarget },
+    { notifyEnv: { WR_TEST_ALERT_URL: 'https://target.example.com/hook' }, notifyTransport: async url => { targeted.push(String(url)); return { status: 200 }; } });
+  both.gateway.health.report('tool_audit', 'write_failed');
+  await until(() => both.posts.length && targeted.length, 'alert on both channels');
+  assert.deepEqual(both.posts.map(post => post.url), [alerts.notify_webhook_url]);
+  assert.deepEqual(targeted, ['https://target.example.com/hook'], 'default targets still get alerts');
+
+  const fallback = await alertGateway(t, { operator_approvals: approvals });
+  fallback.gateway.health.report('tool_audit', 'write_failed');
+  await until(() => fallback.posts.length, 'alert over operator_approvals');
+  assert.equal(fallback.posts[0].url, approvals.notify_webhook_url);
+
+  const alone = await alertGateway(t, { managed_supervisor_file: undefined, operator_alerts: alerts });
+  assert.equal(alone.lines.some(line => line.includes('no operator alert channel')), false);
+  const none = await alertGateway(t, { operator_approvals: approvals, operator_alerts: {} });
+  assert.equal(none.lines.filter(line => line.includes('no operator alert channel configured (operator_alerts or')).length, 1);
+});
+
 test('store failures keep their closed reason; timeout and spawn_failed are ours', async () => {
   const dir = await privateDir();
   const reasonOf = promise => promise.then(() => 'resolved', error => {

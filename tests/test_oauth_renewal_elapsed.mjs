@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { join } from 'node:path';
 import { createServer, request as httpsRequest } from 'node:https';
 import { execFileSync } from 'node:child_process';
@@ -19,7 +20,7 @@ import { createUnexposedIssuerPolicy, validateRefreshBinding, loadPreapprovedCha
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 test('isolated OAuth real minute expiry: cycles, persistence, concurrent and lost-response rotation reproduction', { timeout: 260000 }, async t => {
-  const directory = await fs.mkdtemp(fileURLToPath(new URL('.workrelay-issuer-mcp-renewal-', import.meta.url)));
+  const directory = await fs.mkdtemp(join(fixtureParent(fileURLToPath(new URL('.', import.meta.url))), '.workrelay-issuer-mcp-renewal-'));
   await fs.chmod(directory, 0o700);
   // Preserve fixture evidence in the private check directory's complete output;
   // generated private storage has the usual fixture teardown only after server stop.

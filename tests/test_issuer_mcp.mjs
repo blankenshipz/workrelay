@@ -7,12 +7,13 @@ import { execFileSync, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import argon2 from 'argon2';
 import { createGateway, readPrivateConfig } from '../src/workrelay/mcp.mjs';
 import { CHATGPT_CIMD_ID, CHATGPT_CIMD_REDIRECT } from '../src/workrelay/issuer_policy.mjs';
 
 test('real public-proxy gateway discovery HEAD preserves metadata and method boundaries', async t => {
-  const directory = await fs.mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.workrelay-head-'));
+  const directory = await fs.mkdtemp(join(fixtureParent(dirname(fileURLToPath(import.meta.url))), '.workrelay-head-'));
   await fs.chmod(directory, 0o700);
   let gateway;
   const stop = async () => {
@@ -70,7 +71,7 @@ test('real public-proxy gateway discovery HEAD preserves metadata and method bou
 
 test('production local-only loopback gateway requires provisioned state and rejects proxy claims', async t => {
   // Private issuer/config reads reject writable ancestors such as macOS tmpdir.
-  const directory = await fs.mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.workrelay-issuer-mcp-'));
+  const directory = await fs.mkdtemp(join(fixtureParent(dirname(fileURLToPath(import.meta.url))), '.workrelay-issuer-mcp-'));
   let probe, activeGateway, cli, publicCli, cimdCli;
   t.after(async () => {
     // One teardown owner: stop all child writers before removing private

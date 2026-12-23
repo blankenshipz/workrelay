@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { privateTmpdir } from './support/private_tmp.mjs';
 import { join } from 'node:path';
 import { createServer, request as httpsRequest } from 'node:https';
 import { execFileSync } from 'node:child_process';
@@ -33,9 +33,7 @@ test('re-authorization with a live browser session and no consent form renews an
   let offset = 0;
   Date.now = () => realNow() + offset;
   t.after(() => { Date.now = realNow; });
-  const base = fileURLToPath(new URL('.private-tmp', import.meta.url));
-  await fs.mkdir(base, { recursive: true, mode: 0o700 }); await fs.chmod(base, 0o700);
-  const directory = await fs.mkdtemp(join(base, 'grant-renewal-'));
+  const directory = await fs.mkdtemp(join(privateTmpdir(), 'grant-renewal-'));
   await fs.chmod(directory, 0o700);
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const origin = 'https://issuer.renew.test', resource = origin + '/mcp', clientId = 'renew-client';

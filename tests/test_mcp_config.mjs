@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent as testParent } from './support/private_tmp.mjs';
 import { spawn } from 'node:child_process';
 import { readPrivateConfig } from '../src/workrelay/mcp.mjs';
 
 // Use protected project-parent ancestry, outside the public candidate. System
 // temp directories can have writable ancestors that production rightly rejects.
-const fixtureParent = fileURLToPath(new URL('../../', import.meta.url));
+const fixtureParent = testParent(fileURLToPath(new URL('../../', import.meta.url)));
 
 test('config path requires protected ancestry and an owned regular 0600 inode', async t => {
   const root = await fs.mkdtemp(join(fixtureParent, '.workrelay-config-path-'));

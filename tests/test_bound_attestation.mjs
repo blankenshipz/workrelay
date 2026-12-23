@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 test('actual Python client -> release transport -> native fixtures isolates selected-session guard admission', async t => {
   const project = dirname(dirname(fileURLToPath(import.meta.url)));
-  const dir = await fs.mkdtemp(join(project, 'tests/.bound-attestation-'));
+  const dir = await fs.mkdtemp(join(fixtureParent(join(project, 'tests')), '.bound-attestation-'));
   await fs.chmod(dir, 0o700); t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const locations = { ses_one: join(dir, 'a b&%encoded'), ses_two: join(dir, 'two'), ses_claude: join(dir, 'claude') };
   for (const path of Object.values(locations)) await fs.mkdir(path);

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fixtureParent } from './support/private_tmp.mjs';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer, request } from 'node:https';
@@ -11,7 +12,7 @@ import { createTokenErrorDiagnostic, createUnexposedIssuerPolicy } from '../src/
 import { createIssuerAdapter } from '../src/workrelay/oidc_adapter.mjs';
 
 async function fixture(t) {
-  const dir = await fs.mkdtemp(fileURLToPath(new URL('.workrelay-token-error-', import.meta.url))); await fs.chmod(dir, 0o700);
+  const dir = await fs.mkdtemp(join(fixtureParent(fileURLToPath(new URL('.', import.meta.url))), '.workrelay-token-error-')); await fs.chmod(dir, 0o700);
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const now = 1000000, attemptId = randomBytes(16).toString('hex');
   const arm = join(dir, 'token-error.arm'), receipt = join(dir, 'token-error.receipt.json');

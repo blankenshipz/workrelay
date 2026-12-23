@@ -236,3 +236,85 @@ test('operator alert delivers the fixed event over the operator notify command a
   assert.equal(posted[0].url, 'https://alerts.example.test/hook');
   assert.equal(createOperatorAlert({}), null);
 });
+
+const HOOK = 'https://alerts.example.test/hook-SECRET-PATH';
+const EXPIRING = { type: 'workrelay.oauth.expiring', event_id: 'evt_1', summary: 'SECRET-BODY' };
+// One scripted answer per post: a status, or an Error to throw.
+function webhookAlert(answers) {
+  const bodies = [], lines = [], waits = [];
+  const alert = createOperatorAlert({ webhookUrl: HOOK, log: line => lines.push(line), sleep: async ms => { waits.push(ms); },
+    fetchImpl: async (_url, init) => { bodies.push(init.body); const answer = answers[bodies.length - 1];
+      if (answer instanceof Error) throw answer; return { status: answer }; } });
+  return { alert, bodies, lines, waits };
+}
+
+test('operator alert webhook: transient failures are retried with the same event', async () => {
+  const { alert, bodies, lines, waits } = webhookAlert([503, 503, 200]);
+  assert.deepEqual(await alert(EXPIRING), [{ channel: 'webhook', outcome: 'delivered', attempts: 3 }]);
+  assert.deepEqual(waits, [5000, 30000]);
+  assert.equal(bodies.length, 3);
+  assert.deepEqual([...new Set(bodies)], [JSON.stringify(EXPIRING)], 'same event_id on every attempt');
+  assert.deepEqual(lines, []);
+  for (const status of [408, 429]) {
+    const once = webhookAlert([status, 204]);
+    assert.equal((await once.alert(EXPIRING))[0].attempts, 2, `${status} is retried`);
+  }
+  const noStatus = webhookAlert([undefined]);
+  assert.equal((await noStatus.alert(EXPIRING))[0].outcome, 'delivered');
+});
+
+test('operator alert webhook: a lost alert writes one line without URL or body', async () => {
+  const down = webhookAlert([1, 2, 3].map(() => new Error(`connect failed ${HOOK}`)));
+  assert.deepEqual(await down.alert(EXPIRING), [{ channel: 'webhook', outcome: 'failed', reason: 'network', attempts: 3 }]);
+  assert.deepEqual(down.lines, ['operator alert not delivered: type=workrelay.oauth.expiring channel=webhook reason=network attempts=3']);
+  const refused = webhookAlert([400]);
+  assert.equal((await refused.alert(EXPIRING))[0].reason, 'http_400');
+  assert.equal(refused.bodies.length, 1, 'other 4xx are not retried');
+  assert.deepEqual(refused.lines, ['operator alert not delivered: type=workrelay.oauth.expiring channel=webhook reason=http_400 attempts=1']);
+  const busy = webhookAlert([500, 502, 503]);
+  assert.equal((await busy.alert(EXPIRING))[0].reason, 'http_503');
+  assert.equal(busy.lines.length, 1);
+});
+
+test('operator alert command: one attempt, outcome from its exit', async () => {
+  const run = async command => {
+    const lines = [];
+    const [outcome] = await createOperatorAlert({ command, log: line => lines.push(line) })(EXPIRING);
+    return { outcome, lines };
+  };
+  assert.deepEqual(await run(['/bin/sh', '-c', 'cat >/dev/null']), { outcome: { channel: 'command', outcome: 'delivered', attempts: 1 }, lines: [] });
+  const line = reason => [`operator alert not delivered: type=workrelay.oauth.expiring channel=command reason=${reason} attempts=1`];
+  assert.deepEqual((await run(['/bin/sh', '-c', 'exit 1 # SECRET-ARG'])).lines, line('exit_1'));
+  assert.deepEqual((await run(['/bin/sh', '-c', 'kill -TERM $$'])).lines, line('exit_143'));
+  assert.deepEqual((await run(['/nonexistent/SECRET-ARG'])).lines, line('spawn_failed'));
+});
+
+test('operator alert command: no answer within 11 s is unknown and is not logged', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lines = [];
+  const pending = createOperatorAlert({ command: ['/usr/bin/true'], log: line => lines.push(line),
+    spawnImpl: () => ({ on() {}, stdin: { on() {}, end() {} } }) })(EXPIRING);
+  t.mock.timers.tick(11000);
+  assert.deepEqual(await pending, [{ channel: 'command', outcome: 'unknown', attempts: 1 }]);
+  assert.deepEqual(lines, []);
+});
+
+test('operator alert never rejects, and one failing channel does not affect the other', async () => {
+  const alert = createOperatorAlert({ command: ['/usr/bin/true'], webhookUrl: HOOK, log() { throw Error('log'); }, sleep: async () => {},
+    spawnImpl() { throw Error('spawn'); }, fetchImpl: async () => ({ status: 200, body: { cancel: async () => { throw Error('cancel'); } } }) });
+  assert.deepEqual(await alert(EXPIRING), [{ channel: 'command', outcome: 'failed', reason: 'spawn_failed', attempts: 1 },
+    { channel: 'webhook', outcome: 'delivered', attempts: 1 }]);
+  const loop = {}; loop.self = loop;
+  assert.deepEqual(await alert(loop), []);
+});
+
+test('operator_alerts: optional, same command and URL rules as operator_approvals', () => {
+  const base = { public_origin: 'https://workrelay.test', issuer: 'https://issuer.test', jwks_uri: 'https://issuer.test/jwks',
+    audience: 'https://workrelay.test/mcp', principal: 'p', owner: 'p', bridge_config: '/unused', port: 9000 };
+  for (const good of [undefined, {}, { notify_command: ['/usr/bin/true', 'x'] }, { notify_webhook_url: 'https://alerts.example.test/hook' },
+    { notify_webhook_url: 'http://127.0.0.1:9/hook' }])
+    assert.deepEqual(validateConfig({ ...base, operator_alerts: good }).operator_alerts, good);
+  for (const bad of [null, [], 'x', { enabled: true }, { notify_command: ['true'] }, { notify_command: [] }, { notify_command: '/usr/bin/true' },
+    { notify_webhook_url: 'http://alerts.example.test/hook' }, { notify_webhook_url: 'not a url' }, { notify_webhook_url: 'https://u:p@alerts.example.test/' }])
+    assert.throws(() => validateConfig({ ...base, operator_alerts: bad }), /^Error: invalid operator_alerts configuration$/, JSON.stringify(bad));
+});

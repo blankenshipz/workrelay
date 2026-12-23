@@ -23,7 +23,7 @@ import { createExpiryWatch, EXPIRY_CHECK_INTERVAL_MS, EXPIRY_STATE_FILE } from '
 import { configFailureReason, createHealthReporter, installExitHandlers, reportPreflight } from './gateway_health.mjs';
 import { createUnexposedIssuerPolicy, tokenLifetime, createPreapprovalDiagnostic, createAuthorizationOutcomeDiagnostic, createTokenErrorDiagnostic } from './issuer_policy.mjs';
 import { createLocalInteractions, createOriginDiagnostic, ACTIVITY_PATHS } from './issuer_interactions.mjs';
-import { createPermissionNotifier, createOperatorAlert, validateNotifySettings } from './permission_notify.mjs';
+import { createPermissionNotifier, createOperatorAlert, deliverWithRetry, validateNotifySettings, validateOperatorAlerts } from './permission_notify.mjs';
 import { createSessionNotifier, createDefaultTargets, postNotifyEvent, createClientDefaults, sessionNotifyPaths, validAgentName, validateSessionNotifySettings, validateNotifyTarget, NOTIFY_FORMATS, readPrivateJSON, writePrivateJSON, detectWaitEvent, WAIT_EVENTS } from './session_notify.mjs';
 const loopback = new Set(['127.0.0.1', '::1']);
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
@@ -184,6 +184,7 @@ export function validateConfig(config, { testIssuer = false } = {}) {
   }
   auditSettings(config); // throws on an invalid explicit audit_log
   validateNotifySettings(config.operator_approvals);
+  validateOperatorAlerts(config.operator_alerts);
   validateSessionNotifySettings(config.session_notify);
   if (config.session_notify !== undefined && !config.managed_supervisor_file) throw Error('session_notify requires managed_supervisor_file');
   if (config.operator_approvals !== undefined && !config.managed_supervisor_file) throw Error('operator_approvals requires managed_supervisor_file');
@@ -1002,19 +1003,22 @@ export function createGateway(rawConfig, options = {}) {
       ...(options.loopbackSignInDelay ? { loopbackSignInDelay: options.loopbackSignInDelay } : {}),
       ...(options.operatorSleep ? { sleep: options.operatorSleep } : {}) });
   }
-  // Operator alert channels: the operator_approvals notify command/webhook, and
-  // any session_notify default target not scoped to directories or clients.
-  // Used by the chain/grant expiry warning and gateway health; otherwise
-  // gateway.log only.
-  const operatorAlert = approvals ? createOperatorAlert({ command: approvals.notify_command, webhookUrl: approvals.notify_webhook_url,
+  // Operator alert channels: the operator_alerts notify command/webhook (when
+  // absent, the operator_approvals one), and any session_notify default target
+  // not scoped to directories or clients. Used by the chain/grant expiry
+  // warning and gateway health; otherwise gateway.log only.
+  const alertChannel = config.operator_alerts ?? approvals;
+  const alertDelivery = { log: logLine, ...(options.alertSleep ? { sleep: options.alertSleep } : {}) };
+  const operatorAlert = alertChannel ? createOperatorAlert({ command: alertChannel.notify_command, webhookUrl: alertChannel.notify_webhook_url, ...alertDelivery,
     ...(options.operatorAlertSpawn ? { spawnImpl: options.operatorAlertSpawn } : {}), ...(options.operatorAlertFetch ? { fetchImpl: options.operatorAlertFetch } : {}) }) : null;
   const wideDefaults = (notifySettings?.default_targets ?? []).filter(entry => !entry.directories && !entry.clients).map(entry => entry.name);
   const alertTransport = options.notifyTransport ?? createPinnedWebhookTransport({ timeoutMs: 10000 });
   const alert = operatorAlert || wideDefaults.length ? event => {
-    operatorAlert?.(event);
+    void operatorAlert?.(event);
     for (const name of wideDefaults) {
       const resolved = notifyDefaults.resolve(name);
-      if (resolved.target) void postNotifyEvent(resolved.target, event, { transport: alertTransport }).catch(() => {});
+      if (resolved.target) void deliverWithRetry({ type: event.type, channel: `target:${name}`, ...alertDelivery,
+        send: () => postNotifyEvent(resolved.target, event, { transport: alertTransport }) });
     }
   } : null;
   healthAlert = alert;
@@ -1652,7 +1656,7 @@ export function createGateway(rawConfig, options = {}) {
   }
   server.health = health;
   server.on('listening', () => {
-    if (!alert) logLine('gateway health: no operator alert channel configured (operator_approvals notify command/webhook or an unscoped ' +
+    if (!alert) logLine('gateway health: no operator alert channel configured (operator_alerts or operator_approvals notify command/webhook, or an unscoped ' +
       'session_notify default target); health and expiry alerts are written to gateway.log only');
   });
   if (preflight) {
