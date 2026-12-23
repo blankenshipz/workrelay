@@ -1007,6 +1007,139 @@ test('dec22 w5 B1: corrupt or missing state starts empty and is saved, as before
   }
 });
 
+// Dec 23 wave 6, A1-A3: saved targets without times, trimmed state, failed checks.
+test('dec23 w6 A1: a saved target without an expiry time merges, reports status and expires', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  let clock = 1_000_000;
+  const now = () => clock;
+  plainNotifier(statePath, { now }).notifier.set(S, { url: URL_OK });
+  const state = await saved(statePath);
+  delete state.targets[S].expires_at; Object.assign(state.targets[S], { outbox: null, notified: 'x' });
+  await fs.writeFile(statePath, JSON.stringify(state));
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath, { now, defaults: everySession() });
+  await h.notifier.attachDefault(S);
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  const status = h.notifier.get(S);
+  assert.equal(status.source, 'per_call'); assert.equal(Date.parse(status.expires_at), clock + 72 * 3600_000);
+  clock += 72 * 3600_000; await h.notifier.tick();
+  assert.equal(h.notifier.get(S).enabled, false); assert.deepEqual(h.logs.slice(1), []);
+});
+
+test('dec23 w6 A1: missing times are filled in at startup; a valid past expiry is kept', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath).notifier;
+  for (const id of [S, S2, S3]) seed.set(id, { url: URL_OK });
+  const state = await saved(statePath);
+  delete state.targets[S].registered_at; delete state.targets[S].expires_at;
+  state.targets[S2].expires_at = null; // how NaN is saved
+  state.targets[S3].expires_at = 1_500_000;
+  await fs.writeFile(statePath, JSON.stringify(state));
+  const { notifier } = plainNotifier(statePath, { now: () => 2_000_000 });
+  const times = id => { const { registered_at, expires_at } = notifier.get(id); return [Date.parse(registered_at), Date.parse(expires_at)]; };
+  assert.deepEqual(times(S), [2_000_000, 2_000_000 + 72 * 3600_000]);
+  assert.deepEqual(times(S2), [1_000_000, 1_000_000 + 72 * 3600_000]);
+  assert.deepEqual(times(S3), [1_000_000, 1_500_000]);
+});
+
+const sid = i => 'ses_many' + String(i).padStart(18, '0');
+test('dec23 w6 A2: a trim to max_targets is logged once with counts only, at startup and on a later merge', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  let clock = 1_000_000;
+  const now = () => clock++, seed = plainNotifier(statePath, { now }).notifier;
+  for (let i = 0; i < 5; i++) seed.set(sid(i), { url: URL_OK });
+  assert.deepEqual(plainNotifier(statePath, { now, settings: { max_targets: 5 } }).logs, []);
+  const line = 'session notify state merged: targets_evicted=2 max_targets=3';
+  const h = plainNotifier(statePath, { now, settings: { max_targets: 3 } });
+  assert.deepEqual(h.logs, [line]); assert.equal(h.notifier.size(), 3);
+  h.notifier.set(S, { url: URL_OK }); // steady-state eviction is not logged
+  assert.equal(h.notifier.size(), 3); assert.deepEqual(h.logs, [line]);
+  h.notifier.clear(S); h.notifier.set(sid(0), { url: URL_OK }); // three targets saved
+  await fs.chmod(dir, 0o755);
+  const late = plainNotifier(statePath, { now, settings: { max_targets: 3 } });
+  late.notifier.set(S2, { url: URL_OK }); late.notifier.set(S3, { url: URL_OK });
+  await fs.chmod(dir, 0o700); await late.notifier.tick(); await late.notifier.tick();
+  assert.deepEqual(late.logs, ['session notify state not saved: existing state unreadable', line]);
+  assert.equal(late.notifier.size(), 3);
+});
+
+test('dec23 w6 A2: sessions auto-attached and evicted while blocked stay gone; a saved per-call target still wins', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  let clock = 1_000_000;
+  const now = () => clock++, settings = { max_targets: 2 };
+  plainNotifier(statePath, { now }).notifier.set(sid(5), { url: URL_OK });
+  await fs.chmod(dir, 0o755);
+  const h = plainNotifier(statePath, { now, settings, defaults: everySession() });
+  for (let i = 0; i < 6; i++) await h.notifier.attachDefault(sid(i));
+  assert.equal(h.notifier.size(), 2);
+  await fs.chmod(dir, 0o700); await h.notifier.tick();
+  assert.deepEqual(Object.keys((await saved(statePath)).targets).sort(), [sid(4), sid(5)]);
+  assert.equal(h.notifier.get(sid(5)).source, 'per_call'); assert.equal(h.notifier.get(sid(4)).source, 'gateway_default');
+});
+
+test('dec23 w6 A2: a target evicted or cleared after loading is not treated as restored when registered again', async t => {
+  for (const drop of ['evict', 'clear']) {
+    const dir = await privateDir(t), statePath = join(dir, 'state.json');
+    let clock = 1_000_000, reads = 0;
+    const seed = plainNotifier(statePath, { now: () => clock++ }).notifier;
+    seed.set(S, { url: URL_OK }); if (drop === 'evict') seed.set(S2, { url: URL_OK });
+    const notifier = createSessionNotifier({ statePath, now: () => clock, settings: { max_targets: 1 }, watch: async () => { reads++; throw Error('down'); } });
+    if (drop === 'evict') assert.equal(notifier.get(S).enabled, false); else notifier.clear(S);
+    notifier.set(S, { url: URL_OK });
+    clock += 73 * 3600_000; await notifier.tick();
+    assert.equal(notifier.get(S).enabled, false, drop); assert.equal(reads, 0, `${drop}: no restored last look`);
+  }
+});
+
+test('dec23 w6 A3: a check that throws is logged once without details, and again only after a clean tick', async () => {
+  const logs = [];
+  let clock = 1_000_000, mode = 'throw', error = new TypeError(`token=hunter2 ${S} ${URL_OK}`);
+  const notifier = createSessionNotifier({ now: () => clock, log: line => logs.push(line), watch: async id => {
+    if (mode === 'down') throw Error('down');
+    return { session_id: id, title: 'x', directory: '/work/dd', runtime_status: 'running', aggregate_status: 'running', last_activity_at: 1, idle_at: null,
+      running_children: 0, failed_children: [], get pending() { if (mode === 'throw') throw error; return []; } };
+  } });
+  notifier.set(S, { url: URL_OK }); notifier.set(S2, { url: URL_OK });
+  const line = 'session notify check failed: error=TypeError code=none targets=2';
+  for (let i = 0; i < 3; i++) { await notifier.tick(); clock += 30000; }
+  assert.deepEqual(logs, [line]);
+  mode = 'down'; await notifier.tick(); // service down is not a failed check
+  assert.deepEqual(logs, [line]);
+  mode = 'throw'; error = Object.assign(Error('x'), { name: 'Bad name: hunter2', code: 'EACCES' });
+  await notifier.tick(); await notifier.tick();
+  assert.deepEqual(logs, [line, 'session notify check failed: error=unknown code=EACCES targets=2']);
+  mode = 'ok'; await notifier.tick();
+  mode = 'throw'; error = Object.assign(Error('x'), { code: 'lower case secret' });
+  await notifier.tick();
+  assert.equal(logs.length, 3); assert.equal(logs[2], 'session notify check failed: error=Error code=none targets=2');
+});
+
+test('dec23 w6 A3: a throw outside a target check is logged and still rejects the tick', async () => {
+  let broken = false;
+  const h = plainNotifier(undefined, { now: () => { if (broken) throw new RangeError('hunter2'); return 1_000_000; } });
+  h.notifier.set(S, { url: URL_OK });
+  broken = true;
+  for (let i = 0; i < 2; i++) await assert.rejects(h.notifier.tick(), RangeError);
+  assert.deepEqual(h.logs, ['session notify check failed: error=RangeError code=none targets=0']);
+  broken = false; await h.notifier.tick(); // the notifier keeps working, and the line re-arms
+  broken = true; await assert.rejects(h.notifier.tick(), RangeError);
+  assert.equal(h.logs.length, 2);
+});
+
+test('dec23 w6 A3: a delivery that throws is logged and does not stop another session', async t => {
+  const dir = await privateDir(t), statePath = join(dir, 'state.json');
+  const seed = plainNotifier(statePath).notifier;
+  seed.set(S, { url: URL_OK }); seed.set(S2, { url: URL_OK });
+  const state = await saved(statePath);
+  state.targets[S].outbox = [null];
+  state.targets[S2].outbox = [{ event: { type: 'workrelay.session.finished', event_id: 'evt_ok' }, attempts: 0, next_at: 0 }];
+  await fs.writeFile(statePath, JSON.stringify(state));
+  const h = plainNotifier(statePath);
+  await h.notifier.tick(); await h.notifier.tick();
+  assert.deepEqual(h.sent.map(event => event.event_id), ['evt_ok']);
+  assert.deepEqual(h.logs, ['session notify check failed: error=TypeError code=none targets=1']);
+});
+
 // Dec 22 wave 5, B2: private JSON helpers.
 test('dec22 w5 B2: a failed save leaves no temporary file and keeps the old content', async t => {
   const dir = await privateDir(t), path = join(dir, 'state.json');
