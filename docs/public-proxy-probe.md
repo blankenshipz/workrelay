@@ -1,5 +1,8 @@
 # Separately triggered public HTTPS acceptance probe
 
+This is a manual checklist for testing a self-hosted Workrelay 0.7.5 gateway
+through its real public HTTPS route.
+
 **Do not run automatically.** Start only after the operator supplies the exact
 HTTPS origin, trusted TLS terminator/route and static client ID/redirect, and
 approves public exposure. Local synthetic HTTP tests cannot establish public
@@ -10,7 +13,7 @@ tokens, signing keys or webhook secrets in commands, logs or screenshots.
    external client; verify TLS, hostname and certificate chain without `-k` or
    ignored verification. Confirm proxy accepts only that host, strips caller
    forwarding headers (or replaces a single parsed `X-Forwarded-Proto: https`
-   when the separate private Quick Tunnel contract is enabled), and sends to
+   when `require_parsed_x_forwarded_proto_https` is enabled), and sends to
    the Workrelay loopback port only. That header never proves TLS. Confirm
    the OpenCode service remains authenticated and loopback-only. Record actual
    endpoint, process/port owner and route owner without credential contents.
@@ -28,7 +31,8 @@ tokens, signing keys or webhook secrets in commands, logs or screenshots.
    invoke a harmless MCP profile/status call. Test wrong verifier and expired
    token denial. Do not substitute a synthetic user or a locally injected token.
 4. If using Dot, verify the actual remote custom MCP connection and one bounded
-   task: request, same-owner read-only status, human decision in local UI,
+   task: request, same-owner read-only status, human decision in the local
+   UI or on the operator page,
    follow-up on the same task, completion and (if enabled) signed webhook Event.
    Capture precise observed boundaries; no simulator/desktop curl is a mobile
    result. Check no paid inference fallback and keep keys outside commands.

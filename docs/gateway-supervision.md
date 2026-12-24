@@ -1,12 +1,13 @@
 # Gateway start and supervision
 
-The gateway (`node src/workrelay/mcp.mjs <gateway>/mcp.json`) is started by a
-per-install `<root>/gateway/start-gateway.sh`. Until now that script was written
-by hand on the box and never lived in this repo; the template is now
-`scripts/start-gateway.sh`. To adopt it, copy it over the local script (keep a
-`.bak` of the old one) and set the variables below only where your layout
-differs from the defaults. Nothing in this repo or in the harness installs,
-enables or runs either script for you.
+This guide covers the two optional scripts that start the Workrelay 0.7.5
+gateway (`node src/workrelay/mcp.mjs <gateway>/mcp.json`) and keep it running.
+They need Linux: `bash`, `/proc`, GNU `stat`, `setsid` and `flock`.
+
+To use the start script, copy `scripts/start-gateway.sh` to
+`<root>/gateway/start-gateway.sh` (keep a `.bak` of any script already there)
+and set the variables below only where your layout differs from the defaults.
+Nothing in this repo installs, enables or runs either script for you.
 
 ## `scripts/start-gateway.sh`
 
@@ -39,8 +40,7 @@ What it checks:
   `managed` and the state dir, and on `gateway/*.json`, `*.jsonl*` and `*.log`.
   It only touches paths owned by the current user, only removes permissions, and
   never changes an owner. A symlink, or a path with a symlink anywhere above it,
-  is left alone (exception: ancestor links owned by root, such as macOS
-  `/var`); a path skipped for its ancestor is named on stderr, and the check
+  is left alone (exception: ancestor links owned by root); a path skipped for its ancestor is named on stderr, and the check
   above then refuses its mode. Point the variables at the real path instead. Each repaired path is logged
   to `gateway.log` as `repaired mode: <path> (was <mode>)`. While the modes were
   open, other local users could read those files: rotate the secrets if that
@@ -67,6 +67,15 @@ What it checks:
   then reports "already running". No `flock`, or the wait running out, is exit 6.
 - `umask 077`, so a new `gateway.log` is 0600. The script adds timestamped
   `start-gateway:` lines to `gateway.log`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Started, or already running |
+| 2 | Invalid `WORKRELAY_GATEWAY_PORT` |
+| 3 | A private-mode check failed, or `mcp.json` is missing |
+| 4 | Node exited or never listened, or the source directory is missing |
+| 5 | Another process holds the port |
+| 6 | The start lock is unavailable |
 
 ## `scripts/gateway-supervise.sh`
 
@@ -101,10 +110,14 @@ coreutils `timeout` the command still runs, but with no time limit, so a hung
 one does stop supervision there; `supervise.log` then has one `alert command not
 time-limited: timeout not found` line per supervisor process.
 
-The supervisor always runs the start script with `WORKRELAY_REPAIR_MODES=1`.
+The supervisor takes the same path, port and `WORKRELAY_NODE` variables as the
+start script. Its default `WORKRELAY_ROOT` is the directory above its own, so
+set `WORKRELAY_ROOT` when you run it from `<root>/workrelay/scripts/`, as the
+examples below do. It always runs the start script with
+`WORKRELAY_REPAIR_MODES=1`.
 
-`--once` does one check and at most one restart (exit 1 if the restart
-failed); with `--once` a live gateway that is not listening is restarted on the
+`--once` does one check and at most one restart (exit 0 if the gateway is
+healthy or was restarted, 1 if the restart failed); with `--once` a live gateway that is not listening is restarted on the
 first check. Any other argument prints the usage line and is exit 2; nothing is
 checked, started or stopped. The same holds for an invalid
 `WORKRELAY_GATEWAY_PORT` (see the table above), which also writes one line to
