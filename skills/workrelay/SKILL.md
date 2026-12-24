@@ -17,9 +17,10 @@ This skill does not establish that Dot supports invoking these commands; verify 
 ## Managed-server progress: do not poll
 
 After `workrelay_server_start` (always pass `agent`, your stable name), end the
-turn and let the notify webhook wake you: `finished`, `failed` and
-`permission_asked` events carry the task outcome, checks, review verdict, HEAD
-before/after, blocker and next action, so a follow-up read is usually not needed.
+turn and let the notify webhook wake you. When the gateway has
+`harness_state_dir` set, `finished`, `failed` and `permission_asked` events carry
+the task outcome, checks, review verdict, HEAD before/after, blocker and next
+action, so a follow-up read is usually not needed; otherwise read the session.
 Use `workrelay_server_wait {session_id, until?, timeout_seconds?, after?}` (max 50 s;
 returns the event or `{status:"timeout", retry_after_seconds}`) only when you
 must stay in the turn. When you do read, pass `since` (the last `revision`):

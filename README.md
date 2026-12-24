@@ -53,7 +53,7 @@ The reply has a `session_id`. End the turn there; the next event names the tool 
 ## Real-world use cases
 
 - **Run several background coding agents from one place.** Start sessions in different projects with `workrelay_server_start`, giving each agent its own stable name. Every agent gets its own events, even when they share one MCP connection, and nobody polls.
-- **Gate risky actions.** A pending permission request sends a `permission_asked` webhook. The agent can only tell you about it; you decide on the operator page or in OpenCode. A separate `operator_approvals` command or webhook can alert you directly, without the command text. Which actions ask at all is set by your OpenCode permissions; the harness profile [auto-approves most of them](#2-how-permission-asks-work-now).
+- **Gate risky actions.** A pending permission request sends a `permission_asked` webhook. The agent can only tell you about it; you decide on the operator page or in OpenCode. A separate `operator_approvals` command or webhook can alert you directly, without the command text. Which actions ask at all is set by your OpenCode permissions; the [opencode-usage-harness](https://github.com/blankenshipz/opencode-usage-harness) profile [auto-approves most of them](#2-how-permission-asks-work-now).
 - **Work across repositories with clear boundaries.** Each session is created in a verified project root or an allowlisted directory, with no symlink or path traversal. The operator page shows only requests from its approved directories, and known credential patterns are redacted. This limits what Workrelay does; it is not a sandbox for the coding agent.
 - **Get through restarts and flaky networks.** A failed read during an Events scan is retried once from the same page before the scan starts over. The opt-in supervisor checks the gateway every minute and backs off up to 10 minutes while starts fail. After an OpenCode restart, the operator command `workrelay resume-interrupted` sends one resume message to each session whose child sessions were cut off.
 - **Hand over a long task and come back to evidence.** With the harness state directory configured, `finished` and `failed` events carry the harness's own report: checks, review verdict, blocker and next action. `stalled` flags a run or tool call that has gone quiet.
@@ -109,7 +109,7 @@ flowchart LR
 ## Know the limits
 
 - **Experimental and local.** There is no hosted service or always-on guarantee. Your computer, OpenCode, the gateway and the HTTPS route must all stay up while work runs.
-- **Specific prerequisites.** Model work needs OpenCode v2, a supported subscription OAuth login and the pinned guard files described in [Quick start](#quick-start). Some features, such as automatic denials and task reports, also need the separate OpenCode harness.
+- **Specific prerequisites.** Model work needs OpenCode v2, a supported subscription OAuth login and the pinned guard files described in [Quick start](#quick-start). Some features, such as automatic denials and task reports, also need the separate [opencode-usage-harness](https://github.com/blankenshipz/opencode-usage-harness).
 - **One binding per managed server.** It admits one authenticated principal and one pinned OAuth client (ChatGPT's by default, or `managed_client_id`). Several agents can share that connection by name.
 - **Redaction covers known patterns only.** It cannot find every secret pasted into a conversation, so keep secrets out of prompts.
 - **Idle is not done.** `finished`, `idle` and `succeeded` describe the run, not whether the result is correct.
@@ -135,14 +135,14 @@ flowchart LR
 **New agents do this by default.** The server instructions and the `workrelay_server_create`/`message`/`resume`/`notify` tool descriptions tell every agent, on first use, to run `workrelay_server_notify {action: "check", scope: "agent", agent: "<name>"}` and, if no listener is shown, to register its own.
 
 1. **Create a listener**: a public HTTPS URL on port 443, for example a Grok Bot routine with trigger type *webhook*, a Slack incoming webhook, or `https://ntfy.sh/<long-random-topic>`.
-2. **Register it under your agent name**: `workrelay_server_notify {"action": "set", "scope": "agent", "agent": "<YourName>", "url": "https://…", "header_name": "X-Hook-Token", "header_value": "…"}` (or `hmac_secret: "whsec_…"` for Standard Webhooks signing, `format: "slack"|"text"` for Slack/ntfy). Operators can do the same on the host with `node src/workrelay/notify-register.mjs --agent "<YourName>"`, so the secret never enters a chat.
+2. **Register it under your agent name**: `workrelay_server_notify {"action": "set", "scope": "agent", "agent": "<YourName>", "url": "https://…", "header_name": "X-Hook-Token", "header_value": "…"}` (or `hmac_secret: "whsec_…"` for Standard Webhooks signing, `format: "slack"|"text"` for Slack/ntfy). Operators can do the same on the host with `node src/workrelay/notify-register.mjs --config "<gateway mcp.json>" --agent "<YourName>" --url-env <VAR>`, so the secret never enters a chat.
 3. **Test it**: `workrelay_server_notify {"action": "test", "scope": "agent", "agent": "<YourName>"}` sends a signed `workrelay.test` event; the response shows `ok` and the receiver's HTTP status.
 
 Then pass the same `agent` on every `workrelay_server_create`/`message`/`resume` (it is remembered per session) and end your turn instead of polling; each event names the Workrelay tool to call next.
 
 - **Event schema** (`schema_version: 2`), signature verification and what to do on each event: [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
 - **Platform recipes**: Grok Bot (routine webhook, `json`, secret header), Slack (`slack`), ntfy (`text`), generic HTTPS (`json` + HMAC), Claude Code/Cursor (via a small public relay or ntfy and a hook): same link.
-- **Several agents on one connection** (for example every Grok Bot agent shares OAuth client `grokbot-mcp`): each agent registers with `scope: "agent"` under its own stable name (`A-Z a-z 0-9 . _ -`, max 64) and always passes it, so events reach the right agent. `scope: "client"` is a connection-wide fallback for a single agent; operators can add a project default (`session_notify.default_targets`).
+- **Several agents on one connection** (for example every Grok Bot agent shares one OAuth client, `<client-id>`): each agent registers with `scope: "agent"` under its own stable name (`A-Z a-z 0-9 . _ -`, max 64) and always passes it, so events reach the right agent. `scope: "client"` is a connection-wide fallback for a single agent; operators can add a project default (`session_notify.default_targets`).
 - **Stdio connectors / tool list not updating?** Tools and fields come from the gateway. A long-lived stdio proxy must forward `notifications/tools/list_changed` (or be restarted) after a gateway upgrade, or the client keeps its old cached tool list without `agent`/`notify`.
 
 ## Using from Grok Bot
@@ -151,7 +151,7 @@ This is the workflow for a Grok Bot agent that delegates coding work to the loca
 
 ### 1. Start, read and follow a session
 
-All Grok Bot agents share one OAuth connection (client `grokbot-mcp`), so **pass `"agent":"<YourName>"` on every call** (`start`, `create`, `message`, `steer`, `resume`). It labels the audit log, routes progress events to your own listener, and is how workrelay tells agents apart. Use a stable name made of `A-Z a-z 0-9 . _ -` (max 64). Calls without `agent` still work but return a `warnings` entry; a later release will reject them.
+All Grok Bot agents share one OAuth connection (client `<client-id>`), so **pass `"agent":"<YourName>"` on every call** (`start`, `create`, `message`, `steer`, `resume`). It labels the audit log, routes progress events to your own listener, and is how workrelay tells agents apart. Use a stable name made of `A-Z a-z 0-9 . _ -` (max 64). `agent` is required on `start`. On `create`, `message`, `steer` and `resume`, a call without it still works but returns a `warnings` entry; a later release will reject it.
 
 | Step | Call | Notes |
 |---|---|---|
@@ -413,7 +413,7 @@ Workrelay can tell the agent (or person) that delegated work when that work need
 - **What is sent.** One compact event when a live permission ask appears, an ask is automatically rejected (`permission_auto_denied`), a run finishes or fails, a child fails, or a run stalls. There are no per-step events.
 - **Event format.** Every event is JSON with a stable `type` (for example `workrelay.session.finished`), `event_id`, `session_id`, `server_id`, `project_id`, `directory`, a one-line `summary`, and a `read` hint naming the Workrelay tool to call next. `finished`, `failed` and `permission_asked` also carry `task`, the harness's own report (status, checks, review verdict, HEAD before/after, blocker, next action), bounded to 3 tasks; events are capped at 8 KiB and task detail is slimmed or dropped (`truncated: true`) to fit.
 - **Other formats.** `format: "slack"` sends `{text}`; `format: "text"` sends plain text for ntfy and generic receivers.
-- **Register your own listener once.** Each agent calls `workrelay_server_notify` with `action: "set", scope: "agent", agent: "<its stable name>"` and its URL (or the operator runs `node src/workrelay/notify-register.mjs --agent <name>` on the Workrelay host, reading secrets only from env), then `action: "test", scope: "agent"` to receive a signed `workrelay.test` event. Every session that agent creates, messages or resumes with `agent: "<name>"` reports there from then on, even when several agents share one MCP connection. `scope: "client"` registers a connection-wide fallback.
+- **Register your own listener once.** Each agent calls `workrelay_server_notify` with `action: "set", scope: "agent", agent: "<its stable name>"` and its URL (or the operator runs `node src/workrelay/notify-register.mjs --config "<gateway mcp.json>" --agent "<name>" --url-env <VAR>` on the Workrelay host, reading secrets only from env), then `action: "test", scope: "agent"` to receive a signed `workrelay.test` event. Every session that agent creates, messages or resumes with `agent: "<name>"` reports there from then on, even when several agents share one MCP connection. `scope: "client"` registers a connection-wide fallback.
 - **Per-call targets and opt-out.** A `notify` argument on create/message/resume overrides any default; `notify: false` opts a session out.
 - **Optional operator fallback.** `session_notify.default_targets`, matched by project directory glob and/or MCP OAuth client, with URL and secrets in a private `0600` secrets file or environment variables.
 - **Signing.** Optional [Standard Webhooks](https://www.standardwebhooks.com) HMAC signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`). An optional static secret header is also supported.
@@ -448,6 +448,7 @@ For local development, `npm test` runs the Node suite and `PYTHONPATH=src python
 - **Try it in 2 minutes.** [Install from a checkout](#try-it-in-2-minutes), then follow the [full setup](docs/mcp-local.md).
 - **Star the project** on [GitHub](https://github.com/blankenshipz/workrelay) if it is useful to you. It helps others find it.
 - **Open an issue.** [Report a bug or ask for a feature](https://github.com/blankenshipz/workrelay/issues), with the version, the steps and what you saw.
+- **Report security issues privately.** Use [GitHub private vulnerability reporting](https://github.com/blankenshipz/workrelay/security/advisories/new) rather than a public issue, and never include tokens or secrets.
 - **Contribute.** Pull requests are welcome, especially platform recipes, docs and tests. Describe the user journey and how far you verified it.
 - **Share your setup.** Tell us in an issue which client, listener and HTTPS route you use, and what worked.
 

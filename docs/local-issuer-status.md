@@ -33,8 +33,8 @@ Node.js 22.11.0 or later. These tests do **not** establish a reviewed production
 State format: `issuer_setup.mjs` creates both files in a private 0700 state
 directory. `human.json` holds the account ID and password verifier.
 `issuer.json` (mode 0600, `version: 1`) holds one persistent private RS256
-signing JWK with `kid` in `jwks.keys`, one private random `cookieKeys` string
-(at least 32 characters), `accountId`, `origin`, one `clientId`, a one-element
+signing JWK with `kid` in `jwks.keys`, a one-element `cookieKeys`
+array (one private random string of at least 32 characters), `accountId`, `origin`, one `clientId`, a one-element
 HTTPS `redirectUris` array and, for ChatGPT's client,
 `clientRegistration: "chatgpt-cimd"`. Set private MCP config `issuer_mode: "self-hosted"`,
 `issuer_exposure: "local-only"`, `issuer_state_dir` to that directory, `public_origin` to the intended exact
