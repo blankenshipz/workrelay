@@ -1,8 +1,119 @@
 # Workrelay
 
-**Give your personal assistant the steering wheel for the work already happening on your computer.** Your assistant stays your point of contact: share a goal, let it delegate bounded work to your existing local OpenCode owner, then come back to its conversation for an update, a question, or the result. Workrelay is the authenticated control-and-events bridge between the assistant and OpenCode—not another assistant, hosted agent, remote terminal, or read-only dashboard.
+**Turn the coding-agent sessions on your own computer into an authenticated, event-driven MCP gateway.**
 
-For example, ask your assistant to inspect a small issue in an isolated project, make one focused change under the existing OpenCode permissions, and report the changed file and check result. If OpenCode pauses for a native permission decision, the work waits for you; a message from the assistant does not approve it. Your computer, OpenCode service, Workrelay gateway, and HTTPS route must remain available while work is running.
+Workrelay connects a remote MCP client (Grok Bot, ChatGPT, or another assistant) to the [OpenCode](https://opencode.ai) service already running on your machine. The assistant starts, follows, steers and stops local coding sessions over OAuth. Webhooks tell it when something happens, so it does not have to poll. Risky permission requests stay with a human, on a password-protected operator page. OpenCode itself is never exposed.
+
+Workrelay is a control-and-events bridge. It is not another assistant, a hosted agent, a remote terminal or a read-only dashboard.
+
+> **Status: v0.7.5, experimental, local installation.** You run it on a computer you control, with your own OpenCode service and HTTPS route. Read [the limits](#know-the-limits) before you depend on it.
+
+[Why adopt](#why-adopt-workrelay) · [Try it in 2 minutes](#try-it-in-2-minutes) · [Use cases](#real-world-use-cases) · [Architecture](#architecture) · [Documentation](#documentation) · [Full setup](#quick-start) · [Agent quickstart](#agent-quickstart-any-platform) · [Contribute](#get-involved)
+
+## Why adopt workrelay?
+
+- **Delegate, then end the turn.** `workrelay_server_start` creates a session and sends the task in one idempotent call. [Progress webhooks](#progress-notifications-listen-for-events) report `finished`, `failed`, `permission_asked`, `stalled` and more to Grok Bot, Slack, ntfy or any public HTTPS endpoint, with optional HMAC signing.
+- **Humans approve, agents cannot.** No MCP tool can answer a permission request. With `operator_approvals` enabled, a person approves or denies at `/operator/permissions`, which is password-protected and can also be served on a loopback-only port for SSH tunnels.
+- **Credentials are redacted before text leaves.** Known patterns (tokens, auth headers, cookies, passwords in URLs, private keys) are removed from session text, permission previews and CLI results. Reasoning and raw tool output are not exported by session reads.
+- **OAuth that keeps working, within bounds.** The self-hosted issuer uses 5-minute access tokens and rotating refresh tokens. Each rotation opens a fresh 14-day window, up to a 90-day cap, and the gateway logs a warning before the chain expires (and alerts the operator if a channel is configured).
+- **Built for bad days.** Stable operation IDs prevent duplicate sends, important notifications are retried and kept, one bad Events subscription does not stop the others, and an opt-in supervisor restarts the gateway with backoff.
+- **Fails closed.** Model work runs only on a guarded OpenAI or Anthropic subscription OAuth route. There is no fallback to API keys, paid credits or another provider.
+
+## Try it in 2 minutes
+
+This installs Workrelay from a checkout and confirms that the CLI runs. It needs Python 3.10+ and Node.js 22.11+, but no account, token or running service:
+
+```sh
+git clone https://github.com/blankenshipz/workrelay.git
+cd workrelay
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --no-deps -e .
+npm ci
+workrelay --help
+```
+
+Connecting an assistant takes longer, because you supply the private parts yourself:
+
+1. Create the [private bridge config](#create-the-private-bridge-config) for your OpenCode service, then check it: `workrelay-attest --config /absolute/path/to/private-bridge.json`.
+2. Create the gateway config, the OAuth issuer and an HTTPS route with the [MCP installation guide](docs/mcp-local.md). Enable [managed-server access](docs/mcp-local.md#explicit-managed-server-supervisor) for the `workrelay_server_*` tools and [`session_notify`](docs/mcp-local.md#progress-notifications-session_notify) for webhooks.
+3. Start the gateway: `node src/workrelay/mcp.mjs /absolute/path/to/private-mcp.json`.
+4. Connect your MCP client to `https://<host>/mcp` and sign in through OAuth.
+
+Then the agent registers a listener once and delegates its first task:
+
+```text
+workrelay_server_notify {"action":"set","scope":"agent","agent":"<YourName>","url":"https://<public-443-webhook>"}
+workrelay_server_notify {"action":"test","scope":"agent","agent":"<YourName>"}
+workrelay_server_start  {"project":"<project>","agent":"<YourName>","text":"<task>"}
+```
+
+The reply has a `session_id`. End the turn there; the next event names the tool to call. If the webhook URL or header is secret, register it [on the host](#3-progress-callback-webhook-setup) instead of in a tool call.
+
+## Real-world use cases
+
+- **Run several background coding agents from one place.** Start sessions in different projects with `workrelay_server_start`, giving each agent its own stable name. Every agent gets its own events, even when they share one MCP connection, and nobody polls.
+- **Gate risky actions.** A pending permission request sends a `permission_asked` webhook. The agent can only tell you about it; you decide on the operator page or in OpenCode. A separate `operator_approvals` command or webhook can alert you directly, without the command text. Which actions ask at all is set by your OpenCode permissions; the [opencode-usage-harness](https://github.com/blankenshipz/opencode-usage-harness) profile [auto-approves most of them](#2-how-permission-asks-work-now).
+- **Work across repositories with clear boundaries.** Each session is created in a verified project root or an allowlisted directory, with no symlink or path traversal. The operator page shows only requests from its approved directories, and known credential patterns are redacted. This limits what Workrelay does; it is not a sandbox for the coding agent.
+- **Get through restarts and flaky networks.** A failed read during an Events scan is retried once from the same page before the scan starts over. The opt-in supervisor checks the gateway every minute and backs off up to 10 minutes while starts fail. After an OpenCode restart, the operator command `workrelay resume-interrupted` sends one resume message to each session whose child sessions were cut off.
+- **Hand over a long task and come back to evidence.** With the harness state directory configured, `finished` and `failed` events carry the harness's own report: checks, review verdict, blocker and next action. `stalled` flags a run or tool call that has gone quiet.
+- **Watch and audit what agents do.** The loopback-only `/operator/activity` view shows live sessions and recent tool calls. The tool-call audit log records which tool ran, when and with what status, never prompts, arguments or output.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  client["MCP client<br/>(Grok Bot, ChatGPT, ...)"]
+  human["Human operator"]
+  hooks["Webhook listeners<br/>(Grok Bot, Slack, ntfy, HTTPS)"]
+  subgraph computer["Your computer"]
+    subgraph gateway["Workrelay gateway (loopback)"]
+      auth["OAuth / OIDC checks"]
+      managed["Managed server tools"]
+      events["Events and notifications"]
+      operator["Operator UI<br/>/operator/permissions"]
+    end
+    opencode["OpenCode service<br/>(loopback, authenticated)"]
+  end
+  client -->|"HTTPS /mcp via your proxy or tunnel"| auth
+  auth --> managed
+  managed -->|"guarded, redacted"| opencode
+  opencode -->|"session and permission state"| events
+  events -->|"HTTPS POST, optional HMAC"| hooks
+  hooks -.->|"wake the agent"| client
+  human -->|"password sign-in"| operator
+  operator -->|"approve or deny"| opencode
+```
+
+| Component | Role |
+|---|---|
+| HTTPS route | Your own proxy or tunnel. It terminates TLS and forwards only to the gateway, never to OpenCode. |
+| Gateway (`src/workrelay/mcp.mjs`) | Loopback listener that checks host, origin, token, audience and scope. It uses an external OAuth issuer or the optional self-hosted one. |
+| Managed server | Opt-in `workrelay_server_*` tools, bound to one authenticated principal and client and one local OpenCode server. Without it, only the workspace-scoped `workrelay_*` tools are available. |
+| Python adapter (`workrelay`) | Reserves operations in a private ledger, attests the model route and sends guarded writes to OpenCode. |
+| Events | Two separate features: `session_notify` webhooks for any HTTPS receiver, and native MCP Events subscriptions for clients that support them. |
+| Operator UI | Human-only approvals; requires the self-hosted issuer. The loopback listener adds the live activity view. |
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/mcp-local.md](docs/mcp-local.md) | Main reference: gateway config, issuers, managed server, tools, operator approvals, notifications, Events and OAuth recovery. |
+| [docs/gateway-supervision.md](docs/gateway-supervision.md) | Start and supervisor scripts, their settings and exit codes, with systemd, `nohup` and cron examples. |
+| [docs/issuer-setup-safety.md](docs/issuer-setup-safety.md) | Provisioning the self-hosted issuer, key rotation limits and emergency disable. |
+| [docs/local-issuer-status.md](docs/local-issuer-status.md) | What the self-hosted issuer's local-only mode does and does not establish. |
+| [docs/public-proxy-probe.md](docs/public-proxy-probe.md) | Manual acceptance checklist before relying on a public HTTPS route. |
+| [skills/workrelay/SKILL.md](skills/workrelay/SKILL.md) | Agent skill for local CLI tasks, managed-server progress and native questions. |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes, including the 0.7.5 changes. |
+
+## Know the limits
+
+- **Experimental and local.** There is no hosted service or always-on guarantee. Your computer, OpenCode, the gateway and the HTTPS route must all stay up while work runs.
+- **Specific prerequisites.** Model work needs OpenCode v2, a supported subscription OAuth login and the pinned guard files described in [Quick start](#quick-start). Some features, such as automatic denials and task reports, also need the separate [opencode-usage-harness](https://github.com/blankenshipz/opencode-usage-harness).
+- **One binding per managed server.** It admits one authenticated principal and one pinned OAuth client (ChatGPT's by default, or `managed_client_id`). Several agents can share that connection by name.
+- **Redaction covers known patterns only.** It cannot find every secret pasted into a conversation, so keep secrets out of prompts.
+- **Idle is not done.** `finished`, `idle` and `succeeded` describe the run, not whether the result is correct.
+- **Acceptance evidence is bounded.** See [what has and has not been verified](#evidence-and-further-reading).
 
 ## Agent quickstart (any platform)
 
@@ -24,14 +135,14 @@ For example, ask your assistant to inspect a small issue in an isolated project,
 **New agents do this by default.** The server instructions and the `workrelay_server_create`/`message`/`resume`/`notify` tool descriptions tell every agent, on first use, to run `workrelay_server_notify {action: "check", scope: "agent", agent: "<name>"}` and, if no listener is shown, to register its own.
 
 1. **Create a listener**: a public HTTPS URL on port 443, for example a Grok Bot routine with trigger type *webhook*, a Slack incoming webhook, or `https://ntfy.sh/<long-random-topic>`.
-2. **Register it under your agent name**: `workrelay_server_notify {"action": "set", "scope": "agent", "agent": "Harny", "url": "https://…", "header_name": "X-Hook-Token", "header_value": "…"}` (or `hmac_secret: "whsec_…"` for Standard Webhooks signing, `format: "slack"|"text"` for Slack/ntfy). Operators can do the same on the host with `node src/workrelay/notify-register.mjs --agent Harny`, so the secret never enters a chat.
-3. **Test it**: `workrelay_server_notify {"action": "test", "scope": "agent", "agent": "Harny"}` sends a signed `workrelay.test` event; the response shows `ok` and the receiver's HTTP status.
+2. **Register it under your agent name**: `workrelay_server_notify {"action": "set", "scope": "agent", "agent": "<YourName>", "url": "https://…", "header_name": "X-Hook-Token", "header_value": "…"}` (or `hmac_secret: "whsec_…"` for Standard Webhooks signing, `format: "slack"|"text"` for Slack/ntfy). Operators can do the same on the host with `node src/workrelay/notify-register.mjs --config "<gateway mcp.json>" --agent "<YourName>" --url-env <VAR>`, so the secret never enters a chat.
+3. **Test it**: `workrelay_server_notify {"action": "test", "scope": "agent", "agent": "<YourName>"}` sends a signed `workrelay.test` event; the response shows `ok` and the receiver's HTTP status.
 
 Then pass the same `agent` on every `workrelay_server_create`/`message`/`resume` (it is remembered per session) and end your turn instead of polling; each event names the Workrelay tool to call next.
 
 - **Event schema** (`schema_version: 2`), signature verification and what to do on each event: [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
 - **Platform recipes**: Grok Bot (routine webhook, `json`, secret header), Slack (`slack`), ntfy (`text`), generic HTTPS (`json` + HMAC), Claude Code/Cursor (via a small public relay or ntfy and a hook): same link.
-- **Several agents on one connection** (for example every Grok Bot agent shares OAuth client `grokbot-mcp`): each agent registers with `scope: "agent"` under its own stable name (`A-Z a-z 0-9 . _ -`, max 64) and always passes it, so events reach the right agent. `scope: "client"` is a connection-wide fallback for a single agent; operators can add a project default (`session_notify.default_targets`).
+- **Several agents on one connection** (for example every Grok Bot agent shares one OAuth client, `<client-id>`): each agent registers with `scope: "agent"` under its own stable name (`A-Z a-z 0-9 . _ -`, max 64) and always passes it, so events reach the right agent. `scope: "client"` is a connection-wide fallback for a single agent; operators can add a project default (`session_notify.default_targets`).
 - **Stdio connectors / tool list not updating?** Tools and fields come from the gateway. A long-lived stdio proxy must forward `notifications/tools/list_changed` (or be restarted) after a gateway upgrade, or the client keeps its old cached tool list without `agent`/`notify`.
 
 ## Using from Grok Bot
@@ -40,7 +151,7 @@ This is the workflow for a Grok Bot agent that delegates coding work to the loca
 
 ### 1. Start, read and follow a session
 
-All Grok Bot agents share one OAuth connection (client `grokbot-mcp`), so **pass `"agent":"<YourName>"` on every call** (`start`, `create`, `message`, `steer`, `resume`). It labels the audit log, routes progress events to your own listener, and is how workrelay tells agents apart. Use a stable name made of `A-Z a-z 0-9 . _ -` (max 64). Calls without `agent` still work but return a `warnings` entry; a later release will reject them.
+All Grok Bot agents share one OAuth connection (client `<client-id>`), so **pass `"agent":"<YourName>"` on every call** (`start`, `create`, `message`, `steer`, `resume`). It labels the audit log, routes progress events to your own listener, and is how workrelay tells agents apart. Use a stable name made of `A-Z a-z 0-9 . _ -` (max 64). `agent` is required on `start`. On `create`, `message`, `steer` and `resume`, a call without it still works but returns a `warnings` entry; a later release will reject it.
 
 | Step | Call | Notes |
 |---|---|---|
@@ -74,9 +185,9 @@ Do this once per agent, so that events wake you instead of you polling.
 3. **The agent registers them with workrelay under its agent name.** On the workrelay host, secrets are read only from environment variables and never printed:
 
 ```sh
-cd <workrelay checkout>
+cd "<workrelay checkout>"
 export WR_AUTH="$(python3 -c "import os,re;print(re.sub(r'(?i)^authorization:\s*','',os.environ['WR_<AGENT>_AUTH'].strip()))")"
-node src/workrelay/notify-register.mjs --config <gateway mcp.json> --agent <AgentName> \
+node src/workrelay/notify-register.mjs --config "<gateway mcp.json>" --agent "<AgentName>" \
   --url-env WR_<AGENT>_URL --header-name Authorization --header-value-env WR_AUTH \
   --format json --stall-minutes 15 --test
 unset WR_AUTH
@@ -101,61 +212,14 @@ From then on workrelay POSTs these events to your routine (requires `session_not
 
 Retries are bounded (a missed `finished`, `failed` or `permission_asked` is retried for about 22 minutes, including on 401/403/404/408), delivery is public HTTPS only, and a failed delivery never affects the run. An important event that is still given up is kept and re-sent (same `event_id`) after the next successful delivery or `test`, unless it is too old (asks: `undelivered_max_age_hours`, default 6; completions and auto-denies: at least 72 hours); until then `workrelay_server_read` and notify `check` show it as `notify.undelivered`. `finished` waits until the tree has been idle on two polls (or quiet for 20 s), so the short gap before the harness re-wakes a root is not reported as done. If a routine seems silent, run `check` and `test` again before assuming nothing happened, and use `workrelay_server_read` as the source of truth.
 
-Agent-side checklist and wording for the routine prompt live in the shared `workrelay-progress-listener` skill. The platform-neutral reference (other receivers, Standard Webhooks signing) is [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
-
-## Recover a paused conversation without duplicating work
-
-Use `workrelay_server_waits` to distinguish a native question from a permission
-request. Ordinary queued chat text cannot answer either one. For a question,
-collect the user's explicit choice, then use `workrelay_server_question_reply`
-with the exact session, form and stable operation IDs. An explicitly requested
-question dismissal uses `workrelay_server_question_cancel`. These operations can
-let the existing session continue; they never grant native tool permissions.
-Permission requests still require the OpenCode/OpenChamber approval UI.
-
-Keep `workrelay_server_operation_status` for historical receipts, including when
-execution admission is unavailable. Use `workrelay_server_reconcile` for authorized
-recovery: it reads native message/inbox and waits, then persists a verified local
-receipt without resending work. Reconcile reports a bounded native observation:
-`queued` includes a native queue timestamp and age only when that matching inbox
-item supplies a valid non-future `time.created`; `materialized` may include its
-native timestamp. Missing, malformed, or future clocks remain unavailable.
-Receipt-only status reports `native_observation:not_run`; it cannot know queue age.
-Read-only monitors use operation status and waits. Queued, consumed, executing and
-idle are different observations; none proves the user's task was accepted as
-complete. A failed historical idle outcome is not a failure of a currently running
-execution. Unknown or uncertain delivery is never permission to replay a message or
-create a replacement worker.
-
-After a service restart (for example `harness-manage deploy --restart`), sessions with interrupted children can be nudged once with the CLI `workrelay --config <bridge> resume-interrupted --owner <owner> --restart-id <id> --all-interrupted` (or `--root <session id>`, repeatable). It covers both the legacy task ledger (sessions owned by `--owner` in the configured workspace) and every root session created through managed control (the `ses_workrelay_*` sessions in `managed-control.sqlite`). It sends one resume message to each root that has direct children interrupted now and not resumed before, after the same attestation check as `start` (a managed root is attested at its own directory, and is in scope only under the current managed binding and an allowed directory, like `workrelay_server_resume`). Each interruption is resumed once whatever the restart id (per-child markers keyed on the child's idle time in the resume state file); running roots and re-dispatched (running) children are skipped (`root_running`, `children_running`), as is a root that has not consumed an earlier resume yet (`resume_pending`), for at most 15 minutes (then that send counts as lost and the root is resumed again). The message ID is derived from the restart id and root (plus an attempt number for a lost re-send), and a failed send is retried on re-run. A ledger root the service no longer has reports `not_found` (exit 0). The guarded transport allows only the requests this needs. Exit codes: `0` done, `2` error, `3` scope denied (`SCOPE_DENIED`), `4` service unavailable (`SERVICE_UNAVAILABLE`), `5` some roots not resumed; see [docs/mcp-local.md](docs/mcp-local.md#resume-after-a-restart). `harness-manage deploy` runs it by default. The delegating agent also gets `interrupted_child_session_ids` (each child once) and `resume_operation_id` on the `finished` event and can resume a managed session itself with `workrelay_server_resume` using that operation id.
-
-## Select the current project before creating a conversation
-
-Native project inventory can retain historical IDs for the same directory.
-For duplicate roots, discovery points to `workrelay_server_creation_target` with
-an opaque `project_id`. The read-only helper returns the project OpenCode currently
-resolves; it exposes no filesystem path and starts no work. Use its returned
-handle with a new operation ID after a denied attempt. Creation checks that exact
-native identity before POST; it never silently switches projects or replays a
-previous denial.
-
-## From goal to useful outcome
-
-1. **Connect your assistant once.** Set up an authenticated remote MCP connection to Workrelay. OpenCode remains loopback-only; a user-controlled HTTPS route reaches the Workrelay gateway, not OpenCode. For managed-server access, enable the private capability bound to the exact ChatGPT principal and one local server.
-2. **Give it a goal.** Describe the outcome and boundaries in the assistant conversation—for example, “In my isolated demo project, make one small documentation improvement, use only the existing project permissions, and tell me which file changed and what check you ran.”
-3. **Let it supervise local work.** Workrelay passes authorized requests to an existing OpenCode owner. Ownership, the eligible current model route, included-OAuth quota and native permissions stay in force; a consequential permission wait remains for you to decide in OpenCode/OpenChamber.
-4. **Return to the same conversation.** The assistant can read the visible result, follow up on your direction, and report what happened. Runtime `succeeded` or `idle` is not proof that the requested outcome is correct. Events can notify the assistant of observed state, but subscriptions expire and missed history is not replayed.
-
-**Ready to connect your assistant? Start with the [quick setup](#quick-start).**
-
-In one user-reported remote session, Dot discovered/read work, created it, sent a follow-up, steered/resumed the same work, returned to inspect it, received a completion notification (HTTP 200, one delivered and zero queued), and unsubscribed successfully. A reconnect/read also reportedly succeeded. These reports support that bounded journey—not broad model/agent visibility, ChatGPT-originated needs-input, active cancellation, or complete event acceptance.
+Agent-side checklist and wording for the routine prompt live in a separate `workrelay-progress-listener` skill, which is not part of this repository. The platform-neutral reference (other receivers, Standard Webhooks signing) is [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
 
 ## Quick start
 
 ### Prerequisites
 
 - A computer that remains on and reachable while work runs; authenticated OpenCode v2 on loopback. Never expose OpenCode or disable its authentication.
-- Python 3.10+, Node.js 22.11+, and the configured local `codex-quota --check` entitlement/guard path. Task inference uses the existing included ChatGPT/Codex subscription allowance through its OAuth route; unavailable quota or unsupported/ambiguous model routes fail closed. No API-key, paid-credit, or provider fallback.
+- Python 3.10+, Node.js 22.11+, and the configured local guard path, plus `codex-quota --check` for OpenAI (a Claude-only configuration may omit it). Task inference uses your existing included ChatGPT/Codex or Claude subscription allowance through its OAuth route; unavailable quota or unsupported/ambiguous model routes fail closed. No API-key, paid-credit, or provider fallback.
 - A client with remote MCP/OAuth support. Events additionally require a real HTTPS callback receiver the client/operator can securely configure. Tool visibility alone does not establish write or event support.
 
 ### Install and connect
@@ -278,7 +342,7 @@ node src/workrelay/mcp.mjs /absolute/path/to/private-mcp.json
 
 Connect the client to `https://<your-configured-host>/mcp` through OAuth. Use only the approved `workrelay:tasks` scope and, for the pinned ChatGPT OIDC flow, its authorized `openid` addition. The private, default-off `issuer_preapprove_chatgpt` option skips only redundant consent after login; it does not bypass PKCE, CSRF, Origin, redirect/resource checks, or revocation.
 
-Before enabling server-wide access, follow [managed-server setup](docs/mcp-local.md#explicit-managed-server-supervisor). It binds one authenticated principal/client to one canonical local server. Existing-session inference is admitted only when the session's current native model-catalog resolution and actual integration resolve to the guarded OpenAI OAuth route. Newly created sessions use the target agent's configured model (see [Managed creation model](#managed-creation-model)). In both cases, credentials, quota, guard, identity, and native permissions remain authoritative.
+Before enabling server-wide access, follow [managed-server setup](docs/mcp-local.md#explicit-managed-server-supervisor). It binds one authenticated principal/client to one canonical local server. Existing-session inference is admitted only when the session's current native model-catalog resolution and actual integration resolve to a guarded OpenAI or Anthropic OAuth route. Newly created sessions use the target agent's configured model (see [Managed creation model](#managed-creation-model)). In both cases, credentials, quota, guard, identity, and native permissions remain authoritative.
 
 ## Everyday supervision
 
@@ -294,9 +358,53 @@ Use a fresh stable key if `first-check-001` has already been used; never change 
 
 For ordinary scoped work, keep a stable task key across status/result/follow-up calls. A task accepted into the inbox may still be queued; it is not necessarily running. `workrelay_cancel` addresses only the owned root and is not rollback. When the managed server is enabled, prefer `workrelay_server_start {project, agent, text}`: the legacy `workrelay_start` is bound to one workspace and attaches no progress notifications (its reply carries a `prefer` hint). A legacy task whose session later moved into another git worktree of the same repository is still readable and cancellable (`relocated: true`); a move anywhere else is refused with `reason: "session_relocated"`.
 
-For the opted-in managed server, start with `workrelay_server_capabilities({})` and `workrelay_server_discover({})`; read a selected session with `workrelay_server_read({session_id, include_messages:true})`. That opt-in read also returns a safe, historical tool-activity projection from the fetched message page: tool IDs, closed-set names, statuses, timestamps, exit codes and timeout flags only. It never includes command/input/output or provider data. `activity.scope: "this_page_only"` is historical, so a running status does not establish current activity and a completed tool does not verify task progress. Use `workrelay_server_projects` to select a native project for an idle session, or `workrelay_server_message`/`workrelay_server_steer` to continue its existing owner. Keep each `operation_id` stable when inspecting an uncertain attempt with `workrelay_server_operation_status`. `workrelay_server_waits` is read-only: make actual permission decisions in the native OpenCode/OpenChamber UI. Messages and resume do not approve prompts or transfer ownership.
+For the opted-in managed server, start with `workrelay_server_capabilities({})` and `workrelay_server_discover({})`; read a selected session with `workrelay_server_read({session_id, include_messages:true})`. That opt-in read also returns a safe, historical tool-activity projection from the fetched message page: tool IDs, closed-set names, statuses, timestamps, exit codes and timeout flags only. It never includes command/input/output or provider data. `activity.scope: "this_page_only"` is historical, so a running status does not establish current activity and a completed tool does not verify task progress. Use `workrelay_server_projects` to select a native project for an idle session, or `workrelay_server_message`/`workrelay_server_steer` to continue its existing owner. Keep each `operation_id` stable when inspecting an uncertain attempt with `workrelay_server_operation_status`. `workrelay_server_waits` is read-only: a human makes actual permission decisions in the native OpenCode/OpenChamber UI or on the operator page. Messages and resume do not approve prompts or transfer ownership.
 
 Managed Events use native `events/list`, `events/subscribe`, and `events/unsubscribe`; `workrelay_event_capabilities` describes receiver prerequisites, while subscription status exposes its expiry/renewal point. Subscriptions are leases, not permanent monitors: renew before expiry. Live SSE/state reconciliation is not historical replay and can miss intermediate transitions. An HTTP acknowledgement or `session.completed` event reports observed execution, not that you accepted or verified the requested result. Unsubscribe stops monitoring, not work or the Workrelay service. Poll/read current state if Events are unavailable, but do not count polling as Events acceptance.
+
+## Recover a paused conversation without duplicating work
+
+Use `workrelay_server_waits` to distinguish a native question from a permission
+request. Ordinary queued chat text cannot answer either one. For a question,
+collect the user's explicit choice, then use `workrelay_server_question_reply`
+with the exact session, form and stable operation IDs. An explicitly requested
+question dismissal uses `workrelay_server_question_cancel`. These operations can
+let the existing session continue; they never grant native tool permissions.
+Permission requests still require a human, in the OpenCode/OpenChamber approval UI
+or on the Workrelay operator page.
+
+Keep `workrelay_server_operation_status` for historical receipts, including when
+execution admission is unavailable. Use `workrelay_server_reconcile` for authorized
+recovery: it reads native message/inbox and waits, then persists a verified local
+receipt without resending work. Reconcile reports a bounded native observation:
+`queued` includes a native queue timestamp and age only when that matching inbox
+item supplies a valid non-future `time.created`; `materialized` may include its
+native timestamp. Missing, malformed, or future clocks remain unavailable.
+Receipt-only status reports `native_observation:not_run`; it cannot know queue age.
+Read-only monitors use operation status and waits. Queued, consumed, executing and
+idle are different observations; none proves the user's task was accepted as
+complete. A failed historical idle outcome is not a failure of a currently running
+execution. Unknown or uncertain delivery is never permission to replay a message or
+create a replacement worker.
+
+After a service restart (for example `harness-manage deploy --restart`), sessions with interrupted children can be nudged once with the CLI `workrelay --config <bridge> resume-interrupted --owner <owner> --restart-id <id> --all-interrupted` (or `--root <session id>`, repeatable). It covers both the legacy task ledger (sessions owned by `--owner` in the configured workspace) and every root session created through managed control (the `ses_workrelay_*` sessions in `managed-control.sqlite`). It sends one resume message to each root that has direct children interrupted now and not resumed before, after the same attestation check as `start` (a managed root is attested at its own directory, and is in scope only under the current managed binding and an allowed directory, like `workrelay_server_resume`). Each interruption is resumed once whatever the restart id (per-child markers keyed on the child's idle time in the resume state file); running roots and re-dispatched (running) children are skipped (`root_running`, `children_running`), as is a root that has not consumed an earlier resume yet (`resume_pending`), for at most 15 minutes (then that send counts as lost and the root is resumed again). The message ID is derived from the restart id and root (plus an attempt number for a lost re-send), and a failed send is retried on re-run. A ledger root the service no longer has reports `not_found` (exit 0). The guarded transport allows only the requests this needs. Exit codes: `0` done, `2` error, `3` scope denied (`SCOPE_DENIED`), `4` service unavailable (`SERVICE_UNAVAILABLE`), `5` some roots not resumed; see [docs/mcp-local.md](docs/mcp-local.md#resume-after-a-restart). `harness-manage deploy` runs it by default. The delegating agent also gets `interrupted_child_session_ids` (each child once) and `resume_operation_id` on the `finished` event and can resume a managed session itself with `workrelay_server_resume` using that operation id.
+
+## Select the current project before creating a conversation
+
+Native project inventory can retain historical IDs for the same directory.
+For duplicate roots, discovery points to `workrelay_server_creation_target` with
+an opaque `project_id`. The read-only helper returns the project OpenCode currently
+resolves; it exposes no filesystem path and starts no work. Use its returned
+handle with a new operation ID after a denied attempt. Creation checks that exact
+native identity before POST; it never silently switches projects or replays a
+previous denial.
+
+## From goal to useful outcome
+
+1. **Connect your assistant once.** Set up an authenticated remote MCP connection to Workrelay. OpenCode remains loopback-only; a user-controlled HTTPS route reaches the Workrelay gateway, not OpenCode. For managed-server access, enable the private capability bound to the exact principal, OAuth client and one local server.
+2. **Give it a goal.** Describe the outcome and boundaries in the assistant conversation—for example, “In my isolated demo project, make one small documentation improvement, use only the existing project permissions, and tell me which file changed and what check you ran.”
+3. **Let it supervise local work.** Workrelay passes authorized requests to an existing OpenCode owner. Ownership, the eligible current model route, included-OAuth quota and native permissions stay in force; a consequential permission wait remains for you to decide in OpenCode/OpenChamber or on the operator page.
+4. **Return to the same conversation.** The assistant can read the visible result, follow up on your direction, and report what happened. Runtime `succeeded` or `idle` is not proof that the requested outcome is correct. Events can notify the assistant of observed state, but subscriptions expire and missed history is not replayed.
 
 ## Progress notifications: details
 
@@ -305,7 +413,7 @@ Workrelay can tell the agent (or person) that delegated work when that work need
 - **What is sent.** One compact event when a live permission ask appears, an ask is automatically rejected (`permission_auto_denied`), a run finishes or fails, a child fails, or a run stalls. There are no per-step events.
 - **Event format.** Every event is JSON with a stable `type` (for example `workrelay.session.finished`), `event_id`, `session_id`, `server_id`, `project_id`, `directory`, a one-line `summary`, and a `read` hint naming the Workrelay tool to call next. `finished`, `failed` and `permission_asked` also carry `task`, the harness's own report (status, checks, review verdict, HEAD before/after, blocker, next action), bounded to 3 tasks; events are capped at 8 KiB and task detail is slimmed or dropped (`truncated: true`) to fit.
 - **Other formats.** `format: "slack"` sends `{text}`; `format: "text"` sends plain text for ntfy and generic receivers.
-- **Register your own listener once.** Each agent calls `workrelay_server_notify` with `action: "set", scope: "agent", agent: "<its stable name>"` and its URL (or the operator runs `node src/workrelay/notify-register.mjs --agent <name>` on the Workrelay host, reading secrets only from env), then `action: "test", scope: "agent"` to receive a signed `workrelay.test` event. Every session that agent creates, messages or resumes with `agent: "<name>"` reports there from then on, even when several agents share one MCP connection. `scope: "client"` registers a connection-wide fallback.
+- **Register your own listener once.** Each agent calls `workrelay_server_notify` with `action: "set", scope: "agent", agent: "<its stable name>"` and its URL (or the operator runs `node src/workrelay/notify-register.mjs --config "<gateway mcp.json>" --agent "<name>" --url-env <VAR>` on the Workrelay host, reading secrets only from env), then `action: "test", scope: "agent"` to receive a signed `workrelay.test` event. Every session that agent creates, messages or resumes with `agent: "<name>"` reports there from then on, even when several agents share one MCP connection. `scope: "client"` registers a connection-wide fallback.
 - **Per-call targets and opt-out.** A `notify` argument on create/message/resume overrides any default; `notify: false` opts a session out.
 - **Optional operator fallback.** `session_notify.default_targets`, matched by project directory glob and/or MCP OAuth client, with URL and secrets in a private `0600` secrets file or environment variables.
 - **Signing.** Optional [Standard Webhooks](https://www.standardwebhooks.com) HMAC signing (`webhook-id`, `webhook-timestamp`, `webhook-signature`). An optional static secret header is also supported.
@@ -317,8 +425,8 @@ The 3-step setup (create a listener, register, test), the event schema, signatur
 ## Stay safe and recover
 
 - Keep the computer, OpenCode, Workrelay gateway, and chosen HTTPS route available for remote work; sleep, shutdown, tunnel loss, expired credentials, or subscription expiry can interrupt visibility or delivery. Workrelay does not promise always-on hosting.
-- If a native permission wait appears, review that exact request in OpenCode/OpenChamber, then read waits again. There is no remote permission-reply tool.
-- If `operator_approvals` is enabled, a human operator can also decide permission requests on the password-protected `/operator/permissions` page. When the public origin is not reachable from your browser, set `operator_approvals.local_listen: {"port": <port>}`. That opens a loopback-only listener which serves just that page. Tunnel to it with `ssh -N -L <port>:127.0.0.1:<port> <host>` and open `http://127.0.0.1:<port>/operator/permissions`. See [operator approvals](docs/mcp-local.md). The same loopback listener serves a live activity view at `/operator/activity`: active sessions per project, recent tool calls and text, and approve/deny buttons for pending asks.
+- If a native permission wait appears, review that exact request in OpenCode/OpenChamber or on the operator page, then read waits again. There is no permission-reply tool for agents.
+- If `operator_approvals` is enabled, a human operator can also decide permission requests on the password-protected `/operator/permissions` page. When the public origin is not reachable from your browser, set `operator_approvals.local_listen: {"port": <port>}`. That opens a loopback-only listener which serves just that page. Tunnel to it with `ssh -N -L <port>:127.0.0.1:<port> <host>` and open `http://127.0.0.1:<port>/operator/permissions`. See [operator approvals](docs/mcp-local.md#pending-permissions-human-only-approval-and-notifications). The same loopback listener serves a live activity view at `/operator/activity`: active sessions per project, recent tool calls and text, and approve/deny buttons for pending asks.
 - Nothing restarts the gateway on its own. `scripts/start-gateway.sh` (template for `<root>/gateway/start-gateway.sh`) checks private file and directory modes, says "already running" only when `gateway.pid` really is `mcp.mjs`, and says "started" only once the port listens (non-zero exit otherwise). `scripts/gateway-supervise.sh` re-checks every minute and restarts with backoff; it is opt-in (systemd user unit, `nohup` loop or cron). See [gateway supervision](docs/gateway-supervision.md).
 - With `session_notify` enabled, delegated sessions can send progress events to any webhook receiver. See [Progress notifications](#progress-notifications-listen-for-events).
 - Interrupt targets only the named session, does not cancel descendants, remove queued text, or roll back edits. `idle_noop` is not proof an active task was stopped.
@@ -334,3 +442,18 @@ OpenAI describes Dots as ongoing assistants that carry goals and follow up acros
 The user-reported Dot journey covered discovery/read/create/message/follow-up/steer/resume/return, a completion notification delivered with HTTP 200 (one delivered, zero queued), and successful unsubscribe cleanup; a reconnect/read also reportedly succeeded. This is evidence for that bounded journey, not every client or model/agent visibility. ChatGPT-originated needs-input and active cancellation, and comprehensive remote event acceptance beyond the reported completion callback remain unverified. Controlled local HTTPS/native-transition checks are separate evidence, not proof of all Dot/mobile behavior. See the [reviewed checkpoint notes](CHANGELOG.md), [full setup and acceptance boundaries](docs/mcp-local.md), and [public HTTPS probe checklist](docs/public-proxy-probe.md).
 
 For local development, `npm test` runs the Node suite and `PYTHONPATH=src python3 -m unittest discover -s tests -v` runs the Python adapter suite. These are local checks, not external-client or phone acceptance. Contributions should describe the user journey and the exact evidence level; never include private deployment details or credentials.
+
+## Get involved
+
+- **Try it in 2 minutes.** [Install from a checkout](#try-it-in-2-minutes), then follow the [full setup](docs/mcp-local.md).
+- **Star the project** on [GitHub](https://github.com/blankenshipz/workrelay) if it is useful to you. It helps others find it.
+- **Open an issue.** [Report a bug or ask for a feature](https://github.com/blankenshipz/workrelay/issues), with the version, the steps and what you saw.
+- **Report security issues privately.** Use [GitHub private vulnerability reporting](https://github.com/blankenshipz/workrelay/security/advisories/new) rather than a public issue, and never include tokens or secrets.
+- **Contribute.** Pull requests are welcome, especially platform recipes, docs and tests. Describe the user journey and how far you verified it.
+- **Share your setup.** Tell us in an issue which client, listener and HTTPS route you use, and what worked.
+
+Remove tokens, webhook URLs, private paths and hostnames from anything you post.
+
+## License
+
+[MIT](LICENSE)
