@@ -212,7 +212,7 @@ From then on workrelay POSTs these events to your routine (requires `session_not
 
 Retries are bounded (a missed `finished`, `failed` or `permission_asked` is retried for about 22 minutes, including on 401/403/404/408), delivery is public HTTPS only, and a failed delivery never affects the run. An important event that is still given up is kept and re-sent (same `event_id`) after the next successful delivery or `test`, unless it is too old (asks: `undelivered_max_age_hours`, default 6; completions and auto-denies: at least 72 hours); until then `workrelay_server_read` and notify `check` show it as `notify.undelivered`. `finished` waits until the tree has been idle on two polls (or quiet for 20 s), so the short gap before the harness re-wakes a root is not reported as done. If a routine seems silent, run `check` and `test` again before assuming nothing happened, and use `workrelay_server_read` as the source of truth.
 
-Agent-side checklist and wording for the routine prompt live in the shared `workrelay-progress-listener` skill. The platform-neutral reference (other receivers, Standard Webhooks signing) is [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
+Agent-side checklist and wording for the routine prompt live in a separate `workrelay-progress-listener` skill, which is not part of this repository. The platform-neutral reference (other receivers, Standard Webhooks signing) is [docs/mcp-local.md](docs/mcp-local.md#listen-for-progress-events-any-platform).
 
 ## Quick start
 
